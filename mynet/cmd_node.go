@@ -327,12 +327,24 @@ func nodeClaim(args []string) int {
 }
 
 // downloadBundle 用用户 token 拉 bundle 并落盘 var/bundle.json。
-func downloadBundle(c *backClient, nodeID string) int { return downloadBundleOutput(c, nodeID, true) }
-func downloadBundleQuiet(c *backClient, nodeID string) int {
-	return downloadBundleOutput(c, nodeID, false)
+func downloadBundle(c *backClient, nodeID string) int {
+	return downloadBundleOutputWithForce(c, nodeID, true, false)
 }
-func downloadBundleOutput(c *backClient, nodeID string, verbose bool) int {
-	raw, code, err := c.doJSON("GET", "/api/v1/nodes/"+nodeID+"/bundle", nil)
+func downloadBundleQuiet(c *backClient, nodeID string) int {
+	return downloadBundleOutputWithForce(c, nodeID, false, false)
+}
+func downloadBundleQuietForce(c *backClient, nodeID string, force bool) int {
+	return downloadBundleOutputWithForce(c, nodeID, false, force)
+}
+func bundleDownloadPath(nodeID string, force bool) string {
+	p := "/api/v1/nodes/" + nodeID + "/bundle"
+	if force {
+		p += "?force=1"
+	}
+	return p
+}
+func downloadBundleOutputWithForce(c *backClient, nodeID string, verbose, force bool) int {
+	raw, code, err := c.doJSON("GET", bundleDownloadPath(nodeID, force), nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "下载配置失败（HTTP %d）: %v\n", code, err)
 		return 1

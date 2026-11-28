@@ -521,6 +521,35 @@ func runAgent(ctx context.Context) {
 	}
 	go hb.run(ctx)
 
+	// 监听本机出口网卡/IP 变更（如 Wi-Fi ↔ 手机热点切换），防抖冷却后触发 gnb 重探测与路由刷新。
+	netWatcher := newNetChangeWatcher(func(oldIPs, newIPs []string) {
+		logger.Info("检测到本机出口 IP 变更，触发驱动重探测与路由刷新", "old_ips", oldIPs, "new_ips", newIPs)
+		ok := api.TryRunExclusive(func() error {
+			if !currentWantRunning() {
+				logger.Info("网络变更重探测跳过：用户当前处于断开态（want_running=false）")
+				return nil
+			}
+			for _, op := range []string{commands.OpServiceReload, commands.OpRouteUpdate} {
+				argv, planned := commands.Plan(commands.Request{Op: op}, "")
+				if !planned {
+					logger.Warn("网络变更重探测命令规划失败", "op", op)
+					continue
+				}
+				if _, err := execMynet(argv); err != nil {
+					logger.Warn("网络变更重探测执行失败", "op", op, "argv", argv, "err", err)
+				} else {
+					logger.Info("网络变更重探测执行成功", "op", op)
+				}
+			}
+			hb.invalidateMetrics()
+			return nil
+		})
+		if !ok {
+			logger.Info("网络变更重探测让路：当前存在并发配置写操作")
+		}
+	})
+	go netWatcher.run(ctx)
+
 	// 随 mynetd 恢复隧道：按启停意图（shared/tunnelstate）+ agent.json 开关。
 	// 判活（已在跑）问执行器 `mynet service status` 退出码，mynetd 不做 pid/kill -0（B2）。
 	go func() {

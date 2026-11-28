@@ -999,8 +999,11 @@ func fetchRemoteParityOptions() map[string]any {
 }
 
 // configFacePull 从服务端拉 bundle（需登录）→ 落 var/bundle.json → apply 投影。
-func configFacePull() int { return configFacePullOnly(false) }
+func configFacePull() int { return configFacePullOpts(false, false) }
 func configFacePullOnly(downloadOnly bool) int {
+	return configFacePullOpts(downloadOnly, false)
+}
+func configFacePullOpts(downloadOnly, force bool) int {
 	// 身份门禁：未确立私钥前不发配置合同（口径 B）
 	if err := RequireLocalIdentity(); err != nil {
 		code := "need_private"
@@ -1033,7 +1036,7 @@ func configFacePullOnly(downloadOnly bool) int {
 		return printJSON(map[string]any{"error": "无激活节点 node_id"})
 	}
 	c := newBackClientFor(cred)
-	if rc := downloadBundleQuiet(c, nodeID); rc != 0 {
+	if rc := downloadBundleQuietForce(c, nodeID, force); rc != 0 {
 		return printJSON(map[string]any{
 			"error":      "下载 bundle 失败（可能未登录或会话过期）",
 			"need_login": true,

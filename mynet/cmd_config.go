@@ -111,15 +111,26 @@ func cmdConfig(args []string) int {
 	case "runtime":
 		return configFaceRuntime()
 	case "pull":
+		downloadOnly := false
+		force := false
 		for _, arg := range args[1:] {
-			if arg == "--download-only" {
-				return configFacePullOnly(true)
+			switch arg {
+			case "--download-only":
+				downloadOnly = true
+			case "--force", "-f":
+				force = true
 			}
 		}
-		return configFacePull()
+		return configFacePullOpts(downloadOnly, force)
 	case "sync":
 		// U2：pull（下载+投影）再装 OS 路由 —— 一条龙
-		if rc := configFacePull(); rc != 0 {
+		force := false
+		for _, arg := range args[1:] {
+			if arg == "--force" || arg == "-f" {
+				force = true
+			}
+		}
+		if rc := configFacePullOpts(false, force); rc != 0 {
 			return rc
 		}
 		fmt.Println("→ 继续 apply --auto（OS 路由/防火墙）")
