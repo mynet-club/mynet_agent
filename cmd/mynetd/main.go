@@ -56,7 +56,7 @@ func main() {
 
 	// 守护进程最需要「装的是哪个版本」——升级排查、心跳上报版本、远程排障都靠它。
 	if *flagVersion {
-		fmt.Printf("mynetd %s\n", utils.AppVersion)
+		fmt.Printf("mynetd %s (%s)\n", utils.AppVersion, utils.GitCommit)
 		return
 	}
 
@@ -332,11 +332,15 @@ func runAgent(ctx context.Context) {
 				onResult = func(_ context.Context, res commands.Result) ([]byte, error) {
 					return id.encodeResult(res)
 				}
-				// 节点面 HTTP 走 gateway 的 /v1/relay（后端对节点不可达）
-				if c, err := newBackClient(gateways[0], id); err != nil {
+				// 节点面 HTTP 走 gateway 的 /v1/relay（后端对节点不可达），支持多网关故障切换、时钟校准与密钥热重载
+				if c, err := newBackClientMulti(gateways, id); err != nil {
 					logger.Warn("节点面 HTTP 客户端不可用", "err", err)
 				} else {
 					bc = c
+					bc.setIdentityReloader(
+						func() (*nodeIdentity, error) { return loadNodeIdentity("") },
+						func(_, newID string) { hb.setNodeID(newID) },
+					)
 					pull = func(ctx context.Context) ([]pendingCommand, error) {
 						resp, err := bc.pullPendingCommands(ctx)
 						if err != nil {
@@ -351,7 +355,7 @@ func runAgent(ctx context.Context) {
 							return err
 						}
 						if changed, prev := egressCache.Update(obsIP); changed {
-							logger.Info("观测到节点出网 IP 变化", "node_id", id.nodeID, "old_ip", prev, "new_ip", obsIP)
+							logger.Info("观测到节点出网 IP 变化", "node_id", c.currentIdentity().nodeID, "old_ip", prev, "new_ip", obsIP)
 						}
 						return nil
 					})
@@ -672,6 +676,15 @@ func (h *heartbeatLoop) setReporter(nodeID string, f func(context.Context, []byt
 	h.reporter = f
 }
 
+// setNodeID 在磁盘身份热重载发现 node_id 变更时更新心跳载荷中的 node_id。
+func (h *heartbeatLoop) setNodeID(nodeID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if strings.TrimSpace(nodeID) != "" {
+		h.nodeID = nodeID
+	}
+}
+
 // setDeviceInfoReporter 绑上节点面开机 deviceinfo 上报通道（DH+HMAC，无需用户 JWT）。
 func (h *heartbeatLoop) setDeviceInfoReporter(f func(context.Context, map[string]any) error) {
 	h.mu.Lock()
@@ -788,34 +801,6 @@ func (h *heartbeatLoop) beat(ctx context.Context) {
 		return
 	}
 	logger.Debug("heartbeat 已上报", "node_id", nodeID, "bytes", len(sendBody), "live", ready, "wan_ip", wanIP)
-}
-
-// buildStartupDeviceInfo 从 system.json 与本机真实网卡汇总开机 deviceinfo 载荷。
-func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
-	p := map[string]any{
-		"collected_at": time.Now().UTC().Format(time.RFC3339),
-	}
-	if snap != nil {
-		if snap.Distribution != "" {
-			p["os_name"] = snap.Distribution
-		} else if snap.OS != "" {
-			p["os_name"] = snap.OS
-		}
-		if snap.Kernel != "" {
-			p["kernel_version"] = snap.Kernel
-		}
-		if snap.Architecture != "" {
-			p["system_arch"] = snap.Architecture
-			p["cpu_arch"] = snap.Architecture
-		}
-		if n := len(snap.Interfaces); n > 0 {
-			p["nic_count"] = n
-		}
-	}
-	if ips := collectLocalNonLoopbackIPs(); len(ips) > 0 {
-		p["local_ips"] = ips
-	}
-	return p
 }
 
 // execMynetStd 适配 commands.Executor 签名

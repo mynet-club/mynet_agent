@@ -1,0 +1,227 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mynet-club/mynet_agent/shared"
+	"github.com/mynet-club/mynet_agent/shared/utils"
+)
+
+// buildStartupDeviceInfo 从 system.json、本机真实网卡与运行时元数据汇总开机 deviceinfo 载荷。
+//
+// 仅在开机上报一次（0 次额外外部子进程执行，保持 mynetd 轻量原则）：
+//   - 系统/硬件：os_name, os_version, kernel_version, system_arch, cpu_arch, cpu_cores, cpu_model, memory_total_mb, nic_count
+//   - 网络：local_ips（非回环、非虚拟隧道口的真实网卡 IPv4）
+//   - 运行时版本：mynetd_version, mynetd_commit, gnb_version（直接读 gnb 二进制内嵌横幅）
+func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
+	p := map[string]any{
+		"collected_at": time.Now().UTC().Format(time.RFC3339),
+	}
+
+	// 1. OS / Kernel / Arch / NICs
+	if snap != nil {
+		if snap.Distribution != "" {
+			p["os_name"] = snap.Distribution
+		} else if snap.OS != "" {
+			p["os_name"] = snap.OS
+		}
+		if snap.Kernel != "" {
+			p["kernel_version"] = snap.Kernel
+		}
+		if snap.Architecture != "" {
+			p["system_arch"] = snap.Architecture
+			p["cpu_arch"] = snap.Architecture
+		}
+		if n := len(snap.Interfaces); n > 0 {
+			p["nic_count"] = n
+		}
+		if snap.Detail != nil {
+			if v := rawStringField(snap.Detail, "os_version"); v != "" {
+				p["os_version"] = v
+			}
+			if v := rawStringField(snap.Detail, "cpu_model"); v != "" {
+				p["cpu_model"] = v
+			}
+		}
+	}
+
+	if _, ok := p["os_name"]; !ok {
+		p["os_name"] = runtime.GOOS
+	}
+	if _, ok := p["os_version"]; !ok {
+		if ver := readOSVersionFromRelease(); ver != "" {
+			p["os_version"] = ver
+		}
+	}
+	if _, ok := p["system_arch"]; !ok {
+		p["system_arch"] = runtime.GOARCH
+	}
+	if _, ok := p["cpu_arch"]; !ok {
+		p["cpu_arch"] = runtime.GOARCH
+	}
+	if cores := runtime.NumCPU(); cores > 0 {
+		p["cpu_cores"] = cores
+	}
+	if _, ok := p["cpu_model"]; !ok {
+		if model := readLinuxCPUModel(); model != "" {
+			p["cpu_model"] = model
+		}
+	}
+	if memMB := readLinuxMemoryTotalMB(); memMB > 0 {
+		p["memory_total_mb"] = memMB
+	}
+
+	// 2. 本机局域网 IP
+	if ips := collectLocalNonLoopbackIPs(); len(ips) > 0 {
+		p["local_ips"] = ips
+	}
+
+	// 3. mynetd / gnb 版本与 commit
+	if v := strings.TrimSpace(utils.AppVersion); v != "" {
+		p["mynetd_version"] = v
+	}
+	if c := strings.TrimSpace(utils.GitCommit); c != "" && c != "unknown" {
+		p["mynetd_commit"] = c
+	} else if c := extractCommitFromVersion(utils.AppVersion); c != "" {
+		p["mynetd_commit"] = c
+	}
+	if gnbVer := discoverGnbVersion(); gnbVer != "" {
+		p["gnb_version"] = gnbVer
+	}
+
+	return p
+}
+
+func rawStringField(m map[string]json.RawMessage, key string) string {
+	raw, ok := m[key]
+	if !ok || len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// extractCommitFromVersion 当 GitCommit 未通过 ldflags 单独注入时，从类似 v0.0.0-cfb3b71 或 v0.1.0-3-gcfb3b71 中兜底提取短 commit。
+func extractCommitFromVersion(ver string) string {
+	v := strings.TrimSpace(strings.TrimSuffix(ver, "-dirty"))
+	if v == "" {
+		return ""
+	}
+	parts := strings.Split(v, "-")
+	if len(parts) < 2 {
+		return ""
+	}
+	last := strings.TrimPrefix(parts[len(parts)-1], "g")
+	if len(last) >= 7 && len(last) <= 12 && isHexString(last) {
+		return last
+	}
+	return ""
+}
+
+func isHexString(s string) bool {
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// discoverGnbVersion 按标准目录探测 gnb 二进制并读取内嵌版本横幅（0 次子进程 exec）。
+func discoverGnbVersion() string {
+	name := utils.ExeName("gnb")
+	var candidates []string
+	if home := strings.TrimSpace(os.Getenv("MYNET_HOME")); home != "" {
+		candidates = append(candidates, filepath.Join(home, "bin", name))
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		candidates = append(candidates, p)
+	}
+	seen := make(map[string]struct{})
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if _, ok := seen[cand]; ok {
+			continue
+		}
+		seen[cand] = struct{}{}
+		if v := strings.TrimSpace(utils.GnbSuiteVersion(cand)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func readOSVersionFromRelease() string {
+	f, err := os.Open("/etc/os-release")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "VERSION_ID=") {
+			return strings.Trim(strings.TrimPrefix(line, "VERSION_ID="), `"'`)
+		}
+	}
+	return ""
+}
+
+func readLinuxCPUModel() string {
+	f, err := os.Open("/proc/cpuinfo")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "model name") || strings.HasPrefix(line, "Model") || strings.HasPrefix(line, "system type") {
+			if idx := strings.IndexByte(line, ':'); idx >= 0 {
+				v := strings.TrimSpace(line[idx+1:])
+				if v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func readLinuxMemoryTotalMB() int {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "MemTotal:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.Atoi(fields[1]); err == nil && kb > 0 {
+					return kb / 1024
+				}
+			}
+			break
+		}
+	}
+	return 0
+}
