@@ -72,11 +72,11 @@ func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 		p["cpu_cores"] = cores
 	}
 	if _, ok := p["cpu_model"]; !ok {
-		if model := readLinuxCPUModel(); model != "" {
+		if model := readHostCPUModel(); model != "" {
 			p["cpu_model"] = model
 		}
 	}
-	if memMB := readLinuxMemoryTotalMB(); memMB > 0 {
+	if memMB := readHostMemoryTotalMB(); memMB > 0 {
 		p["memory_total_mb"] = memMB
 	}
 
@@ -86,15 +86,22 @@ func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 	}
 
 	// 3. mynetd / gnb 版本与 commit
-	if v := strings.TrimSpace(utils.AppVersion); v != "" {
-		p["mynetd_version"] = v
+	commit := strings.TrimSpace(utils.GitCommit)
+	if commit == "" || commit == "unknown" {
+		commit = extractCommitFromVersion(utils.AppVersion)
 	}
-	if c := strings.TrimSpace(utils.GitCommit); c != "" && c != "unknown" {
-		p["mynetd_commit"] = c
-	} else if c := extractCommitFromVersion(utils.AppVersion); c != "" {
-		p["mynetd_commit"] = c
-	} else if c := readVCSCommit(); c != "" {
-		p["mynetd_commit"] = c
+	if commit == "" {
+		commit = readVCSCommit()
+	}
+	ver := strings.TrimSpace(utils.AppVersion)
+	if (ver == "" || ver == "dev") && commit != "" {
+		ver = "v0.0.0-" + commit
+	}
+	if ver != "" {
+		p["mynetd_version"] = ver
+	}
+	if commit != "" {
+		p["mynetd_commit"] = commit
 	}
 	if gnbVer := discoverGnbVersion(); gnbVer != "" {
 		p["gnb_version"] = gnbVer
