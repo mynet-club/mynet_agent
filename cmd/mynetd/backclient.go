@@ -26,11 +26,11 @@ import (
 // 不需要给 gateway 增加新的面。
 //
 // ── 持续认证自愈能力 ───────────────────────────────────────────
-// 1. 多网关故障切换：网络级错误时自动轮换备选 gateway relay；
-// 2. 时钟偏差自愈：收到 401 + error_code=TIMESTAMP_SKEW + server_time 时自动校准
-//    clockOffset = server_time - local_time 并立即重试一次；
-// 3. 密钥热重载：连续 2 次非时钟类 401 时重新读取磁盘节点身份（node_priv / back_pub），
-//    若密钥变化则原子替换 signer 并重试；若 node_id 变化则触发回调通知。
+//  1. 多网关故障切换：网络级错误时自动轮换备选 gateway relay；
+//  2. 时钟偏差自愈：收到 401 + error_code=TIMESTAMP_SKEW + server_time 时自动校准
+//     clockOffset = server_time - local_time 并立即重试一次；
+//  3. 密钥热重载：连续 2 次非时钟类 401 时重新读取磁盘节点身份（node_priv / back_pub），
+//     若密钥变化则原子替换 signer 并重试；若 node_id 变化则触发回调通知。
 type backClient struct {
 	relayBase  string   // 主网关 relay URL（保留字段以兼容既有单测）
 	relayBases []string // 形如 http://127.0.0.1:8097/v1/relay
