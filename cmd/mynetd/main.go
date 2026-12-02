@@ -56,7 +56,13 @@ func main() {
 
 	// 守护进程最需要「装的是哪个版本」——升级排查、心跳上报版本、远程排障都靠它。
 	if *flagVersion {
-		fmt.Printf("mynetd %s (%s)\n", utils.AppVersion, utils.GitCommit)
+		commit := utils.GitCommit
+		if commit == "" || commit == "unknown" {
+			if c := readVCSCommit(); c != "" {
+				commit = c
+			}
+		}
+		fmt.Printf("mynetd %s (%s)\n", utils.AppVersion, commit)
 		return
 	}
 

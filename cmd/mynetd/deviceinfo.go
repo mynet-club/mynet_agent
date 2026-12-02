@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -92,12 +93,28 @@ func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 		p["mynetd_commit"] = c
 	} else if c := extractCommitFromVersion(utils.AppVersion); c != "" {
 		p["mynetd_commit"] = c
+	} else if c := readVCSCommit(); c != "" {
+		p["mynetd_commit"] = c
 	}
 	if gnbVer := discoverGnbVersion(); gnbVer != "" {
 		p["gnb_version"] = gnbVer
 	}
 
 	return p
+}
+
+// readVCSCommit 从 Go 1.18+ 内嵌的 BuildInfo 自动提取 git short commit（即使未传 -ldflags 也有效）。
+func readVCSCommit() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		return ""
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+			return s.Value[:7]
+		}
+	}
+	return ""
 }
 
 func rawStringField(m map[string]json.RawMessage, key string) string {
