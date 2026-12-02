@@ -103,22 +103,26 @@ type App struct {
 	base string // 面板 URL 的 host:port
 	hc   *http.Client
 
-	mStatus *systray.MenuItem
+	mStatus  *systray.MenuItem
+	mPeers   *systray.MenuItem
+	mTraffic *systray.MenuItem
 	// mToggle 连接/断开合并成一项（P4）：两项时用户要先读状态行才知道该点哪个，
 	// 而且启停过渡期两项都灰着，菜单看起来像坏了。
-	mToggle *systray.MenuItem
-	mCopyIP *systray.MenuItem
+	mToggle        *systray.MenuItem
+	mRefreshRoutes *systray.MenuItem
+	mCopyIP        *systray.MenuItem
 	// 加速子菜单：开启加速（dns-hook）/ DNS 状态 / 管理域名（→ 面板）。
 	// 域名白名单在 WebUI 管理（支持 `*.example.com` 通配）；托盘只负责开关与入口。
-	mAccel     *systray.MenuItem
-	mAccelOn   *systray.MenuItem
-	mAccelDNS  *systray.MenuItem
-	mAccelDom  *systray.MenuItem
-	mAccelNode *systray.MenuItem
-	mPanel     *systray.MenuItem
-	mDiag      *systray.MenuItem
-	mAuto      *systray.MenuItem
-	mQuit      *systray.MenuItem
+	mAccel      *systray.MenuItem
+	mAccelOn    *systray.MenuItem
+	mAccelDNS   *systray.MenuItem
+	mAccelDom   *systray.MenuItem
+	mAccelNode  *systray.MenuItem
+	mPanel      *systray.MenuItem
+	mCloudNodes *systray.MenuItem
+	mDiag       *systray.MenuItem
+	mAuto       *systray.MenuItem
+	mQuit       *systray.MenuItem
 
 	autoStart   AutoStarter
 	startDaemon func()
@@ -129,6 +133,9 @@ type App struct {
 	// lastOneLine 最近一次探针拿到的 node-status one_line。
 	// ⚠️ daemon 原文，**未经清洗**；只有渲染路径消费它，且必须过 safeText（D8/D20）。
 	lastOneLine string
+	// lastPeersLine / lastTrafficLine 最近一次探针计算出的只读详情行。
+	lastPeersLine   string
+	lastTrafficLine string
 	// overlayIP 最近一次探针拿到的虚拟 IP，**已过 validOverlayIP**：
 	// 空串就是「没有/不合法」，菜单项直接隐藏。存校验后的值而不是 wire 原值，
 	// 是为了让「显示」和「复制」用同一份判据 —— 否则会出现菜单挂着 IP、
@@ -160,7 +167,9 @@ type App struct {
 	pushedIcon iconKind
 	// pushedCopyIP 已推给 systray 的虚拟 IP；"" = 当前是隐藏态。
 	// 零值刚好就是 onReady 里的初始事实（菜单项建出来就 Hide），不需要哨兵。
-	pushedCopyIP string
+	pushedCopyIP  string
+	pushedPeers   string
+	pushedTraffic string
 
 	// renderFn 渲染出口替身；nil = 生产路径 snapshot + push。
 	// 存在的唯一理由是 systray 的 darwin 腿为无条件 cgo 调用
@@ -178,8 +187,11 @@ type App struct {
 type view struct {
 	seq            uint64
 	title, tooltip string
+	peersLine      string
+	trafficLine    string
 	toggleTitle    string
 	toggleEnabled  bool
+	refreshEnabled bool
 	overlayIP      string // 空 = 隐藏「复制虚拟 IP」
 	autoTitle      string
 	icon           iconKind
@@ -215,6 +227,12 @@ func (a *App) onReady() {
 	// 是个未经验证的结论（服务可能根本没装）。bootSequence 的第一次探针会立刻替换。
 	a.mStatus = systray.AddMenuItem("状态：正在检查…", "")
 	a.mStatus.Disable()
+	a.mPeers = systray.AddMenuItem("", "本机网卡与对端直连/中继统计")
+	a.mPeers.Disable()
+	a.mPeers.Hide()
+	a.mTraffic = systray.AddMenuItem("", "隧道累计收发流量与运行时长")
+	a.mTraffic.Disable()
+	a.mTraffic.Hide()
 	systray.AddSeparator()
 
 	// tooltip 不能写「拉起/停掉 mynetd」：托盘只控隧道，mynetd 由系统服务常驻。
@@ -225,6 +243,8 @@ func (a *App) onReady() {
 	if !en0 {
 		a.mToggle.Disable()
 	}
+	a.mRefreshRoutes = systray.AddMenuItem("刷新路由", "重新下发本机隧道路由表")
+	a.mRefreshRoutes.Disable()
 
 	// overlay_ip 要等第一次探针，所以初始就是隐藏的；缺失/非法一直隐藏。
 	a.mCopyIP = systray.AddMenuItem("复制虚拟 IP", "")
@@ -232,6 +252,7 @@ func (a *App) onReady() {
 	systray.AddSeparator()
 
 	a.mPanel = systray.AddMenuItem("打开面板", "本机 WebUI：概览、节点配置与路由")
+	a.mCloudNodes = systray.AddMenuItem("我的设备", "查看云端名下全部节点与在线状态")
 	// 诊断是**真实存在的深链**（WebUI 自带 hash 路由，#diag = 诊断与日志页），
 	// 不是新造的页面；见 DiagURL 的注释。
 	a.mDiag = systray.AddMenuItem("查看诊断", "打开面板的「诊断与日志」页")
@@ -279,6 +300,8 @@ func (a *App) bootSequence() {
 
 	a.mu.Lock()
 	a.lastOneLine = p.OneLine
+	a.lastPeersLine = peersMenuLine(p)
+	a.lastTrafficLine = trafficMenuLine(p)
 	a.overlayIP = validOverlayIP(p.OverlayIP)
 	a.fsm.On(eventFromProbe(p))
 	// 意图恢复只在「现在确实能起」时发：节点已在跑就别再打一次 connect。
@@ -462,21 +485,31 @@ func ensureDaemon() {
 
 func (a *App) clickLoop() {
 	// 测试可只构造部分菜单项；nil 的 ClickedCh 永不就绪，select 自然跳过。
-	var accelOn, accelDom <-chan struct{}
+	var accelOn, accelDom, refreshCh, cloudNodesCh <-chan struct{}
 	if a.mAccelOn != nil {
 		accelOn = a.mAccelOn.ClickedCh
 	}
 	if a.mAccelDom != nil {
 		accelDom = a.mAccelDom.ClickedCh
 	}
+	if a.mRefreshRoutes != nil {
+		refreshCh = a.mRefreshRoutes.ClickedCh
+	}
+	if a.mCloudNodes != nil {
+		cloudNodesCh = a.mCloudNodes.ClickedCh
+	}
 	for {
 		select {
 		case <-a.mToggle.ClickedCh:
 			a.onUserToggle()
+		case <-refreshCh:
+			go a.onUserRefreshRoutes()
 		case <-a.mCopyIP.ClickedCh:
 			a.copyOverlayIP()
 		case <-a.mPanel.ClickedCh:
 			a.openPanel()
+		case <-cloudNodesCh:
+			a.openCloudNodes()
 		case <-a.mDiag.ClickedCh:
 			a.openDiag()
 		case <-a.mAuto.ClickedCh:
@@ -667,6 +700,8 @@ func (a *App) refreshOnce() {
 	a.mu.Lock()
 	// 探不到就清空，别把上一轮的 one_line / overlay_ip 留在界面上冒充现状
 	a.lastOneLine = p.OneLine
+	a.lastPeersLine = peersMenuLine(p)
+	a.lastTrafficLine = trafficMenuLine(p)
 	a.overlayIP = validOverlayIP(p.OverlayIP)
 	ev := eventFromProbe(p)
 
@@ -712,16 +747,21 @@ func (a *App) snapshot() view {
 	if autoTitle == "" {
 		autoTitle = autoTitleUnknown
 	}
-	toggleTitle, toggleEnabled := toggleFor(a.fsm.State(), a.fsm.CanStart(), a.fsm.CanStop(), a.fsm.Busy())
+	st := a.fsm.State()
+	toggleTitle, toggleEnabled := toggleFor(st, a.fsm.CanStart(), a.fsm.CanStop(), a.fsm.Busy())
+	refreshEnabled := !a.fsm.Busy() && (st == StateRunning || st == StateDegraded)
 	return view{
-		seq:           a.renderSeq,
-		title:         title,
-		tooltip:       tooltip,
-		toggleTitle:   toggleTitle,
-		toggleEnabled: toggleEnabled,
-		overlayIP:     a.overlayIP,
-		autoTitle:     autoTitle,
-		icon:          iconKindFor(a.fsm.State()),
+		seq:            a.renderSeq,
+		title:          title,
+		tooltip:        tooltip,
+		peersLine:      a.lastPeersLine,
+		trafficLine:    a.lastTrafficLine,
+		toggleTitle:    toggleTitle,
+		toggleEnabled:  toggleEnabled,
+		refreshEnabled: refreshEnabled,
+		overlayIP:      a.overlayIP,
+		autoTitle:      autoTitle,
+		icon:           iconKindFor(st),
 	}
 }
 
@@ -793,6 +833,26 @@ func (a *App) acceptCopyIP(ip string) bool {
 	return true
 }
 
+func (a *App) acceptPeersLine(line string) bool {
+	a.renderMu.Lock()
+	defer a.renderMu.Unlock()
+	if line == a.pushedPeers {
+		return false
+	}
+	a.pushedPeers = line
+	return true
+}
+
+func (a *App) acceptTrafficLine(line string) bool {
+	a.renderMu.Lock()
+	defer a.renderMu.Unlock()
+	if line == a.pushedTraffic {
+		return false
+	}
+	a.pushedTraffic = line
+	return true
+}
+
 // push 把快照推给 systray。**mu 锁外**执行：darwin 腿是无条件 cgo，会派发到
 // 主线程，压在状态锁里等于让所有状态读写等一次 UI 往返。
 func (a *App) push(v view) {
@@ -806,6 +866,23 @@ func (a *App) push(v view) {
 	a.mAuto.SetTitle(v.autoTitle)
 	systray.SetTooltip(v.tooltip)
 
+	if a.mPeers != nil && a.acceptPeersLine(v.peersLine) {
+		if v.peersLine == "" {
+			a.mPeers.Hide()
+		} else {
+			a.mPeers.SetTitle(v.peersLine)
+			a.mPeers.Show()
+		}
+	}
+	if a.mTraffic != nil && a.acceptTrafficLine(v.trafficLine) {
+		if v.trafficLine == "" {
+			a.mTraffic.Hide()
+		} else {
+			a.mTraffic.SetTitle(v.trafficLine)
+			a.mTraffic.Show()
+		}
+	}
+
 	if a.acceptIcon(v.icon) {
 		systray.SetTemplateIcon(iconBytes(v.icon, true), iconBytes(v.icon, false))
 	}
@@ -816,6 +893,13 @@ func (a *App) push(v view) {
 	} else {
 		a.mToggle.Disable()
 	}
+	if a.mRefreshRoutes != nil {
+		if v.refreshEnabled {
+			a.mRefreshRoutes.Enable()
+		} else {
+			a.mRefreshRoutes.Disable()
+		}
+	}
 
 	// overlay_ip 是配置面的值，几乎从不变；变了才动菜单（Hide/Show 在 darwin
 	// 是一次主线程派发，Windows 是一次 Shell_NotifyIcon 级别的更新）。
@@ -825,6 +909,7 @@ func (a *App) push(v view) {
 		if v.overlayIP == "" {
 			a.mCopyIP.Hide()
 		} else {
+			a.mCopyIP.SetTitle("复制虚拟 IP (" + v.overlayIP + ")")
 			a.mCopyIP.SetTooltip("复制 " + v.overlayIP + " 到剪贴板")
 			a.mCopyIP.Show()
 		}
@@ -883,7 +968,18 @@ func (a *App) statusTextLocked() (title, tooltip string) {
 	return title, tooltip
 }
 
-func (a *App) openPanel() { a.openURL(PanelURL(a.base)) }
+func (a *App) openPanel()      { a.openURL(PanelURL(a.base)) }
+func (a *App) openCloudNodes() { a.openURL(CloudNodesURL(a.base)) }
+
+// onUserRefreshRoutes 托盘快捷刷新路由，成败均经 notice 上屏。
+func (a *App) onUserRefreshRoutes() {
+	if err := a.postCommand("refresh-routes"); err != nil {
+		a.notice("刷新路由失败：" + safeText(err.Error(), MaxMenuRunes))
+		return
+	}
+	a.notice("路由已刷新")
+	a.refreshOnce()
+}
 
 // openDiag 直接落在面板的「诊断与日志」页。
 //
@@ -1077,6 +1173,11 @@ type AutoStarter interface {
 // 业务面板在 Quasar SPA（webui-spa-playbook：无 fallback 业务台）。
 func PanelURL(base string) string {
 	return "http://" + base + "/gui/"
+}
+
+// CloudNodesURL 面板「我的设备」页。
+func CloudNodesURL(base string) string {
+	return "http://" + base + "/gui/cloud/nodes"
 }
 
 // DiagURL 面板「诊断与日志」页。基于 SPA 路由，不写旧 hash。

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -52,6 +53,17 @@ type Probe struct {
 	OverlayIP string
 	// OneLine 状态一言之。⚠️ 未经清洗，进 UI 前必须过 safeText（D20）。
 	OneLine string
+	// 扩展运行摘要（均来自同一份 /api/v1/node-status，零额外 HTTP 请求）。
+	NodeID      string
+	TunIface    string
+	PeersTotal  int
+	PeersRouted int
+	DirectPeers int
+	RelayPeers  int
+	UptimeSec   int64
+	RxBytes     int64
+	TxBytes     int64
+	Detail      string
 }
 
 // Prober 探针接口 —— 测试注入替身。
@@ -106,10 +118,22 @@ func (p *HTTPProber) Probe() (Probe, error) {
 	var env struct {
 		Success bool `json:"success"`
 		Data    *struct {
-			State     string `json:"state"`
-			OneLine   string `json:"one_line"`
-			ProcessUp bool   `json:"process_up"`
-			OverlayIP string `json:"overlay_ip"`
+			State       string `json:"state"`
+			OneLine     string `json:"one_line"`
+			ProcessUp   bool   `json:"process_up"`
+			OverlayIP   string `json:"overlay_ip"`
+			NodeID      string `json:"node_id"`
+			TunIface    string `json:"tun_iface"`
+			PeersTotal  int    `json:"peers_total"`
+			PeersRouted int    `json:"peers_routed"`
+			UptimeSec   int64  `json:"uptime_sec"`
+			RxBytes     int64  `json:"rx_bytes"`
+			TxBytes     int64  `json:"tx_bytes"`
+			Detail      string `json:"detail"`
+			Peers       []struct {
+				IsSelf bool   `json:"is_self"`
+				Link   string `json:"link"`
+			} `json:"peers"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxStatusBody)).Decode(&env); err != nil {
@@ -120,14 +144,118 @@ func (p *HTTPProber) Probe() (Probe, error) {
 	if !env.Success || env.Data == nil {
 		return Probe{Up: true}, nil
 	}
+	direct, relay := 0, 0
+	for _, peer := range env.Data.Peers {
+		if peer.IsSelf {
+			continue
+		}
+		switch peer.Link {
+		case "Direct", "direct":
+			direct++
+		case "Relay", "relay":
+			relay++
+		}
+	}
 	return Probe{
-		Up:        true,
-		Valid:     true,
-		NodeState: env.Data.State,
-		ProcessUp: env.Data.ProcessUp,
-		OverlayIP: env.Data.OverlayIP,
-		OneLine:   env.Data.OneLine,
+		Up:          true,
+		Valid:       true,
+		NodeState:   env.Data.State,
+		ProcessUp:   env.Data.ProcessUp,
+		OverlayIP:   env.Data.OverlayIP,
+		OneLine:     env.Data.OneLine,
+		NodeID:      env.Data.NodeID,
+		TunIface:    env.Data.TunIface,
+		PeersTotal:  env.Data.PeersTotal,
+		PeersRouted: env.Data.PeersRouted,
+		DirectPeers: direct,
+		RelayPeers:  relay,
+		UptimeSec:   env.Data.UptimeSec,
+		RxBytes:     env.Data.RxBytes,
+		TxBytes:     env.Data.TxBytes,
+		Detail:      env.Data.Detail,
 	}, nil
+}
+
+// formatBytes 把字节数格式化为紧凑人类可读字符串。
+func formatBytes(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.1f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.0f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+// formatUptime 把运行时长（秒）格式化为紧凑中文/短时长。
+func formatUptime(sec int64) string {
+	if sec <= 0 {
+		return ""
+	}
+	d := sec / 86400
+	h := (sec % 86400) / 3600
+	m := (sec % 3600) / 60
+	switch {
+	case d > 0:
+		return fmt.Sprintf("%dd %dh", d, h)
+	case h > 0:
+		return fmt.Sprintf("%dh %dm", h, m)
+	case m > 0:
+		return fmt.Sprintf("%dm", m)
+	default:
+		return fmt.Sprintf("%ds", sec)
+	}
+}
+
+// peersMenuLine 生成托盘「对端与网卡」只读摘要行；未连接时返回空串以便隐藏。
+func peersMenuLine(p Probe) string {
+	if !p.Up || !p.Valid || !p.ProcessUp {
+		return ""
+	}
+	var parts []string
+	if iface := safeText(p.TunIface, 24); iface != "" {
+		parts = append(parts, "网卡 "+iface)
+	}
+	if p.PeersTotal > 0 {
+		s := fmt.Sprintf("对端 %d/%d", p.PeersRouted, p.PeersTotal)
+		if p.DirectPeers > 0 || p.RelayPeers > 0 {
+			s += fmt.Sprintf("（直连 %d / 中继 %d）", p.DirectPeers, p.RelayPeers)
+		}
+		parts = append(parts, s)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return safeText(strings.Join(parts, " · "), MaxMenuRunes*2)
+}
+
+// trafficMenuLine 生成托盘「流量与运行时长」只读摘要行；无数据时返回空串以便隐藏。
+func trafficMenuLine(p Probe) string {
+	if !p.Up || !p.Valid || !p.ProcessUp {
+		return ""
+	}
+	var parts []string
+	if p.RxBytes > 0 || p.TxBytes > 0 {
+		parts = append(parts, fmt.Sprintf("流量 ↓%s ↑%s", formatBytes(p.RxBytes), formatBytes(p.TxBytes)))
+	}
+	if up := formatUptime(p.UptimeSec); up != "" {
+		parts = append(parts, "运行 "+up)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return safeText(strings.Join(parts, " · "), MaxMenuRunes*2)
 }
 
 // eventFromProbe 把探针结果映射成状态机事件。
