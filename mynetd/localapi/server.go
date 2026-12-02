@@ -86,6 +86,8 @@ type Server struct {
 	UTCPairResult func(peerID uint64, result, reason string) error
 	// GatewayStatus 返回与网关 WS 长连接的实时状态（组合根注入）。
 	GatewayStatus func() map[string]any
+	// AIProxyTransport 可注入的 HTTP Transport（供 /api/v1/ai/proxy 单元测试使用）。
+	AIProxyTransport http.RoundTripper
 }
 
 func NewServer(cfg Config) *Server {
@@ -108,6 +110,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/nodes/switch", s.withConfigMutation(s.handleNodesSwitch)) // D-10 / R5-1 焦点切换
 	s.mux.HandleFunc("/api/v1/nodes", s.handleNodesList)                                // R5-1 并行会话
 	s.mux.HandleFunc("/api/v1/relay", s.handleRelay)                                    // GUI→mynetd→gateway→后端平台面
+	s.mux.HandleFunc("/api/v1/ai/proxy", s.handleAIProxy)                               // 本机 BYO AI 防 CORS 流式转发
 	s.mux.HandleFunc("/api/v1/config/gateway", s.withConfigMutation(s.handleConfigGateway))
 	s.mux.HandleFunc("/gui/", s.handleGUI) // mynet_gui 控制台（API 走 relay）
 	// 向导端点是 **API 不是 UI**，不随 embed 构建标签开合：
