@@ -161,7 +161,12 @@ func nodeList() int {
 func nodeClaim(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "用法: mynet node claim <node-id> [--vpn-type gnb|wireguard] [--endpoint host:port] [--back-pub HEX]")
+		fmt.Fprintln(os.Stderr, "  或: mynet node claim --token <64-hex一次性引导Token> [--vpn-type gnb|wireguard]")
 		return 2
+	}
+	// 免登录一次性引导 Token 路径：零用户 JWT 进终端
+	if args[0] == "--token" {
+		return nodeClaimWithToken(args)
 	}
 	nodeID := args[0]
 	// 防御：`--help` 这类标志位不能当 node-id。
@@ -170,6 +175,7 @@ func nodeClaim(args []string) int {
 	if strings.HasPrefix(nodeID, "-") {
 		fmt.Fprintf(os.Stderr, "✗ node-id 不能以 - 开头（得到 %q）\n", nodeID)
 		fmt.Fprintln(os.Stderr, "  用法: mynet node claim <node-id> [--vpn-type gnb|wireguard] …")
+		fmt.Fprintln(os.Stderr, "  或:   mynet node claim --token <64-hex> [--vpn-type gnb|wireguard]")
 		fmt.Fprintln(os.Stderr, "  帮助: mynet node   （不带子命令）")
 		return 2
 	}
@@ -323,6 +329,119 @@ func nodeClaim(args []string) int {
 	fmt.Println("\nclaim 完成：密钥已生成、公钥已上传、配置已渲染。")
 	fmt.Printf("启动隧道: sudo %s service start %s\n", os.Args[0], vpnType)
 	fmt.Printf("装成服务: sudo %s install --gateways <wss://…>\n", os.Args[0])
+	return 0
+}
+
+// nodeClaimWithToken 免登录一次性引导 Token 认领路径（零用户 JWT 进终端）。
+//
+// 流程：本地生成密钥对 → 经本机 mynetd 中继调 POST /api/v1/system/node-claim（单次消费即焚）
+// → 拿到 node_id / tenant_id / back_pub_hex → 落盘 conf/online/<node_id>/（私钥 0600 + meta.json）
+// → 执行 mynet check 验收。重启 mynetd 后即可自动拉取 bundle 并上线。
+func nodeClaimWithToken(args []string) int {
+	token := ""
+	vpnType := "gnb"
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--token":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "✗ --token 需要 64 位十六进制引导 Token")
+				return 2
+			}
+			i++
+			token = strings.TrimSpace(args[i])
+		case "--vpn-type":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "✗ --vpn-type 需要 gnb|wireguard")
+				return 2
+			}
+			i++
+			vpnType = strings.TrimSpace(args[i])
+		default:
+			fmt.Fprintf(os.Stderr, "✗ 未知参数: %s\n", args[i])
+			return 2
+		}
+	}
+	if len(token) != 64 {
+		fmt.Fprintln(os.Stderr, "✗ 无效的引导 Token（长度须为 64 位十六进制）")
+		return 2
+	}
+	if vpnType != "gnb" && vpnType != "wireguard" {
+		fmt.Fprintf(os.Stderr, "✗ 不支持的 VPN 类型: %q（仅支持 gnb|wireguard）\n", vpnType)
+		return 2
+	}
+
+	// 1) 仅在本机生成私钥，绝不上传私钥
+	priv, pub, algo, err := keys.GenerateNodeKeys(vpnType)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "✗ 本地生成密钥对失败:", err)
+		return 1
+	}
+
+	// 2) 免登录经本机 mynetd 中继调 POST /api/v1/system/node-claim
+	c := newBackClient("")
+	raw, code, err := c.doJSON("POST", "/api/v1/system/node-claim", map[string]string{
+		"claim_token": token,
+		"public_key":  pub,
+		"algorithm":   algo,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ 引导认领失败（HTTP %d）: %v\n", code, err)
+		return 1
+	}
+
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			NodeID     json.RawMessage `json:"node_id"`
+			TenantID   json.RawMessage `json:"tenant_id"`
+			NodeName   string          `json:"node_name"`
+			VpnType    string          `json:"vpn_type"`
+			BackPubHex string          `json:"back_pub_hex"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil || !resp.Success {
+		fmt.Fprintln(os.Stderr, "✗ 引导认领响应解析失败")
+		return 1
+	}
+
+	nodeID := strings.Trim(strings.TrimSpace(string(resp.Data.NodeID)), `"`)
+	tenantID := strings.Trim(strings.TrimSpace(string(resp.Data.TenantID)), `"`)
+	backPub := strings.TrimSpace(resp.Data.BackPubHex)
+	if resp.Data.VpnType != "" {
+		vpnType = resp.Data.VpnType
+	}
+	if nodeID == "" || backPub == "" {
+		fmt.Fprintln(os.Stderr, "✗ 后端未返回完整的 node_id / back_pub_hex")
+		return 1
+	}
+	if tenantID == "" {
+		tenantID = "default"
+	}
+
+	// 3) 初始化配置树并写入本地私钥（0600）与 meta.json
+	if rc := cmdSetupV2([]string{
+		"--online",
+		"--tenant", tenantID,
+		"--vpn-type", vpnType,
+		"--node-id", nodeID,
+		"--back-pub", backPub,
+	}); rc != 0 {
+		return rc
+	}
+	dir, err := utils.NodeRuntimeDir(utils.NodeFormOnline, nodeID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "✗ 定位节点目录失败:", err)
+		return 1
+	}
+	if err := keys.WriteNodeKeys(dir, priv, pub, algo, nodeID, backPub); err != nil {
+		fmt.Fprintln(os.Stderr, "✗ 写入节点密钥失败:", err)
+		return 1
+	}
+
+	fmt.Printf("✓ 免登录认领成功：node_id=%s (%s), vpn=%s, back_pub_hex 已写入\n", nodeID, resp.Data.NodeName, vpnType)
+	fmt.Println("▸ 正在运行 mynet check 自检：")
+	_ = cmdCheck(nil)
+	fmt.Println("提示：重启 mynetd 后将自动拉取配置包并上线。")
 	return 0
 }
 
