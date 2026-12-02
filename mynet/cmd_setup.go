@@ -4,7 +4,9 @@ package mynet
 // 落盘面已迁到 setup_v2.go（conf/local · conf/online），不再写 mynet.conf。
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -46,12 +48,43 @@ func cmdStatus(_ []string) int {
 
 func cmdCheck(_ []string) int {
 	fail := 0
+	home := utils.GetMyNetHome()
+
 	if _, err := readSystemSnapshot(); err != nil {
-		fmt.Println("✗ system.json 缺失 — mynet detector")
+		fmt.Println("✗ system.json 缺失 — 先执行 mynet detector")
 		fail = 1
 	} else {
 		fmt.Println("✓ system.json")
 	}
+
+	// 检查网关配置
+	if gws, src, err := utils.ResolveGateways(); err != nil || len(gws) == 0 {
+		fmt.Println("✗ gateways 未配置 — 设置 MYNET_GATEWAYS 或 conf/gateways.json")
+		fail = 1
+	} else {
+		fmt.Printf("✓ gateways (%s): %s\n", src, strings.Join(gws, ", "))
+	}
+
+	// 检查节点身份（meta.json 含 back_pub_hex）与私钥权限（0600）
+	if ok, msg := checkNodeIdentitySecurity(home); !ok {
+		fmt.Println("✗ node_identity:", msg)
+		fail = 1
+	} else {
+		fmt.Println("✓ node_identity:", msg)
+	}
+
+	// 检查 gnb 四件套同构建/同批性（R2）
+	if gnbPath := findLocalGnbBinary(home); gnbPath != "" {
+		if err := utils.CheckGNBSuite(gnbPath); err != nil {
+			fmt.Println("✗ gnb_suite:", err)
+			fail = 1
+		} else {
+			fmt.Printf("✓ gnb_suite: %s (%s)\n", gnbPath, utils.GnbSuiteVersion(gnbPath))
+		}
+	} else {
+		fmt.Println("· gnb 未找到（gnb 驱动不可用）")
+	}
+
 	// iproute2 仅 Linux 必需；桌面平台路由由 route/netstat 承担，
 	// 缺失不算失败（此前 mac/win 上必报「✗ ip 不可用」——平台误判）。
 	if goos() == "linux" {
@@ -96,4 +129,83 @@ func short(s string) string {
 		return s[:12]
 	}
 	return s
+}
+
+func checkNodeIdentitySecurity(home string) (bool, string) {
+	patterns := []string{
+		filepath.Join(home, "conf", "nodes", "*", "meta.json"),
+		filepath.Join(home, "conf", "*", "nodes", "*", "meta.json"),
+		filepath.Join(home, "conf", "*", "meta.json"),
+	}
+	metaPath := ""
+	for _, pat := range patterns {
+		matches, _ := filepath.Glob(pat)
+		for _, m := range matches {
+			if _, err := os.Stat(m); err == nil {
+				metaPath = m
+				break
+			}
+		}
+		if metaPath != "" {
+			break
+		}
+	}
+	if metaPath == "" {
+		return false, "未找到 meta.json（先执行 mynet node claim 或 mynet config keys sync）"
+	}
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return false, fmt.Sprintf("读取 %s 失败: %v", metaPath, err)
+	}
+	var meta struct {
+		NodeID     json.RawMessage `json:"node_id"`
+		BackPubHex string          `json:"back_pub_hex"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return false, fmt.Sprintf("解析 %s 失败: %v", metaPath, err)
+	}
+	nid := strings.Trim(strings.TrimSpace(string(meta.NodeID)), `"`)
+	if nid == "" || nid == "0" || nid == "null" {
+		return false, fmt.Sprintf("%s 缺少 node_id", metaPath)
+	}
+	if len(strings.TrimSpace(meta.BackPubHex)) != 64 {
+		return false, fmt.Sprintf("%s 缺少有效 back_pub_hex（执行 mynet config keys sync 回填）", metaPath)
+	}
+	keysDir := filepath.Join(filepath.Dir(metaPath), "keys")
+	entries, err := os.ReadDir(keysDir)
+	if err != nil {
+		return false, fmt.Sprintf("缺少 keys 目录: %s", keysDir)
+	}
+	privPath := ""
+	for _, e := range entries {
+		if !e.IsDir() && (strings.HasSuffix(e.Name(), ".private") || e.Name() == "private.key" || strings.HasSuffix(e.Name(), ".key")) {
+			privPath = filepath.Join(keysDir, e.Name())
+			break
+		}
+	}
+	if privPath == "" {
+		return false, fmt.Sprintf("node_id=%s 缺少私钥文件", nid)
+	}
+	if goos() != "windows" {
+		if fi, err := os.Stat(privPath); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			return false, fmt.Sprintf("私钥权限过宽 (%04o): %s（应收敛为 0600）", fi.Mode().Perm(), privPath)
+		}
+	}
+	return true, fmt.Sprintf("node_id=%s, back_pub_hex=ok, key=%s", nid, filepath.Base(privPath))
+}
+
+func findLocalGnbBinary(home string) string {
+	name := utils.ExeName("gnb")
+	candidates := []string{
+		filepath.Join(home, "bin", name),
+		filepath.Join(home, "driver", "gnb", "bin", name),
+		filepath.Join("/usr/local/bin", name),
+		filepath.Join("/usr/sbin", name),
+	}
+	for _, cand := range candidates {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
 }
