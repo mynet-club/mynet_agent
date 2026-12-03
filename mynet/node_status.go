@@ -79,10 +79,20 @@ type NodeStatus struct {
 	// Peers 含本机那一行 + 每个对端一行。每行三件事：
 	// 配置里有没有、OS 路由装没装、链路通不通（gnb_ctl 有则给）。
 	Peers []PeerRow `json:"peers"`
+	// IndexNodes 本机 address.conf 中配置的 GNB Index 索引/协调节点，供拓扑图展示。
+	IndexNodes []IndexNodeRow `json:"index_nodes,omitempty"`
 	// RouteConfText route.conf 原文（本机在前、节点一律 /32），供「配置」折叠区
 	RouteConfText string `json:"route_conf_text,omitempty"`
 	// SystemRoutesText 系统路由表摘录（netstat/route），供「系统路由」标签
 	SystemRoutesText string `json:"system_routes_text,omitempty"`
+}
+
+// IndexNodeRow GNB address.conf 中的索引节点条目（i|node_id|addr|port）。
+type IndexNodeRow struct {
+	NodeID string `json:"node_id,omitempty"`
+	Addr   string `json:"addr"`
+	Port   int    `json:"port,omitempty"`
+	Kind   string `json:"kind,omitempty"`
 }
 
 // PeerRow 对端表一行。Routed 是内核路由是否装上 —— 这是 DEGRADED 的判据。
@@ -705,6 +715,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	if b, err := os.ReadFile(filepath.Join(gnbConf, "route.conf")); err == nil {
 		st.RouteConfText = string(b)
 	}
+	st.IndexNodes = loadIndexNodes(filepath.Join(gnbConf, "address.conf"))
 	st.SystemRoutesText = dumpSystemRoutes()
 
 	// ── ④ 判状态 ─────────────────────────────────────────

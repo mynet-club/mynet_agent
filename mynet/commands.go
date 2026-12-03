@@ -120,13 +120,20 @@ func Run(args []string) int {
 	case "route":
 		// route doctor —— 连通性机测子集（N4）
 		// route exists —— G3：OS 路由存在性（mynetd 经 Ops，不自己 exec ip/route）
+		// route add/del —— 本机系统路由增删（保护默认/回环/组播路由）
 		if len(rest) > 0 && rest[0] == "doctor" {
 			return cmdRouteDoctor(rest[1:])
 		}
 		if len(rest) > 0 && rest[0] == "exists" {
 			return cmdRouteExists(rest[1:])
 		}
-		fmt.Fprintln(os.Stderr, "用法: mynet route doctor [--json] [--peer VIP]... | mynet route exists --dest CIDR | --host IP")
+		if len(rest) > 0 && rest[0] == "add" {
+			return cmdRouteAdd(rest[1:])
+		}
+		if len(rest) > 0 && (rest[0] == "del" || rest[0] == "delete") {
+			return cmdRouteDel(rest[1:])
+		}
+		fmt.Fprintln(os.Stderr, "用法: mynet route doctor|exists|add|del ...")
 		return 2
 	case "firewall":
 		// firewall doctor —— 两层检查：云侧清单 + 机内 nft/iptables（N5）
