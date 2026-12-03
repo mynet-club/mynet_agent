@@ -212,7 +212,8 @@ end
 if cmd == "apply" or cmd == "refresh-routes" then
   local node = try_require("luci.model.mynet.node")
   if flags["clear"] then
-    node.clear_routes(nid())
+    local ok, err = node.clear_routes(nid())
+    if ok ~= true then fail(err or "clear routes failed") end
     out("cleared")
     os.exit(0)
   end

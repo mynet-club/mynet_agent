@@ -13,13 +13,17 @@ import (
 //
 // 安全边界：
 //   - 仅接受合法 IPv4/CIDR；
-//   - 删除操作硬拒绝默认路由（default / 0.0.0.0/0）、回环（127.0.0.0/8）、
+//   - 增删操作均硬拒绝默认路由（default / 0.0.0.0/0）、回环（127.0.0.0/8）、
 //     链路本地（169.254.0.0/16）、组播（224.0.0.0/4）与广播（255.255.255.255），
-//     防止界面误删导致本机断网或无法访问 127.0.0.1:8096。
+//     防止界面误改导致本机断网或无法访问 127.0.0.1:8096。
 func cmdRouteAdd(args []string) int {
 	dest, via, dev, err := parseRouteManageArgs(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
+		return 2
+	}
+	if isProtectedSystemRoute(dest) {
+		fmt.Fprintf(os.Stderr, "拒绝添加受保护的系统路由: %s\n", dest)
 		return 2
 	}
 	if via == "" && dev == "" {
