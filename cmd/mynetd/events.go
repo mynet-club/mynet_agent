@@ -383,12 +383,40 @@ func (d *eventDispatcher) runCommandPull(commandID string) {
 	})
 }
 
+// remoteCommandsAllowed 读取 conf/mynetd.json 的 accept_remote_commands 开关。
+// 缺文件或缺字段时默认 true（保持存量节点默认接受云端运维指令）。
+func remoteCommandsAllowed() bool {
+	p := filepath.Join(utils.ConfDir(), "mynetd.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return true
+	}
+	var cfg struct {
+		AcceptRemoteCommands *bool `json:"accept_remote_commands"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil || cfg.AcceptRemoteCommands == nil {
+		return true
+	}
+	return *cfg.AcceptRemoteCommands
+}
+
 // executeOne 执行一条命令并回报结果。
 //
 // 映射不了 op 时**照样回报失败**，不能静默丢弃：后端侧那条命令已被标记为
 // 「执行中」，不回报就会永远卡在那个状态（CPI-4 的教训：静默失效最难查）。
 func (d *eventDispatcher) executeOne(ctx context.Context, cmd pendingCommand) {
 	id := cmd.ID.String()
+
+	if !remoteCommandsAllowed() {
+		d.logf("command: 本机已关闭「接受云端远程监控与指令」（accept_remote_commands=false），拒绝执行 %s (id=%s)",
+			cmd.Command, id)
+		d.reportResult(ctx, commands.Result{
+			ID:    id,
+			OK:    false,
+			Error: "remote monitoring/commands disabled by local policy",
+		})
+		return
+	}
 
 	op, ok := commands.OpFromBackCommand(cmd.Command)
 	if !ok {
