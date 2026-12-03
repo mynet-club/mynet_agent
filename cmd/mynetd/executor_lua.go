@@ -65,7 +65,7 @@ func execLuaStd(argv []string) (string, string, error) {
 // Lua 桩只摸 init.d 只有「持进程」半条链 —— GUI/面板起隧道会变成「起了没路由」。
 func goNativeInLua(cmd string) bool {
 	switch cmd {
-	case "config", "setup", "plugin", "proxy", "service":
+	case "config", "setup", "plugin", "proxy", "service", "node-status", "route":
 		return true
 	}
 	return false
