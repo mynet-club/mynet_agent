@@ -720,10 +720,52 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
+	type peerRowMeta struct {
+		outIdx     int
+		pairID     uint64
+		pairGen    uint64
+		expiresAt  uint64
+		wantExport bool
+		leaseValid bool
+	}
+	betterPeerRow := func(a, b peerRowMeta) bool {
+		if a.wantExport != b.wantExport {
+			return a.wantExport
+		}
+		if a.leaseValid != b.leaseValid {
+			return a.leaseValid
+		}
+		if a.expiresAt != b.expiresAt {
+			return a.expiresAt > b.expiresAt
+		}
+		if a.pairGen != b.pairGen {
+			return a.pairGen > b.pairGen
+		}
+		return a.pairID > b.pairID
+	}
+
 	updated := 0
 	seenPairs := make(map[uint64]bool, len(lines))
+	seenPeers := make(map[uint64]peerRowMeta, len(lines))
 	outLines := make([]string, 0, len(lines)+len(installed))
 	outLines = append(outLines, "") // header placeholder
+	recordPeerRow := func(peerID uint64, row string, meta peerRowMeta) {
+		if prev, dup := seenPeers[peerID]; dup {
+			updated++
+			if betterPeerRow(meta, prev) {
+				meta.outIdx = prev.outIdx
+				outLines[prev.outIdx] = row
+				seenPeers[peerID] = meta
+				logf("utc.conf deduplicated peer=%d keeping pair_id=%d over stale pair_id=%d", peerID, meta.pairID, prev.pairID)
+			} else {
+				logf("utc.conf deduplicated peer=%d dropping stale pair_id=%d (kept pair_id=%d)", peerID, meta.pairID, prev.pairID)
+			}
+			return
+		}
+		meta.outIdx = len(outLines)
+		outLines = append(outLines, row)
+		seenPeers[peerID] = meta
+	}
 	for _, line := range lines[1:] {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -733,13 +775,14 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 		if len(fields) != wantFields || fields[0] != "peer" {
 			return 0, configGen, fmt.Errorf("unrecognized utc.conf peer row in %s", opts.UTCConfPath)
 		}
+		peerID, err0 := strconv.ParseUint(fields[1], 10, 64)
 		pairID, err1 := strconv.ParseUint(fields[2], 10, 64)
 		pairGen, err2 := strconv.ParseUint(fields[3], 10, 64)
 		mode, err3 := strconv.ParseUint(fields[modeIdx], 10, 8)
 		expiresAt, err4 := strconv.ParseUint(fields[expiresIdx], 10, 64)
 		family, err5 := strconv.ParseUint(fields[familyIdx], 10, 8)
 		port, err6 := strconv.ParseUint(fields[portIdx], 10, 16)
-		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil || err6 != nil {
+		if err0 != nil || err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil || err6 != nil {
 			return 0, configGen, fmt.Errorf("invalid numeric field in utc.conf peer row")
 		}
 
@@ -754,6 +797,9 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 		inst, hasLease := installed[pairID]
 
 		if opts.DisableFailOpen {
+			rowText := trimmed
+			rowGen := pairGen
+			rowExp := expiresAt
 			if mode == exportMode && hasLease {
 				if inst.PairGen > pairGen || (inst.PairGen == pairGen && inst.ExpiresAt > expiresAt) {
 					fields[3] = strconv.FormatUint(inst.PairGen, 10)
@@ -761,12 +807,19 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 					if inst.Manifest != "" {
 						fields[manifestIdx] = inst.Manifest
 					}
-					outLines = append(outLines, strings.Join(fields, " "))
+					rowText = strings.Join(fields, " ")
+					rowGen = inst.PairGen
+					rowExp = inst.ExpiresAt
 					updated++
-					continue
 				}
 			}
-			outLines = append(outLines, trimmed)
+			recordPeerRow(peerID, rowText, peerRowMeta{
+				pairID:     pairID,
+				pairGen:    rowGen,
+				expiresAt:  rowExp,
+				wantExport: mode == exportMode,
+				leaseValid: hasLease && inst.ExpiresAt > nowUnix,
+			})
 			continue
 		}
 
@@ -804,7 +857,10 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 					if inst.Manifest != "" {
 						fields[manifestIdx] = inst.Manifest
 					}
-					outLines = append(outLines, strings.Join(fields, " "))
+					recordPeerRow(peerID, strings.Join(fields, " "), peerRowMeta{
+						pairID: pairID, pairGen: nextPairGen, expiresAt: inst.ExpiresAt,
+						wantExport: true, leaseValid: true,
+					})
 					updated++
 					continue
 				}
@@ -822,18 +878,26 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 						nextPairGen = pairGen + 1
 					}
 					fields[3] = strconv.FormatUint(nextPairGen, 10)
+					rowExp := expiresAt
 					if inst.ExpiresAt > expiresAt {
 						fields[expiresIdx] = strconv.FormatUint(inst.ExpiresAt, 10)
+						rowExp = inst.ExpiresAt
 					}
 					if inst.Manifest != "" {
 						fields[manifestIdx] = inst.Manifest
 					}
-					outLines = append(outLines, strings.Join(fields, " "))
+					recordPeerRow(peerID, strings.Join(fields, " "), peerRowMeta{
+						pairID: pairID, pairGen: nextPairGen, expiresAt: rowExp,
+						wantExport: true, leaseValid: true,
+					})
 					updated++
 					continue
 				}
 			}
-			outLines = append(outLines, trimmed)
+			recordPeerRow(peerID, trimmed, peerRowMeta{
+				pairID: pairID, pairGen: pairGen, expiresAt: expiresAt,
+				wantExport: true, leaseValid: true,
+			})
 			continue
 		}
 
@@ -858,14 +922,20 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 				fields[addrIdx] = zeroAddrHex32
 				fields[portIdx] = "0"
 				fields[scopeIdx] = "0"
-				outLines = append(outLines, strings.Join(fields, " "))
+				recordPeerRow(peerID, strings.Join(fields, " "), peerRowMeta{
+					pairID: pairID, pairGen: nextPairGen, expiresAt: 0,
+					wantExport: false, leaseValid: leaseValid,
+				})
 				updated++
 				continue
 			}
 		} else if mode == 0 {
 			state.downTicks[key] = 0
 		}
-		outLines = append(outLines, trimmed)
+		recordPeerRow(peerID, trimmed, peerRowMeta{
+			pairID: pairID, pairGen: pairGen, expiresAt: expiresAt,
+			wantExport: false, leaseValid: leaseValid,
+		})
 	}
 
 	// A hub-issued lease is the authorization for the pair. If gnb's utc.conf
@@ -922,14 +992,26 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 
 			// Respect Fail-Open dual gate when materializing a new row: only start
 			// in EXPORT when user enabled UTC, bridge is up, and lease is unexpired.
+			leaseValid := lease.ExpiresAt > nowUnix
 			rowMode := exportMode
+			wantExport := true
 			if !opts.DisableFailOpen {
-				leaseValid := lease.ExpiresAt > nowUnix
 				st, hasBridge := bridges[pairID]
 				bridgeUp := hasBridge && st.BridgeUp && st.Alive
-				if !(userEnabled && bridgeUp && leaseValid) {
+				wantExport = userEnabled && bridgeUp && leaseValid
+				if !wantExport {
 					rowMode = 0
 				}
+			}
+			candMeta := peerRowMeta{
+				pairID:     lease.PairID,
+				pairGen:    lease.PairGen,
+				expiresAt:  lease.ExpiresAt,
+				wantExport: wantExport,
+				leaseValid: leaseValid,
+			}
+			if prev, exists := seenPeers[peerID]; exists && !betterPeerRow(candMeta, prev) {
+				continue
 			}
 			fields := []string{
 				"peer",
@@ -953,9 +1035,20 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 					lease.Manifest,
 				)
 			}
-			outLines = append(outLines, strings.Join(fields, " "))
-			updated++
-			logf("utc.conf added pair_id=%d peer=%d mode=%d (from installed lease)", pairID, peerID, rowMode)
+			rowText := strings.Join(fields, " ")
+			if prev, exists := seenPeers[peerID]; exists {
+				candMeta.outIdx = prev.outIdx
+				outLines[prev.outIdx] = rowText
+				seenPeers[peerID] = candMeta
+				updated++
+				logf("utc.conf replaced pair_id=%d->%d peer=%d mode=%d (from installed lease)", prev.pairID, pairID, peerID, rowMode)
+			} else {
+				candMeta.outIdx = len(outLines)
+				outLines = append(outLines, rowText)
+				seenPeers[peerID] = candMeta
+				updated++
+				logf("utc.conf added pair_id=%d peer=%d mode=%d (from installed lease)", pairID, peerID, rowMode)
+			}
 		}
 	}
 

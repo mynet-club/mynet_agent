@@ -880,3 +880,109 @@ func TestReconcileAddsMissingRowForBSideUsingSourcePeer(t *testing.T) {
 		t.Fatalf("B-side row missing:\n%s\nwant row: %s", string(got), wantRow)
 	}
 }
+
+func TestReconcileUTCConfReplacesRevokedPairIDAndSelfHealsDuplicates(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "utcd")
+	utcdConf := filepath.Join(tmp, "utcd.conf")
+	utcConf := filepath.Join(tmp, "utc.conf")
+
+	const (
+		localID  = uint64(3764021915150630)
+		peerID   = uint64(3722810996882027)
+		oldPair  = uint64(1656921622541363)
+		newPair  = uint64(2182589903044120)
+		nowUnix  = uint64(1796400000)
+		newExp   = uint64(1796490000)
+		manifest = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+
+	utcdBody := strings.Join([]string{
+		"config_version=3",
+		"state_dir=" + stateDir,
+		fmt.Sprintf("peer.n178.transport_id=%d", peerID),
+		"peer.n178.udp_bind=127.0.0.1:19100",
+	}, "\n") + "\n"
+	if err := os.WriteFile(utcdConf, []byte(utcdBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: utc.conf has old revoked pair in DIRECT mode, while utcd installed newPair with active bridge.
+	initial := strings.Join([]string{
+		fmt.Sprintf("utc-v2 mynet-prod nodeMac %d 10 04e7377f29aacd2dfc3d1adee7650150 4857 3", localID),
+		fmt.Sprintf("peer %d %d 18 0 1 1 0 0 %s 0 0 %s", peerID, oldPair, zeroAddrHex32, manifest),
+	}, "\n") + "\n"
+	if err := os.WriteFile(utcConf, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	newDir := filepath.Join(stateDir, "pairs", fmt.Sprintf("%d-b", newPair))
+	if err := os.MkdirAll(newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leaseBody := fmt.Sprintf(`{"version":1,"pair_id":%d,"pair_gen":6,"expires_at":%d,"manifest":"%s","target_peer_id":%d,"source_transport_id":"%d"}`,
+		newPair, newExp, manifest, localID, peerID)
+	for _, name := range []string{"lease-a-to-b.json", "lease-b-to-a.json"} {
+		if err := os.WriteFile(filepath.Join(newDir, name), []byte(leaseBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bridgeBody := fmt.Sprintf("bridge_up=1\npair_id=%d\npair_gen=6\nexpires_at=%d\nupdated_at=%d\npid=12345\n", newPair, newExp, nowUnix)
+	if err := os.WriteFile(filepath.Join(newDir, "bridge.status"), []byte(bridgeBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	enabled := true
+	updated, _, err := ReconcileUTCConf(ReconcileOptions{
+		StateDir:       stateDir,
+		UTCConfPath:    utcConf,
+		UTCDConfPath:   utcdConf,
+		NowUnix:        nowUnix,
+		UserEnabled:    &enabled,
+		ProcessAliveFn: func(pid int) bool { return pid == 12345 },
+	}, nil)
+	if err != nil {
+		t.Fatalf("reconcile replace: %v", err)
+	}
+	if updated != 1 {
+		t.Fatalf("want updated=1, got %d", updated)
+	}
+	proj, err := readProjection(utcConf)
+	if err != nil {
+		t.Fatalf("readProjection after replace must be canonical (no duplicate peer): %v", err)
+	}
+	if len(proj.Peers) != 1 || proj.Peers[0].PeerID != peerID || proj.Peers[0].PairID != newPair || proj.Peers[0].Mode != 2 {
+		t.Fatalf("unexpected projection peers after replace: %+v", proj.Peers)
+	}
+
+	// Case 2: utc.conf already corrupted with duplicate peer rows -> self-heals to active pair.
+	corrupted := strings.Join([]string{
+		fmt.Sprintf("utc-v2 mynet-prod nodeMac %d 20 04e7377f29aacd2dfc3d1adee7650150 4857 3", localID),
+		fmt.Sprintf("peer %d %d 18 0 1 1 0 0 %s 0 0 %s", peerID, oldPair, zeroAddrHex32, manifest),
+		fmt.Sprintf("peer %d %d 6 2 1 1 %d 4 00000000000000000000ffff7f000001 19100 0 %s", peerID, newPair, newExp, manifest),
+	}, "\n") + "\n"
+	if err := os.WriteFile(utcConf, []byte(corrupted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated, _, err = ReconcileUTCConf(ReconcileOptions{
+		StateDir:       stateDir,
+		UTCConfPath:    utcConf,
+		UTCDConfPath:   utcdConf,
+		NowUnix:        nowUnix,
+		UserEnabled:    &enabled,
+		ProcessAliveFn: func(pid int) bool { return pid == 12345 },
+	}, nil)
+	if err != nil {
+		t.Fatalf("reconcile self-heal: %v", err)
+	}
+	if updated == 0 {
+		t.Fatalf("expected self-heal update > 0")
+	}
+	proj, err = readProjection(utcConf)
+	if err != nil {
+		t.Fatalf("readProjection after self-heal must succeed: %v", err)
+	}
+	if len(proj.Peers) != 1 || proj.Peers[0].PairID != newPair || proj.Peers[0].Mode != 2 {
+		t.Fatalf("unexpected projection peers after self-heal: %+v", proj.Peers)
+	}
+}
