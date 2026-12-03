@@ -307,6 +307,10 @@ stop_gnb_instance() {
 
 	for pid in $(pidof gnb_es 2>/dev/null); do
 		exe=$(readlink "/proc/${pid}/exe" 2>/dev/null) || continue
+		# 二进制被替换后，旧进程的 exe 链接带 " (deleted)" 后缀（升级时必然出现）。
+		# 不剥掉它，下面的路径比对恒失败 —— 旧 gnb_es 会继续持着旧 ctl block 存活，
+		# 重启后的新 gnb 全部 InDirect（2026-12-03 n182 整套升级实测）。
+		exe=${exe% (deleted)}
 		[ "$exe" = "$es_bin" ] || continue
 		ppid=$(awk '{print $4}' "/proc/${pid}/stat" 2>/dev/null) || continue
 		case " $owned " in
