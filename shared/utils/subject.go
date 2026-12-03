@@ -87,6 +87,13 @@ func ScanGnbProcs() ([]GnbProc, error) {
 }
 
 func scanGnbProcsUnix() ([]GnbProc, error) {
+	// Linux 直接扫 /proc：BusyBox `ps` 不认 -ax/-o（OpenWrt 上必然 exit 1），
+	// 而 /proc/<pid>/cmdline 是同一真相源且零依赖。
+	if runtime.GOOS == "linux" {
+		if procs, err := scanGnbProcsProc(); err == nil {
+			return procs, nil
+		}
+	}
 	out, err := exec.Command("ps", "-ax", "-o", "pid=,command=").Output()
 	if err != nil {
 		return nil, fmt.Errorf("ps 扫 gnb 进程: %w", err)
@@ -107,6 +114,36 @@ func scanGnbProcsUnix() ([]GnbProc, error) {
 		}
 		cmd := fields[1]
 		if !looksLikeGnbCmd(cmd) {
+			continue
+		}
+		p := GnbProc{PID: pid, RawCmd: cmd}
+		p.Exe, p.ConfDir, p.Systemd, p.Index = parseGnbCmd(cmd)
+		if link, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+			p.Exe = link
+		}
+		procs = append(procs, p)
+	}
+	return procs, nil
+}
+
+// scanGnbProcsProc 扫 /proc/<pid>/cmdline 找 gnb 进程（Linux，BusyBox 安全）。
+func scanGnbProcsProc() ([]GnbProc, error) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, fmt.Errorf("扫 /proc: %w", err)
+	}
+	var procs []GnbProc
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		cmd := strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", " "))
+		if cmd == "" || !looksLikeGnbCmd(cmd) {
 			continue
 		}
 		p := GnbProc{PID: pid, RawCmd: cmd}
@@ -331,6 +368,21 @@ func pickByMode(nodes []GnbProc, opts ResolveOpts) *GnbProc {
 	return nil
 }
 
+// gnbBinDirs 标准二进制位（按优先级）。
+// 只有 home 就是平台默认 home 时才按 exe 反推 <prefix>/bin —— MYNET_HOME 指向
+// 临时树/测试树时，宿主机自身的安装位不属于这棵树（否则 tests 会捡到宿主 gnb）。
+func gnbBinDirs(home string) []string {
+	var dirs []string
+	if p := os.Getenv("MYNET_PREFIX"); p != "" {
+		dirs = append(dirs, filepath.Join(p, "bin"))
+	}
+	if filepath.Clean(home) == filepath.Clean(PlatformDefaultHome()) {
+		dirs = append(dirs, PrefixBinDir())
+	}
+	dirs = append(dirs, filepath.Join(home, "bin"))
+	return dirs
+}
+
 func fallbackNoProcess(all []GnbProc, opts ResolveOpts, scanErr error) (*Subject, error) {
 	home := opts.Home
 	if home == "" {
@@ -355,14 +407,33 @@ func fallbackNoProcess(all []GnbProc, opts ResolveOpts, scanErr error) (*Subject
 	}
 	s.NodeID = nodeID
 
+	// 节点唯一存放位（D4-E）：<home>/conf/<form>/<nodeId>/；旧 driver/gnb/conf 只作回退。
 	confDir := opts.ConfDir
 	if confDir == "" && nodeID != "" {
-		confDir = filepath.Join(home, "driver", "gnb", "conf", nodeID)
+		form, _ := modeActiveFormID(home)
+		newStyle := filepath.Join(home, "conf", form, nodeID)
+		if isDir(newStyle) {
+			confDir = newStyle
+		} else {
+			confDir = filepath.Join(home, "driver", "gnb", "conf", nodeID)
+		}
 	}
 	s.ConfDir = confDir
 	s.Why = "无进程，按 mode.json / 默认树推断"
 
-	binDir := filepath.Join(home, "driver", "gnb", "bin")
+	// 二进制统一装 <prefix>/bin（D4-E；OpenWrt=/usr/bin）；旧内置位只作回退。
+	// 只在该 home 就是系统默认 home 时才认「按 exe 反推的 prefix」——
+	// MYNET_HOME 被指向临时树时，宿主机自身的 /opt/mynet 不属于这棵树。
+	var binDir string
+	for _, d := range gnbBinDirs(home) {
+		if findSibling(d, "gnb") != "" {
+			binDir = d
+			break
+		}
+	}
+	if binDir == "" {
+		binDir = filepath.Join(home, "driver", "gnb", "bin")
+	}
 	s.GnbBin = findSibling(binDir, "gnb")
 	s.GnbCtl = findSibling(binDir, "gnb_ctl")
 	s.GnbEs = findSibling(binDir, "gnb_es")
@@ -504,27 +575,42 @@ func discoverConfTrees(home string) []string {
 }
 
 func modeActiveNodeID(home string) string {
+	_, nid := modeActiveFormID(home)
+	return nid
+}
+
+// modeActiveFormID 从 mode.json 读当前 form（local|online）与 node_id。
+// conf/ 优先，旧 home 根只读兼容；未初始化时 form=local。
+func modeActiveFormID(home string) (form, nodeID string) {
+	form = "local"
 	if home == "" {
 		home = GetMyNetHome()
 	}
-	// mode.json 2026-10-12 起在 conf/ 下；旧位置只**读**兼容
-	// （搬迁由 shared/config 做 —— utils 不能反向依赖 config，故这里不做迁移）。
-	b, err := os.ReadFile(filepath.Join(home, "conf", "mode.json"))
-	if err != nil {
-		b, err = os.ReadFile(filepath.Join(home, "mode.json"))
+	for _, p := range []string{filepath.Join(home, "conf", "mode.json"), filepath.Join(home, "mode.json")} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var m struct {
+			Mode   string `json:"mode"`
+			Active struct {
+				NodeID string `json:"node_id"`
+			} `json:"active"`
+		}
+		if json.Unmarshal(b, &m) != nil {
+			continue
+		}
+		if m.Mode == "online" {
+			form = "online"
+		}
+		return form, m.Active.NodeID
 	}
-	if err != nil {
-		return ""
-	}
-	var m struct {
-		Active struct {
-			NodeID string `json:"node_id"`
-		} `json:"active"`
-	}
-	if json.Unmarshal(b, &m) == nil {
-		return m.Active.NodeID
-	}
-	return ""
+	return form, ""
+}
+
+func isDir(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
 
 func findSibling(dir, name string) string {

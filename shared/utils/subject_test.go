@@ -327,3 +327,40 @@ func TestResolveSubjectSystemdVarGnb(t *testing.T) {
 		t.Fatal("应识别 --systemd")
 	}
 }
+
+// 回归：mode.json 是 v2 的 form/node 权威（conf/ 优先）。
+func TestModeActiveFormID(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "conf"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mode := `{"schema":2,"mode":"online","active":{"node_id":"3001"}}`
+	if err := os.WriteFile(filepath.Join(home, "conf", "mode.json"), []byte(mode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	form, nid := modeActiveFormID(home)
+	if form != "online" || nid != "3001" {
+		t.Fatalf("form=%q nid=%q", form, nid)
+	}
+}
+
+// 回归：无进程回退时，节点配置目录应指向 conf/<form>/<nodeId>，不是旧 driver/gnb/conf。
+// （OpenWrt 上 `ps -ax` 不可用曾让进程锚恒缺失，回退路径就成了唯一路径。）
+func TestFallbackUsesV2NodeDir(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "conf", "online", "3001")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "conf", "mode.json"),
+		[]byte(`{"mode":"online","active":{"node_id":"3001"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node.conf"), []byte("nodeid 3001\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := fallbackNoProcess(nil, ResolveOpts{Home: home}, nil)
+	if filepath.Clean(s.ConfDir) != filepath.Clean(dir) {
+		t.Fatalf("conf_dir=%q want %q", s.ConfDir, dir)
+	}
+}

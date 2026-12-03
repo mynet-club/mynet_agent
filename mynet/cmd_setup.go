@@ -133,6 +133,8 @@ func short(s string) string {
 
 func checkNodeIdentitySecurity(home string) (bool, string) {
 	patterns := []string{
+		// v2 唯一存放位：conf/<form>/<nodeId>/meta.json（D4-E：密钥与驱动 conf 同居）
+		filepath.Join(home, "conf", "*", "*", "meta.json"),
 		filepath.Join(home, "conf", "nodes", "*", "meta.json"),
 		filepath.Join(home, "conf", "*", "nodes", "*", "meta.json"),
 		filepath.Join(home, "conf", "*", "meta.json"),
@@ -171,10 +173,18 @@ func checkNodeIdentitySecurity(home string) (bool, string) {
 	if len(strings.TrimSpace(meta.BackPubHex)) != 64 {
 		return false, fmt.Sprintf("%s 缺少有效 back_pub_hex（执行 mynet config keys sync 回填）", metaPath)
 	}
-	keysDir := filepath.Join(filepath.Dir(metaPath), "keys")
-	entries, err := os.ReadDir(keysDir)
-	if err != nil {
-		return false, fmt.Sprintf("缺少 keys 目录: %s", keysDir)
+	// gnb 密钥位：v2 = security/<nodeID>.private（D4-E）；旧布局 = keys/
+	base := filepath.Dir(metaPath)
+	var keysDir string
+	var entries []os.DirEntry
+	for _, d := range []string{filepath.Join(base, "security"), filepath.Join(base, "keys")} {
+		if es, err := os.ReadDir(d); err == nil {
+			keysDir, entries = d, es
+			break
+		}
+	}
+	if keysDir == "" {
+		return false, fmt.Sprintf("缺少 security/ 或 keys 目录: %s", base)
 	}
 	privPath := ""
 	for _, e := range entries {
@@ -198,8 +208,11 @@ func findLocalGnbBinary(home string) string {
 	name := utils.ExeName("gnb")
 	candidates := []string{
 		filepath.Join(home, "bin", name),
+		// D4-E：二进制统一 <prefix>/bin（OpenWrt=/usr/bin，Linux 默认=/opt/mynet/bin）
+		filepath.Join(utils.PrefixBinDir(), name),
 		filepath.Join(home, "driver", "gnb", "bin", name),
 		filepath.Join("/usr/local/bin", name),
+		filepath.Join("/usr/bin", name),
 		filepath.Join("/usr/sbin", name),
 	}
 	for _, cand := range candidates {

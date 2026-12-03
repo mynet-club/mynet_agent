@@ -280,3 +280,29 @@ func TestNodeClaimRejectsFlagAsID(t *testing.T) {
 		}
 	}
 }
+
+// 回归：v2 布局 conf/<form>/<nodeId>/{meta.json, security/<id>.private} 必须通过自检。
+// 旧实现只认 conf/nodes/<id>/meta.json 与 conf/<form>/meta.json，设备升级到 v2 后
+// `mynet check` 恒报「未找到 meta.json」——OpenWrt 诊断页因此假红（2026-12-03）。
+func TestCheckNodeIdentitySecurityV2Layout(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "conf", "online", "3001")
+	if err := os.MkdirAll(filepath.Join(dir, "security"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"node_id":"3001","back_pub_hex":"` + strings.Repeat("ab", 32) + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "security", "3001.private"),
+		[]byte(strings.Repeat("ab", 64)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok, msg := checkNodeIdentitySecurity(home)
+	if !ok {
+		t.Fatalf("v2 布局应通过自检: %s", msg)
+	}
+	if !strings.Contains(msg, "node_id=3001") {
+		t.Fatalf("detail=%q", msg)
+	}
+}

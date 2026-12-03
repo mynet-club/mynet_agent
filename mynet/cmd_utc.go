@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -18,6 +19,9 @@ import (
 // The launcher replaces itself with GNB: service managers retain the same PID,
 // cgroup, signal delivery and restart ownership. It never calls driver.Start.
 func cmdUTC(args []string) int {
+	if len(args) > 0 && args[0] == "link" {
+		return cmdUTCLink(args[1:])
+	}
 	if len(args) > 0 && args[0] == "authority" {
 		return cmdUTCAuthority(args[1:])
 	}
@@ -28,7 +32,7 @@ func cmdUTC(args []string) int {
 		return cmdUTCProjection(args)
 	}
 	if len(args) == 0 || args[0] != "driver-run" {
-		fmt.Fprintln(os.Stderr, "usage: mynet utc authority verify|install-floor [options]\n       mynet utc driver-run --binary PATH -c DIR [--systemd]\n       mynet utc publish -c DIR --binary PATH --file projection.json\n       mynet utc recover-v2 -c DIR --binary PATH [--file projection.json]\n       mynet utc verify -c DIR --file projection.json --boot ID --pid PID (local APPLIED only)")
+		fmt.Fprintln(os.Stderr, "usage: mynet utc link status|on|off\n       mynet utc authority verify|install-floor [options]\n       mynet utc driver-run --binary PATH -c DIR [--systemd]\n       mynet utc publish -c DIR --binary PATH --file projection.json\n       mynet utc recover-v2 -c DIR --binary PATH [--file projection.json]\n       mynet utc verify -c DIR --file projection.json --boot ID --pid PID (local APPLIED only)")
 		return 2
 	}
 	flags := flag.NewFlagSet("utc driver-run", flag.ContinueOnError)
@@ -167,4 +171,118 @@ func cmdUTCProjection(args []string) int {
 		Projection driver.UTCProjection `json:"projection"`
 	}{state, projection.ConfigGen, projection})
 	return 0
+}
+
+// utcLocalAPIBase 本机 localapi（mynetd）基址。UTC 运行时（utcd 链接）归 mynetd
+// 托管（ADR-0037 一端一配）：CLI 只做开关/读状态，不直接写 utc_state.json，
+// 避免与 mynetd 的内存态分叉。
+var utcLocalAPIBase = "http://127.0.0.1:8096"
+
+// utcLinkStatus 是 localapi /api/v1/utc/{status,acceleration} 的读面（子集）。
+type utcLinkStatus struct {
+	Enabled    bool   `json:"enabled"`
+	Configured bool   `json:"configured"`
+	Running    bool   `json:"running"`
+	ConfigPath string `json:"config_path"`
+	StateDir   string `json:"state_dir"`
+	Peers      []struct {
+		Name string `json:"name"`
+	} `json:"peers"`
+	LastError string `json:"last_error"`
+}
+
+// cmdUTCLink —— mynet utc link status|on|off
+//
+// 对齐 PC 客户端「本机加速 / UTC」开关：开 = 启用 UTC 链接（mynetd 拉起 utcd），
+// 关 = 停掉链接并落盘意图；status 只读。
+func cmdUTCLink(args []string) int {
+	mode := "status"
+	if len(args) > 0 {
+		switch args[0] {
+		case "on", "enable", "start":
+			mode = "on"
+		case "off", "disable", "stop":
+			mode = "off"
+		case "status":
+			mode = "status"
+		default:
+			fmt.Fprintln(os.Stderr, "usage: mynet utc link status|on|off")
+			return 2
+		}
+		if len(args) > 1 {
+			fmt.Fprintln(os.Stderr, "usage: mynet utc link status|on|off")
+			return 2
+		}
+	}
+
+	method, path := http.MethodGet, "/api/v1/utc/status"
+	var body io.Reader
+	if mode != "status" {
+		method, path = http.MethodPut, "/api/v1/utc/acceleration"
+		body = strings.NewReader(fmt.Sprintf(`{"enabled":%t}`, mode == "on"))
+	}
+
+	req, err := http.NewRequest(method, utcLocalAPIBase+path, body)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "构造 UTC 请求失败:", err)
+		return 1
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	res, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mynetd localapi 不可达（UTC 链接由 mynetd 托管）: %v\n", err)
+		return 1
+	}
+	defer res.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	var env struct {
+		Success bool           `json:"success"`
+		Message string         `json:"message"`
+		Reason  string         `json:"reason_code"`
+		Data    *utcLinkStatus `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		fmt.Fprintf(os.Stderr, "UTC 响应无法解析（HTTP %d）: %s\n", res.StatusCode, strings.TrimSpace(string(raw)))
+		return 1
+	}
+	if !env.Success || env.Data == nil {
+		msg := env.Message
+		if msg == "" {
+			msg = strings.TrimSpace(string(raw))
+		}
+		if env.Reason != "" {
+			msg = env.Reason + ": " + msg
+		}
+		fmt.Fprintln(os.Stderr, "UTC 操作失败:", msg)
+		return 1
+	}
+
+	d := env.Data
+	fmt.Printf("utc: enabled=%s configured=%s running=%s peers=%d\n",
+		yesNo(d.Enabled), yesNo(d.Configured), yesNo(d.Running), len(d.Peers))
+	if d.ConfigPath != "" {
+		fmt.Printf("config: %s\n", d.ConfigPath)
+	}
+	if d.StateDir != "" {
+		fmt.Printf("state_dir: %s\n", d.StateDir)
+	}
+	if d.LastError != "" {
+		fmt.Printf("last_error: %s\n", d.LastError)
+	}
+	if mode != "status" && d.Enabled && !d.Running {
+		fmt.Fprintln(os.Stderr, "提示：已启用但 utcd 未运行（检查 utcd.conf / 配置是否就绪）")
+		return 1
+	}
+	return 0
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
 }
