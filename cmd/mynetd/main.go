@@ -219,6 +219,8 @@ func runAgent(ctx context.Context) {
 			"last_error": "节点身份或网关通道尚未就绪",
 		}
 	}
+	api.RemoteMonitorGet = remoteCommandsAllowed
+	api.RemoteMonitorSet = setRemoteCommandsAllowed
 
 	if err := api.Start(); err != nil {
 		logger.Error("localapi 启动失败", "err", err)

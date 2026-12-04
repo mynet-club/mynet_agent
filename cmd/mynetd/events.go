@@ -400,6 +400,30 @@ func remoteCommandsAllowed() bool {
 	return *cfg.AcceptRemoteCommands
 }
 
+// setRemoteCommandsAllowed 原子写入 conf/mynetd.json 的 accept_remote_commands 开关（保留其余字段）。
+func setRemoteCommandsAllowed(enabled bool) error {
+	confDir := utils.ConfDir()
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		return err
+	}
+	p := filepath.Join(confDir, "mynetd.json")
+	data := map[string]any{}
+	if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
+		_ = json.Unmarshal(b, &data)
+	}
+	data["accept_remote_commands"] = enabled
+	raw, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
 // executeOne 执行一条命令并回报结果。
 //
 // 映射不了 op 时**照样回报失败**，不能静默丢弃：后端侧那条命令已被标记为

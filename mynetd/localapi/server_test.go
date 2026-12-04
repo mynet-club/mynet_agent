@@ -146,3 +146,42 @@ func TestE4_CommandResultFromLua(t *testing.T) {
 		t.Fatalf("code=%d got=%q", rec.Code, got)
 	}
 }
+
+func TestRemoteMonitorPolicyEndpoints(t *testing.T) {
+	s := newTestServer(t)
+	enabled := true
+	s.RemoteMonitorGet = func() bool { return enabled }
+	s.RemoteMonitorSet = func(v bool) error {
+		enabled = v
+		return nil
+	}
+
+	// GET returns current state
+	req := httptest.NewRequest("GET", "/api/v1/policy/remote-monitor", nil)
+	req.Host = "127.0.0.1:8096"
+	rec := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"enabled":true`) {
+		t.Fatalf("GET code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// POST toggles state to false
+	req = httptest.NewRequest("POST", "/api/v1/policy/remote-monitor", strings.NewReader(`{"enabled":false}`))
+	req.Host = "127.0.0.1:8096"
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != 200 || enabled != false || !strings.Contains(rec.Body.String(), `"enabled":false`) {
+		t.Fatalf("POST code=%d enabled=%v body=%s", rec.Code, enabled, rec.Body.String())
+	}
+
+	// POST without enabled field returns 400
+	req = httptest.NewRequest("POST", "/api/v1/policy/remote-monitor", strings.NewReader(`{}`))
+	req.Host = "127.0.0.1:8096"
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("missing enabled got %d", rec.Code)
+	}
+}
