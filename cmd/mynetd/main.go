@@ -161,6 +161,7 @@ func runAgent(ctx context.Context) {
 		}
 		return pc.Exits, pc.MaxExits, nil
 	}
+	egressCache := &egressIPCache{}
 	// 本机 UTC 加速开关与配对状态（B2：由组合根注入，localapi 不 import mynet）。
 	utcMgr := newUTCManager(ctx)
 	api.UTCStatus = utcMgr.Status
@@ -170,8 +171,15 @@ func runAgent(ctx context.Context) {
 	api.UTCPairIntent = utcMgr.SetPairIntent
 	api.UTCPairResult = utcMgr.SetPairIntentResult
 
+	// 本机个人 UTC 加密中转（utc-edge）托管，与 utcd 严格独立。
+	utcRelayMgr := newUTCRelayManager(ctx, egressCache)
+	api.UTCRelayStatus = utcRelayMgr.Status
+	api.UTCRelaySetEnabled = utcRelayMgr.SetEnabled
+	api.UTCRelayConfigure = utcRelayMgr.Configure
+
 	// 托盘「退出应用」：停隧道 + 注销并退出 mynetd（2026-10-28 用户裁定）。
 	api.DaemonQuit = newDaemonQuit(func() {
+		utcRelayMgr.Stop()
 		utcMgr.Stop()
 		_, _ = execMynet([]string{"service", "stop"})
 	})
@@ -295,6 +303,8 @@ func runAgent(ctx context.Context) {
 	if !*flagOnce {
 		utcMgr.StartIfEnabled()
 		defer utcMgr.Stop()
+		utcRelayMgr.StartIfEnabled()
+		defer utcRelayMgr.Stop()
 	}
 
 	// S3-1：心跳组装 + 命令分派 + WS 长连接。
@@ -302,7 +312,6 @@ func runAgent(ctx context.Context) {
 	// ⚠️ 这里只**创建**不启动 —— 启动放在下面节点面客户端装配完之后，
 	// 否则 `--once`（专门用来调试上报的模式）会在 reporter 还没绑上时就跑完，
 	// 表现为「采了但没上报」，而这恰恰是最难查的一种静默失败。
-	egressCache := &egressIPCache{}
 	hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
 
 	// 启动拉取 bundle 的完成信号，给 `-once` 与启动隧道恢复协调顺序用。

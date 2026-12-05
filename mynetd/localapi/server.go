@@ -84,6 +84,10 @@ type Server struct {
 	UTCPairIntent func(peerID uint64, on bool) (UTCLocalStatus, error)
 	// UTCPairResult 云端写回结果（pending/rejected），由 GUI 在云端调用后回写本地。
 	UTCPairResult func(peerID uint64, result, reason string) error
+	// UTCRelayStatus / UTCRelaySetEnabled / UTCRelayConfigure 本机个人 UTC 加密中转（utc-edge）托管接口（组合根注入）
+	UTCRelayStatus     func() UTCRelayLocalStatus
+	UTCRelaySetEnabled func(enabled bool) (UTCRelayLocalStatus, error)
+	UTCRelayConfigure  func(req UTCRelayConfigRequest) (UTCRelayLocalStatus, error)
 	// GatewayStatus 返回与网关 WS 长连接的实时状态（组合根注入）。
 	GatewayStatus func() map[string]any
 	// RemoteMonitorGet / RemoteMonitorSet 读写本机是否接受云端远程监控与指令执行策略（B2：组合根注入）。
@@ -124,6 +128,7 @@ func (s *Server) routes() {
 	s.registerProxyRoutes()
 	s.registerAccelerationRoutes()
 	s.registerUTCRoutes()
+	s.registerUTCRelayRoutes()
 	s.registerKBRoutes() // tips-kb 知识库只读透出（/api/v1/kb/tips-kb.json）
 	// 退出不占 configMutation：用户要关应用时必须能出去，不能被在途配置操作 409。
 	s.mux.HandleFunc("/api/v1/daemon/quit", s.handleDaemonQuit)
