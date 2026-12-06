@@ -56,6 +56,7 @@ type InstalledPairLease struct {
 	PairGen   uint64
 	ExpiresAt uint64
 	Manifest  string
+	Scope     string
 	// PeerID is the lease's target_peer_id; SourceID is source_transport_id.
 	// For the B side the target is the local node, so the projection peer is
 	// source_transport_id instead. The row materializer picks the one that is
@@ -169,6 +170,7 @@ type rawStaticLease struct {
 	PairGen         uint64 `json:"pair_gen"`
 	ExpiresAt       uint64 `json:"expires_at"`
 	Manifest        string `json:"manifest"`
+	Scope           string `json:"scope"`
 	TargetPeerID    uint64 `json:"target_peer_id"`
 	SourceTransport string `json:"source_transport_id"`
 }
@@ -179,6 +181,20 @@ func isCanonicalSHA256Hex(s string) bool {
 	}
 	raw, err := hex.DecodeString(s)
 	return err == nil && len(raw) == 32 && hex.EncodeToString(raw) == s
+}
+
+func isValidUTCToken(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func readRawLease(path string) (rawStaticLease, error) {
@@ -244,11 +260,16 @@ func LoadInstalledPairLeases(stateDir string) (map[uint64]InstalledPairLease, er
 				break
 			}
 		}
+		scope := ""
+		if a2b.Scope == b2a.Scope && isValidUTCToken(a2b.Scope) {
+			scope = a2b.Scope
+		}
 		candidate := InstalledPairLease{
 			PairID:    a2b.PairID,
 			PairGen:   a2b.PairGen,
 			ExpiresAt: expiresAt,
 			Manifest:  manifest,
+			Scope:     scope,
 			PeerID:    peerID,
 			SourceID:  sourceID,
 		}
@@ -548,6 +569,148 @@ func loadGNBIdentityDetailed(utcConfPath string, aliveFn func(int) bool) (id GNB
 	}
 	id = GNBIdentity{LocalID: localID, BootID: fields[2], ProcessID: pid}
 	return id, true, aliveFn(int(pid)), ""
+}
+
+// GNBStatusIdentity captures the header line published by gnb in
+// <dir>/utc.status: "status-v1 <scope> <instance> <local_id> <boot_id> <config_gen> <ts> <reason> <pid>".
+type GNBStatusIdentity struct {
+	Scope     string
+	Instance  string
+	LocalID   uint64
+	BootID    string
+	ConfigGen uint64
+	Reason    string
+	ProcessID uint64
+}
+
+func loadGNBStatusIdentity(dir string) (GNBStatusIdentity, bool) {
+	var st GNBStatusIdentity
+	raw, err := os.ReadFile(filepath.Join(dir, "utc.status"))
+	if err != nil {
+		return st, false
+	}
+	firstLine, _, _ := strings.Cut(string(raw), "\n")
+	fields := strings.Fields(strings.TrimSpace(firstLine))
+	if len(fields) != 9 || fields[0] != "status-v1" {
+		return st, false
+	}
+	localID, err1 := strconv.ParseUint(fields[3], 10, 64)
+	configGen, err2 := strconv.ParseUint(fields[5], 10, 64)
+	pid, err3 := strconv.ParseUint(fields[8], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || localID == 0 || pid == 0 || !isCanonicalBootIDHex(fields[4]) {
+		return st, false
+	}
+	return GNBStatusIdentity{
+		Scope:     fields[1],
+		Instance:  fields[2],
+		LocalID:   localID,
+		BootID:    fields[4],
+		ConfigGen: configGen,
+		Reason:    fields[7],
+		ProcessID: pid,
+	}, true
+}
+
+// BootstrapUTCConfIfMissing seeds an initial canonical utc-v2 header for a
+// cold-start gnb instance (utc.status in NEVER_ENABLED with no utc.conf and no
+// utc.managed marker) whenever utcd already holds at least one valid unexpired
+// lease for that node. ReconcileUTCConf then materializes the peer rows.
+func BootstrapUTCConfIfMissing(opts ReconcileOptions) (bool, error) {
+	if strings.TrimSpace(opts.StateDir) == "" || strings.TrimSpace(opts.UTCConfPath) == "" {
+		return false, nil
+	}
+	if _, err := os.Lstat(opts.UTCConfPath); err == nil {
+		return false, nil
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	confDir := filepath.Dir(opts.UTCConfPath)
+	// Preserve fail-closed CONFIG_MISSING recovery: never synthesize a fresh
+	// config_gen=1 header if gnb was previously managed in this directory.
+	if _, err := os.Lstat(filepath.Join(confDir, "utc.managed")); err == nil {
+		return false, nil
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+
+	userEnabled := true
+	if opts.UserEnabled != nil {
+		userEnabled = *opts.UserEnabled
+	} else {
+		userEnabled = LoadUserUTCEnabled(opts.MyNetHome, opts.UTCDConfPath)
+	}
+	if !userEnabled {
+		return false, nil
+	}
+
+	st, ok := loadGNBStatusIdentity(confDir)
+	if !ok || st.Reason != "NEVER_ENABLED" || st.ConfigGen != 0 {
+		return false, nil
+	}
+
+	installed, err := LoadInstalledPairLeases(opts.StateDir)
+	if err != nil || len(installed) == 0 {
+		return false, err
+	}
+	nowUnix := opts.NowUnix
+	if nowUnix == 0 {
+		nowUnix = uint64(time.Now().Unix())
+	}
+
+	pairIDs := make([]uint64, 0, len(installed))
+	for pairID := range installed {
+		pairIDs = append(pairIDs, pairID)
+	}
+	sort.Slice(pairIDs, func(i, j int) bool { return pairIDs[i] < pairIDs[j] })
+
+	matched := false
+	scope := ""
+	for _, pairID := range pairIDs {
+		lease := installed[pairID]
+		if lease.ExpiresAt <= nowUnix || !isCanonicalSHA256Hex(lease.Manifest) {
+			continue
+		}
+		var peerID uint64
+		switch st.LocalID {
+		case lease.SourceID:
+			peerID = lease.PeerID
+		case lease.PeerID:
+			peerID = lease.SourceID
+		default:
+			continue
+		}
+		if peerID == 0 || peerID == st.LocalID {
+			continue
+		}
+		matched = true
+		if scope == "" && isValidUTCToken(lease.Scope) && lease.Scope != "none" {
+			scope = lease.Scope
+		}
+	}
+	if !matched {
+		return false, nil
+	}
+	if scope == "" {
+		if isValidUTCToken(st.Scope) && st.Scope != "none" {
+			scope = st.Scope
+		} else {
+			scope = "mynet-prod"
+		}
+	}
+	instance := st.Instance
+	if !isValidUTCToken(instance) || instance == "none" {
+		instance = fmt.Sprintf("node-%d", st.LocalID)
+	}
+
+	header := fmt.Sprintf("utc-v2 %s %s %d 1 %s %d 3\n", scope, instance, st.LocalID, st.BootID, st.ProcessID)
+	if err := writeFileAtomic(opts.UTCConfPath, []byte(header), 0o600); err != nil {
+		return false, err
+	}
+	if opts.Logf != nil {
+		opts.Logf("utc.conf bootstrapped from utc.status path=%s local_id=%d scope=%s instance=%s boot_id=%s pid=%d",
+			opts.UTCConfPath, st.LocalID, scope, instance, st.BootID, st.ProcessID)
+	}
+	return true, nil
 }
 
 // ReconcileState holds per-peer anti-flap debounce counters and cached loopback
@@ -1233,6 +1396,50 @@ func DiscoverUTCConfPaths(myNetHome string) []string {
 	return paths
 }
 
+// DiscoverUTCStatusPaths locates gnb utc.status files across the canonical
+// config tree ($MYNET_HOME/conf/<form>/<nodeId>/utc.status) and legacy paths,
+// enabling cold-start utc.conf bootstrapping before the first projection exists.
+func DiscoverUTCStatusPaths(myNetHome string) []string {
+	var patterns []string
+	if explicit := strings.TrimSpace(os.Getenv("MYNET_UTC_CONF_PATH")); explicit != "" {
+		patterns = append(patterns, filepath.Join(filepath.Dir(explicit), "utc.status"))
+	}
+	if strings.TrimSpace(myNetHome) != "" {
+		patterns = append(patterns,
+			filepath.Join(myNetHome, "conf", "*", "*", "utc.status"),
+		)
+	}
+	patterns = append(patterns,
+		"/var/run/mynet/*/utc.status",
+		"/run/mynet/*/utc.status",
+	)
+
+	seen := make(map[string]struct{})
+	var paths []string
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, match := range matches {
+			info, err := os.Lstat(match)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			canon := filepath.Clean(match)
+			if resolved, err := filepath.EvalSymlinks(match); err == nil {
+				canon = filepath.Clean(resolved)
+			}
+			if _, ok := seen[canon]; ok {
+				continue
+			}
+			seen[canon] = struct{}{}
+			paths = append(paths, match)
+		}
+	}
+	return paths
+}
+
 // ReconcileAllOnce runs a single pass of lease + Fail-Open reconciliation
 // across all discovered utcd state dirs and gnb utc.conf files.
 func ReconcileAllOnce(utcdConfPath, myNetHome string, state *ReconcileState, logf func(string, ...any)) {
@@ -1243,13 +1450,35 @@ func ReconcileAllOnce(utcdConfPath, myNetHome string, state *ReconcileState, log
 	if len(stateDirs) == 0 {
 		return
 	}
-	utcConfs := DiscoverUTCConfPaths(myNetHome)
-	if len(utcConfs) == 0 {
-		return
-	}
 	resolvedUTCDConf := strings.TrimSpace(utcdConfPath)
 	if resolvedUTCDConf == "" {
 		resolvedUTCDConf = ResolveUTCDConfigPath(myNetHome)
+	}
+	for _, statusPath := range DiscoverUTCStatusPaths(myNetHome) {
+		utcConfPath := filepath.Join(filepath.Dir(statusPath), "utc.conf")
+		if _, err := os.Lstat(utcConfPath); err == nil {
+			continue
+		}
+		for _, stateDir := range stateDirs {
+			bootstrapped, err := BootstrapUTCConfIfMissing(ReconcileOptions{
+				StateDir:     stateDir,
+				UTCConfPath:  utcConfPath,
+				UTCDConfPath: resolvedUTCDConf,
+				MyNetHome:    myNetHome,
+				Logf:         logf,
+			})
+			if err != nil {
+				logf("utc.conf bootstrap error state_dir=%s path=%s err=%v", stateDir, utcConfPath, err)
+				continue
+			}
+			if bootstrapped {
+				break
+			}
+		}
+	}
+	utcConfs := DiscoverUTCConfPaths(myNetHome)
+	if len(utcConfs) == 0 {
+		return
 	}
 	for _, stateDir := range stateDirs {
 		for _, utcConf := range utcConfs {

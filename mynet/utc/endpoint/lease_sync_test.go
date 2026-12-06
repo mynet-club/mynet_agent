@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeLeaseJSON(t *testing.T, path string, pairID, pairGen, expiresAt uint64, manifest string) {
@@ -985,4 +986,210 @@ func TestReconcileUTCConfReplacesRevokedPairIDAndSelfHealsDuplicates(t *testing.
 	if len(proj.Peers) != 1 || proj.Peers[0].PairID != newPair || proj.Peers[0].Mode != 2 {
 		t.Fatalf("unexpected projection peers after self-heal: %+v", proj.Peers)
 	}
+}
+
+func TestReconcileAllOnceBootstrapsMissingUTCConfFromStatus(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_UTC_CONF_PATH", "")
+	t.Setenv("MYNET_UTC_CONFIG", "")
+
+	stateDir := filepath.Join(home, "state", "utc", "utcd")
+	utcdConf := filepath.Join(home, "conf", "utc", "utcd.conf")
+	nodeDir := filepath.Join(home, "conf", "online", "3764021915150630")
+	utcConf := filepath.Join(nodeDir, "utc.conf")
+	utcStatus := filepath.Join(nodeDir, "utc.status")
+
+	const (
+		localID  = uint64(3764021915150630)
+		peerA    = uint64(3722810996882027)
+		peerB    = uint64(8283289760467957)
+		pairA    = uint64(5259592974626609)
+		pairB    = uint64(5717508578558907)
+		bootID   = "585239d876f65776405bcad7e4007c29"
+		gnbPID   = 79508
+		manifest = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+	nowUnix := uint64(time.Now().Unix())
+	leaseExp := nowUnix + 86400
+
+	if err := os.MkdirAll(filepath.Dir(utcdConf), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	utcdBody := strings.Join([]string{
+		"config_version=3",
+		"state_dir=" + stateDir,
+		fmt.Sprintf("peer.p1.transport_id=%d", peerA),
+		"peer.p1.udp_bind=127.0.0.1:19100",
+		fmt.Sprintf("peer.p2.transport_id=%d", peerB),
+		"peer.p2.udp_bind=127.0.0.1:19101",
+	}, "\n") + "\n"
+	if err := os.WriteFile(utcdConf, []byte(utcdBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cold-start gnb: only utc.status (NEVER_ENABLED), no utc.conf, no utc.identity, no utc.managed.
+	statusBody := fmt.Sprintf("status-v1 none none %d %s 0 %d NEVER_ENABLED %d\nmetrics 0 0 0 0\n",
+		localID, bootID, nowUnix, gnbPID)
+	if err := os.WriteFile(utcStatus, []byte(statusBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pair A (-b side: target_peer_id == localID) and Pair B (-a side: source_transport_id == localID).
+	writePair := func(dirName string, pairID, pairGen, src, dst uint64) {
+		dir := filepath.Join(stateDir, "pairs", dirName)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lease := fmt.Sprintf(`{"version":1,"scope":"mynet-prod","pair_id":%d,"pair_gen":%d,"expires_at":%d,"manifest":"%s","source_transport_id":"%d","target_peer_id":%d}`,
+			pairID, pairGen, leaseExp, manifest, src, dst)
+		for _, name := range []string{"lease-a-to-b.json", "lease-b-to-a.json"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(lease), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeBridgeStatus(t, filepath.Join(dir, "bridge.status"), 1, pairID, pairGen, leaseExp, nowUnix, os.Getpid())
+	}
+	writePair(fmt.Sprintf("%d-b", pairA), pairA, 327, peerA, localID)
+	writePair(fmt.Sprintf("%d-a", pairB), pairB, 180, localID, peerB)
+
+	state := NewReconcileState()
+	ReconcileAllOnce(utcdConf, home, state, nil)
+
+	gotBytes, err := os.ReadFile(utcConf)
+	if err != nil {
+		t.Fatalf("expected utc.conf to be bootstrapped, got err=%v", err)
+	}
+	proj, err := readProjection(utcConf)
+	if err != nil {
+		t.Fatalf("bootstrapped utc.conf must be canonical utc-v2: %v\n%s", err, string(gotBytes))
+	}
+	if proj.Scope != "mynet-prod" || proj.LocalID != localID || proj.ConfigGen != 2 || proj.BootID != bootID || proj.PID != gnbPID {
+		t.Fatalf("unexpected bootstrapped header: %+v", proj)
+	}
+	if len(proj.Peers) != 2 {
+		t.Fatalf("want 2 materialized peers, got %d (%+v)", len(proj.Peers), proj.Peers)
+	}
+	if proj.Peers[0].PeerID != peerA || proj.Peers[0].PairID != pairA || proj.Peers[0].Mode != 2 {
+		t.Fatalf("unexpected peer 0: %+v", proj.Peers[0])
+	}
+	if proj.Peers[1].PeerID != peerB || proj.Peers[1].PairID != pairB || proj.Peers[1].Mode != 2 {
+		t.Fatalf("unexpected peer 1: %+v", proj.Peers[1])
+	}
+
+	// Second pass must be strictly idempotent (no further config_gen bumps).
+	ReconcileAllOnce(utcdConf, home, state, nil)
+	gotBytes2, err := os.ReadFile(utcConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes2) != string(gotBytes) {
+		t.Fatalf("second ReconcileAllOnce was not idempotent:\nfirst:\n%s\nsecond:\n%s", string(gotBytes), string(gotBytes2))
+	}
+}
+
+func TestBootstrapUTCConfIfMissingGuards(t *testing.T) {
+	const (
+		localID  = uint64(3764021915150630)
+		peerID   = uint64(3722810996882027)
+		pairID   = uint64(5259592974626609)
+		bootID   = "585239d876f65776405bcad7e4007c29"
+		nowUnix  = uint64(1796527202)
+		leaseExp = uint64(1796608253)
+		manifest = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+
+	setup := func(t *testing.T) (stateDir, nodeDir, utcConf string) {
+		t.Helper()
+		root := t.TempDir()
+		stateDir = filepath.Join(root, "state")
+		nodeDir = filepath.Join(root, "node")
+		utcConf = filepath.Join(nodeDir, "utc.conf")
+		if err := os.MkdirAll(nodeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		statusBody := fmt.Sprintf("status-v1 none none %d %s 0 %d NEVER_ENABLED 79508\n", localID, bootID, nowUnix)
+		if err := os.WriteFile(filepath.Join(nodeDir, "utc.status"), []byte(statusBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pairDir := filepath.Join(stateDir, "pairs", fmt.Sprintf("%d-b", pairID))
+		if err := os.MkdirAll(pairDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lease := fmt.Sprintf(`{"version":1,"scope":"mynet-prod","pair_id":%d,"pair_gen":10,"expires_at":%d,"manifest":"%s","source_transport_id":"%d","target_peer_id":%d}`,
+			pairID, leaseExp, manifest, peerID, localID)
+		for _, name := range []string{"lease-a-to-b.json", "lease-b-to-a.json"} {
+			if err := os.WriteFile(filepath.Join(pairDir, name), []byte(lease), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return stateDir, nodeDir, utcConf
+	}
+
+	enabled := true
+	disabled := false
+
+	t.Run("skips when utc.managed exists", func(t *testing.T) {
+		stateDir, nodeDir, utcConf := setup(t)
+		if err := os.WriteFile(filepath.Join(nodeDir, "utc.managed"), []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := BootstrapUTCConfIfMissing(ReconcileOptions{
+			StateDir:    stateDir,
+			UTCConfPath: utcConf,
+			NowUnix:     nowUnix,
+			UserEnabled: &enabled,
+		})
+		if err != nil || ok {
+			t.Fatalf("got ok=%v err=%v, want false nil", ok, err)
+		}
+		if _, err := os.Stat(utcConf); !os.IsNotExist(err) {
+			t.Fatalf("utc.conf should not be created when utc.managed exists")
+		}
+	})
+
+	t.Run("skips when user disabled UTC", func(t *testing.T) {
+		stateDir, _, utcConf := setup(t)
+		ok, err := BootstrapUTCConfIfMissing(ReconcileOptions{
+			StateDir:    stateDir,
+			UTCConfPath: utcConf,
+			NowUnix:     nowUnix,
+			UserEnabled: &disabled,
+		})
+		if err != nil || ok {
+			t.Fatalf("got ok=%v err=%v, want false nil", ok, err)
+		}
+	})
+
+	t.Run("skips when utc.status is not NEVER_ENABLED", func(t *testing.T) {
+		stateDir, nodeDir, utcConf := setup(t)
+		statusBody := fmt.Sprintf("status-v1 mynet-prod nodeHome %d %s 5 %d CONFIG_MISSING 79508\n", localID, bootID, nowUnix)
+		if err := os.WriteFile(filepath.Join(nodeDir, "utc.status"), []byte(statusBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := BootstrapUTCConfIfMissing(ReconcileOptions{
+			StateDir:    stateDir,
+			UTCConfPath: utcConf,
+			NowUnix:     nowUnix,
+			UserEnabled: &enabled,
+		})
+		if err != nil || ok {
+			t.Fatalf("got ok=%v err=%v, want false nil", ok, err)
+		}
+	})
+
+	t.Run("skips when lease is expired", func(t *testing.T) {
+		stateDir, _, utcConf := setup(t)
+		ok, err := BootstrapUTCConfIfMissing(ReconcileOptions{
+			StateDir:    stateDir,
+			UTCConfPath: utcConf,
+			NowUnix:     leaseExp + 10,
+			UserEnabled: &enabled,
+		})
+		if err != nil || ok {
+			t.Fatalf("got ok=%v err=%v, want false nil", ok, err)
+		}
+	})
 }
