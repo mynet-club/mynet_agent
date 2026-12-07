@@ -75,3 +75,12 @@ func TestUtcVisibilityPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestAiStreamPaths(t *testing.T) {
+	if !IsAllowed("/ai-stream/chat") {
+		t.Fatal("/ai-stream/chat should be allowed")
+	}
+	if IsAllowed("/ai-stream/admin/debug") {
+		t.Fatal("/ai-stream/admin/* must stay denied")
+	}
+}

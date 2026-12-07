@@ -43,6 +43,10 @@ var AllowedPathPrefixes = []string{
 	"/api/v1/files",
 	// UTC 客户端面（/api/v1/utc/client-config 等；/admin 仍被 deniedFragments 拦截）
 	"/api/v1/utc",
+	// 公共知识库公开只读面（本机 BYO 同步 manifest / chunks.jsonl / search）
+	"/api/v1/public/kb",
+	// C 端 AI 流式通道（Node SSE 引擎，/ai-stream/chat 等；/admin 仍被 deniedFragments 拦截）
+	"/ai-stream/",
 }
 
 // deniedFragments 即便前缀命中也必须拒绝。

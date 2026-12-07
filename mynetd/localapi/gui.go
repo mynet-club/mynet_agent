@@ -27,8 +27,8 @@ func (s *Server) handleGUI(w http.ResponseWriter, r *http.Request) {
 		p = "/"
 	}
 
-	// API：/gui/api/v1/nodes → relay path=/api/v1/nodes
-	if strings.HasPrefix(p, "/api/") {
+	// API 与 AI 流式通道：/gui/api/v1/nodes → relay path=/api/v1/nodes；/gui/ai-stream/chat → relay path=/ai-stream/chat
+	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/ai-stream/") {
 		// 把浏览器查询串并入 relay 的 path（如 client-config?node_id=…），否则
 		// 多 transport 的 /utc/client-config 会因缺定位参数 422。
 		raw := p

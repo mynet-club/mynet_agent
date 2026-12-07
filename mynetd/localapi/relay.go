@@ -77,7 +77,11 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		proxyReq.Header.Set("X-Original-Host", target.Host)
 	}
 
-	client := &http.Client{Timeout: relayTimeout}
+	timeout := relayTimeout
+	if strings.HasPrefix(rawPath, "/ai-stream/") {
+		timeout = aiStreamRelayTimeout
+	}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(proxyReq)
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"success": false, "message": "gateway relay 失败: " + err.Error()})
@@ -94,10 +98,37 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.HasPrefix(rawPath, "/ai-stream/") || strings.Contains(ct, "text/event-stream") {
+		copyAndFlush(w, resp.Body)
+		return
+	}
 	_, _ = io.Copy(w, resp.Body)
 }
 
-const relayTimeout = 30 * time.Second // 与 gateway 侧一致
+func copyAndFlush(w http.ResponseWriter, src io.Reader) {
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 4096)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+const (
+	relayTimeout         = 30 * time.Second // 与 gateway 侧一致
+	aiStreamRelayTimeout = 3 * time.Minute  // AI 流式对话（含多轮 Tool Calling）
+)
 
 // firstGateway 返回 gateway **relay 基址**（形如 https://gw.mynet.club，无尾斜杠、无路径）。
 //

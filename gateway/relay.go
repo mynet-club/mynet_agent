@@ -118,8 +118,9 @@ func (s *Server) relayProxy(target *url.URL) *httputil.ReverseProxy {
 			// "http: Request.RequestURI can't be set in client requests"。
 			req.RequestURI = ""
 		},
+		FlushInterval: -1,
 		Transport: &http.Transport{
-			ResponseHeaderTimeout: relayTimeout,
+			ResponseHeaderTimeout: 3 * time.Minute,
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, e error) {
 			s.logf("gateway: relay 上游不可达 path=%s: %v", req.URL.Path, e)
