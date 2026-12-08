@@ -15,6 +15,7 @@ const maxConfigBytes = 64 << 10
 type PeerSummary struct {
 	Name        string
 	TransportID uint64
+	Protocol    string // "gnb" (default) or "wg"
 	UDPBind     string
 	UDPTarget   string
 	PairID      uint64
@@ -92,6 +93,8 @@ func ParseConfig(path string) (ConfigSummary, error) {
 					if v, err := strconv.ParseUint(val, 10, 64); err == nil {
 						entry.TransportID = v
 					}
+				case "protocol":
+					entry.Protocol = strings.ToLower(val)
 				case "udp_bind":
 					entry.UDPBind = val
 				case "udp_target":

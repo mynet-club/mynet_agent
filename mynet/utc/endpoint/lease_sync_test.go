@@ -1193,3 +1193,91 @@ func TestBootstrapUTCConfIfMissingGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcileUTCConfNoPingPongAcrossExpiredPairs(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "utcd")
+	utcdConf := filepath.Join(tmp, "utcd.conf")
+	utcConf := filepath.Join(tmp, "utc.conf")
+
+	const (
+		localID  = uint64(3764021915150630)
+		peerID   = uint64(8283289760467957)
+		oldPair  = uint64(2705111895483964)
+		newPair  = uint64(5717508578558907)
+		oldExp   = uint64(1795660356)
+		newExp   = uint64(1796450000)
+		nowUnix  = uint64(1796600000) // both leases expired
+		manifest = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+
+	utcdBody := strings.Join([]string{
+		"config_version=3",
+		"state_dir=" + stateDir,
+		fmt.Sprintf("peer.n182.transport_id=%d", peerID),
+		"peer.n182.udp_bind=127.0.0.1:19101",
+	}, "\n") + "\n"
+	if err := os.WriteFile(utcdConf, []byte(utcdBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writePair := func(pairID, pairGen, exp uint64) {
+		dir := filepath.Join(stateDir, "pairs", fmt.Sprintf("%d-a", pairID))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf(`{"version":1,"pair_id":%d,"pair_gen":%d,"expires_at":%d,"manifest":"%s","source_transport_id":"%d","target_peer_id":%d}`,
+			pairID, pairGen, exp, manifest, localID, peerID)
+		for _, name := range []string{"lease-a-to-b.json", "lease-b-to-a.json"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	writePair(oldPair, 2, oldExp)
+	writePair(newPair, 296, newExp)
+
+	// Start with old revoked pair in mode=0 DIRECT (expires_at=0 in utc.conf).
+	initial := strings.Join([]string{
+		fmt.Sprintf("utc-v2 mynet-prod nodeMac %d 10 04e7377f29aacd2dfc3d1adee7650150 4857 3", localID),
+		fmt.Sprintf("peer %d %d 2 0 1 1 0 0 %s 0 0 %s", peerID, oldPair, zeroAddrHex32, manifest),
+	}, "\n") + "\n"
+	if err := os.WriteFile(utcConf, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	enabled := true
+	state := NewReconcileState()
+	opts := ReconcileOptions{
+		StateDir:       stateDir,
+		UTCConfPath:    utcConf,
+		UTCDConfPath:   utcdConf,
+		NowUnix:        nowUnix,
+		UserEnabled:    &enabled,
+		ProcessAliveFn: func(int) bool { return false },
+	}
+
+	// Pass 1: upgrades once from oldPair -> newPair (still mode=0 because expired).
+	updated, gen, err := ReconcileUTCConf(opts, state)
+	if err != nil {
+		t.Fatalf("pass 1 error: %v", err)
+	}
+	if updated != 1 || gen != 11 {
+		t.Fatalf("pass 1 got updated=%d gen=%d, want 1 and 11", updated, gen)
+	}
+	proj, err := readProjection(utcConf)
+	if err != nil || len(proj.Peers) != 1 || proj.Peers[0].PairID != newPair || proj.Peers[0].Mode != 0 {
+		t.Fatalf("pass 1 unexpected projection: err=%v peers=%+v", err, proj.Peers)
+	}
+
+	// Pass 2 & 3: MUST be strictly idempotent (no ping-pong back to oldPair!).
+	for pass := 2; pass <= 3; pass++ {
+		updated, gen, err = ReconcileUTCConf(opts, state)
+		if err != nil {
+			t.Fatalf("pass %d error: %v", pass, err)
+		}
+		if updated != 0 || gen != 11 {
+			t.Fatalf("pass %d ping-ponged: got updated=%d gen=%d, want 0 and 11", pass, updated, gen)
+		}
+	}
+}

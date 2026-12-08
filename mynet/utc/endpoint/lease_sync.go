@@ -976,10 +976,14 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 					updated++
 				}
 			}
+			metaExp := rowExp
+			if hasLease && inst.ExpiresAt > metaExp {
+				metaExp = inst.ExpiresAt
+			}
 			recordPeerRow(peerID, rowText, peerRowMeta{
 				pairID:     pairID,
 				pairGen:    rowGen,
-				expiresAt:  rowExp,
+				expiresAt:  metaExp,
 				wantExport: mode == exportMode,
 				leaseValid: hasLease && inst.ExpiresAt > nowUnix,
 			})
@@ -1065,6 +1069,13 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 		}
 
 		// wantExport == false: fall back to native UDP (mode=0 DIRECT)
+		// Preserve installed lease's expiresAt in peerRowMeta even when the
+		// DIRECT row serializes expires_at=0, so older expired pair_ids on disk
+		// cannot outrank the current row and trigger 3s ping-pong thrashing.
+		metaExp := expiresAt
+		if hasLease && inst.ExpiresAt > metaExp {
+			metaExp = inst.ExpiresAt
+		}
 		if mode == exportMode {
 			immediateFallback := !userEnabled || !leaseValid
 			shouldFallback := immediateFallback
@@ -1086,7 +1097,7 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 				fields[portIdx] = "0"
 				fields[scopeIdx] = "0"
 				recordPeerRow(peerID, strings.Join(fields, " "), peerRowMeta{
-					pairID: pairID, pairGen: nextPairGen, expiresAt: 0,
+					pairID: pairID, pairGen: nextPairGen, expiresAt: metaExp,
 					wantExport: false, leaseValid: leaseValid,
 				})
 				updated++
@@ -1096,7 +1107,7 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 			state.downTicks[key] = 0
 		}
 		recordPeerRow(peerID, trimmed, peerRowMeta{
-			pairID: pairID, pairGen: pairGen, expiresAt: expiresAt,
+			pairID: pairID, pairGen: pairGen, expiresAt: metaExp,
 			wantExport: false, leaseValid: leaseValid,
 		})
 	}

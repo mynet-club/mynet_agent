@@ -306,13 +306,18 @@ func (m *utcManager) Sync(req localapi.UTCSyncRequest) (localapi.UTCLocalStatus,
 		}
 		return m.Status(), fmt.Errorf("读取 utcd.refs 失败: %w", err)
 	}
+	defaultTarget := endpoint.ResolveLocalGNBUDPTarget(utils.GetMyNetHome())
 	peers := make([]endpoint.PeerSummary, 0, len(req.Peers))
 	for _, p := range req.Peers {
+		target := strings.TrimSpace(p.UDPTarget)
+		if target == "" {
+			target = defaultTarget
+		}
 		peers = append(peers, endpoint.PeerSummary{
 			Name:        p.Name,
 			TransportID: p.TransportID,
 			UDPBind:     p.UDPBind,
-			UDPTarget:   p.UDPTarget,
+			UDPTarget:   target,
 		})
 	}
 	rendered, err := endpoint.RenderV3Config(refs, req.EdgeCandidates, peers)

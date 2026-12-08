@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	maxLineBytes         = 511
-	maxStateSocketBytes  = 108
-	defaultUDPBindBase   = 19100
-	defaultUDPTargetBase = 19200
-	maxV3Peers           = 8
-	maxV3EdgeCandidates  = 8
+	maxLineBytes        = 511
+	maxStateSocketBytes = 108
+	defaultUDPBindBase  = 19100
+	defaultGNBUDPPort   = 9016
+	defaultGNBUDPTarget = "127.0.0.1:9016"
+	maxV3Peers          = 8
+	maxV3EdgeCandidates = 8
 )
 
 var (
@@ -217,7 +218,7 @@ func RenderV3Config(refs Refs, edgeCandidates []string, peers []PeerSummary) (st
 		}
 		target := strings.TrimSpace(peer.UDPTarget)
 		if target == "" {
-			target = fmt.Sprintf("127.0.0.1:%d", defaultUDPTargetBase+i)
+			target = defaultGNBUDPTarget
 		}
 		bindPort, err := validateEndpoint(bind)
 		if err != nil {
@@ -231,11 +232,19 @@ func RenderV3Config(refs Refs, edgeCandidates []string, peers []PeerSummary) (st
 			return "", fmt.Errorf("peer %s udp_target %w", name, err)
 		}
 
+		proto := strings.ToLower(strings.TrimSpace(peer.Protocol))
+		if proto != "" && proto != "gnb" && proto != "wg" {
+			return "", fmt.Errorf("peer %s 不支持的协议: %q", name, peer.Protocol)
+		}
+
 		lines = append(lines,
 			fmt.Sprintf("peer.%s.transport_id=%d", name, peer.TransportID),
 			fmt.Sprintf("peer.%s.udp_bind=%s", name, bind),
 			fmt.Sprintf("peer.%s.udp_target=%s", name, target),
 		)
+		if proto == "wg" {
+			lines = append(lines, fmt.Sprintf("peer.%s.protocol=wg", name))
+		}
 	}
 
 	var b strings.Builder
@@ -289,4 +298,53 @@ func WriteConfigAtomic(path, content string) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// ResolveLocalGNBUDPTarget returns the local loopback UDP address where gnb
+// listens (127.0.0.1:<listen_port>), parsed from $MYNET_HOME/conf/*/*/node.conf.
+// utcd strictly requires udp_target to match gnb's actual listening port for
+// both outbound source verification (udp_source_matches) and inbound delivery.
+func ResolveLocalGNBUDPTarget(myNetHome string) string {
+	home := strings.TrimSpace(myNetHome)
+	if home == "" {
+		return defaultGNBUDPTarget
+	}
+	matches, err := filepath.Glob(filepath.Join(home, "conf", "*", "*", "node.conf"))
+	if err != nil {
+		return defaultGNBUDPTarget
+	}
+	sort.Strings(matches)
+	for _, path := range matches {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if port := parseNodeConfListenPort(string(raw)); port > 0 {
+			return fmt.Sprintf("127.0.0.1:%d", port)
+		}
+	}
+	return defaultGNBUDPTarget
+}
+
+func parseNodeConfListenPort(raw string) int {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "listen") {
+			continue
+		}
+		val := strings.TrimSpace(fields[1])
+		if port, err := strconv.Atoi(val); err == nil && port >= 1 && port <= 65535 {
+			return port
+		}
+		if _, portStr, err := net.SplitHostPort(val); err == nil {
+			if port, err := strconv.Atoi(portStr); err == nil && port >= 1 && port <= 65535 {
+				return port
+			}
+		}
+	}
+	return 0
 }

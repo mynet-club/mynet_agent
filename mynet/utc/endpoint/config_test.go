@@ -83,10 +83,33 @@ func TestLoadRefsRenderAndWriteV3Config(t *testing.T) {
 	if parsed.ConfigVersion != 3 || len(parsed.EdgeCandidates) != 2 || parsed.EdgeCandidates[0] != "edge-b:4433" {
 		t.Fatalf("unexpected parsed summary: %+v", parsed)
 	}
-	if len(parsed.Peers) != 2 || parsed.Peers[0].Name != "peer_101" || parsed.Peers[0].UDPBind != "127.0.0.1:19100" {
+	if len(parsed.Peers) != 2 || parsed.Peers[0].Name != "peer_101" || parsed.Peers[0].UDPBind != "127.0.0.1:19100" || parsed.Peers[0].UDPTarget != "127.0.0.1:9016" {
 		t.Fatalf("unexpected parsed peers: %+v", parsed.Peers)
 	}
 	if err := WriteConfigAtomic(filepath.Join(dir, "utc.conf"), rendered); err == nil {
 		t.Fatal("expected utc.conf basename collision to be rejected")
+	}
+}
+
+func TestResolveLocalGNBUDPTarget(t *testing.T) {
+	home := t.TempDir()
+	if got := ResolveLocalGNBUDPTarget(home); got != "127.0.0.1:9016" {
+		t.Fatalf("missing node.conf fallback = %q, want 127.0.0.1:9016", got)
+	}
+	nodeDir := filepath.Join(home, "conf", "online", "3764021915150630")
+	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nodeDir, "node.conf"), []byte("nodeid 3764021915150630\nlisten 0.0.0.0:9025\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveLocalGNBUDPTarget(home); got != "127.0.0.1:9025" {
+		t.Fatalf("host:port listen = %q, want 127.0.0.1:9025", got)
+	}
+	if err := os.WriteFile(filepath.Join(nodeDir, "node.conf"), []byte("nodeid 3764021915150630\nlisten 9030\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveLocalGNBUDPTarget(home); got != "127.0.0.1:9030" {
+		t.Fatalf("bare port listen = %q, want 127.0.0.1:9030", got)
 	}
 }

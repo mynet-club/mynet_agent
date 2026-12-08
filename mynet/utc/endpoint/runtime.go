@@ -45,6 +45,7 @@ func Run(ctx context.Context, binary, config string, logf func(string, ...any)) 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		ensureStateDir(config, logf)
 		cmd := exec.CommandContext(ctx, binary, "--config", config)
 		cmd.Stdout = os.Stderr
 		cmd.Stderr = os.Stderr
@@ -72,5 +73,18 @@ func Run(ctx context.Context, binary, config string, logf func(string, ...any)) 
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+}
+
+// ensureStateDir creates the state_dir declared in utcd.conf before spawning
+// utcd. On OpenWrt and similar systems where /var is tmpfs, a reboot wipes
+// /var/lib/mynet-utc/utcd and causes utcd to exit with "state_dir does not resolve".
+func ensureStateDir(configPath string, logf func(string, ...any)) {
+	summary, err := ParseConfig(configPath)
+	if err != nil || summary.StateDir == "" {
+		return
+	}
+	if err := os.MkdirAll(summary.StateDir, 0o700); err != nil {
+		logf("utcd ensure state_dir error path=%s err=%v", summary.StateDir, err)
 	}
 }

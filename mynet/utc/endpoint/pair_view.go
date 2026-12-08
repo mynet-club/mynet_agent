@@ -154,9 +154,18 @@ func classifyPairView(view PairView, pair PairIntent, hasIntent bool) PairView {
 				view.Reason = "not_ready"
 			}
 		default:
-			// Projection still says DIRECT: the cloud has not accepted yet.
+			// Projection exists (PairID != 0) but is currently DIRECT (mode=0):
+			// report the actual Fail-Open blocker instead of mislabeling it as
+			// "waiting_projection".
 			view.State = PairStateFallback
-			view.Reason = "waiting_projection"
+			switch {
+			case !view.LeaseValid:
+				view.Reason = "lease_expired"
+			case !view.BridgeUp:
+				view.Reason = "bridge_down"
+			default:
+				view.Reason = "waiting_projection"
+			}
 		}
 		return view
 	}

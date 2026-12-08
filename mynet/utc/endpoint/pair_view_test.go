@@ -189,3 +189,37 @@ func TestPairViewRejectsNonCanonicalProjection(t *testing.T) {
 		t.Fatal("non-canonical A-D projection must be rejected")
 	}
 }
+
+func TestPairViewFallbackReportsRealReasonWhenDirectWithPairID(t *testing.T) {
+	home := t.TempDir()
+	store, _ := LoadPairIntents(home)
+	if _, err := store.Set(2000, true, 100); err != nil {
+		t.Fatal(err)
+	}
+	conf := writeProjection(t, directRow(2000, 3000))
+
+	// Case 1: lease expired -> lease_expired (not waiting_projection)
+	stateExpired := writePairState(t, 3000, 5, 1700000000)
+	views, err := BuildPairViews(stateExpired, conf, home, 1800000000)
+	if err != nil || len(views) != 1 || views[0].State != PairStateFallback || views[0].Reason != "lease_expired" {
+		t.Fatalf("expired direct view wrong: err=%v views=%+v", err, views)
+	}
+
+	// Case 2: lease valid, bridge down -> bridge_down
+	stateBridgeDown := writePairState(t, 3000, 5, 1900000000)
+	bridgePath := filepath.Join(stateBridgeDown, "pairs", "3000-b", "bridge.status")
+	if err := os.WriteFile(bridgePath, []byte("bridge_up=0\npair_id=3000\npair_gen=5\nexpires_at=1900000000\nupdated_at=1800000000\npid=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	views, err = BuildPairViews(stateBridgeDown, conf, home, 1800000000)
+	if err != nil || len(views) != 1 || views[0].State != PairStateFallback || views[0].Reason != "bridge_down" {
+		t.Fatalf("bridge_down direct view wrong: err=%v views=%+v", err, views)
+	}
+
+	// Case 3: lease valid AND bridge up, still mode=0 -> waiting_projection
+	stateHealthy := writePairState(t, 3000, 5, 1900000000)
+	views, err = BuildPairViews(stateHealthy, conf, home, 1800000000)
+	if err != nil || len(views) != 1 || views[0].State != PairStateFallback || views[0].Reason != "waiting_projection" {
+		t.Fatalf("healthy direct view wrong: err=%v views=%+v", err, views)
+	}
+}
