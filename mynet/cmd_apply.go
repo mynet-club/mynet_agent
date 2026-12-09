@@ -254,6 +254,10 @@ func cmdService(args []string) int {
 			fmt.Fprintf(os.Stderr, "start %s: 同步节点配置失败: %v\n", name, err)
 			return 1
 		}
+		// 通知 OpenWrt init：本次由 mynet service 编排，随后会立刻执行 applyAfterStart()，
+		// init 的 post_start_setup 无需在后台重复跑一遍 apply --auto 抢锁。
+		_ = os.Setenv("MYNET_SKIP_POST_START_APPLY", "1")
+		defer os.Unsetenv("MYNET_SKIP_POST_START_APPLY")
 		if err := d.Start(); err != nil {
 			fmt.Fprintf(os.Stderr, "start %s: %v\n", name, err)
 			return 1
@@ -264,7 +268,7 @@ func cmdService(args []string) int {
 		// tun 不在，后面 apply 装路由也是白装，先 fail loud。
 		if err := verifyTunAfterStart(name, func() TunHealth {
 			return currentTunHealth(home)
-		}, 15, time.Second); err != nil {
+		}, 75, 200*time.Millisecond); err != nil {
 			fmt.Fprintf(os.Stderr, "✗ start %s: %v\n", name, err)
 			return 1
 		}
@@ -315,6 +319,8 @@ func cmdService(args []string) int {
 		}
 		// 重载前先回收旧隧道口路由：macOS 下 gnb 重启会换 utun 编号，先清旧口可避免残留路由指向已失效 utun。
 		_ = cmdApply([]string{"--clear"})
+		_ = os.Setenv("MYNET_SKIP_POST_START_APPLY", "1")
+		defer os.Unsetenv("MYNET_SKIP_POST_START_APPLY")
 		if err := d.Reload(); err != nil {
 			fmt.Fprintf(os.Stderr, "reload %s: %v\n", name, err)
 			return 1
@@ -322,7 +328,7 @@ func cmdService(args []string) int {
 		fmt.Printf("reloaded %s\n", name)
 		if err := verifyTunAfterStart(name, func() TunHealth {
 			return currentTunHealth(home)
-		}, 15, time.Second); err != nil {
+		}, 75, 200*time.Millisecond); err != nil {
 			fmt.Fprintf(os.Stderr, "✗ reload %s: %v\n", name, err)
 			return 1
 		}

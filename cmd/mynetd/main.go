@@ -141,12 +141,9 @@ func runAgent(ctx context.Context) {
 		// 反代场景（如 gnb.mynet.club → 本机 8096/8097）需白名单 Host
 		AllowedHosts: parseHostList(os.Getenv("MYNET_ALLOWED_HOSTS")),
 	})
-	// 执行器装配：默认 exec mynet（桌面）；OpenWrt 设 MYNET_EXECUTOR=lua 走 lua -e。
-	execStd := selectExecutor()
+	// 全平台（含 OpenWrt 23.05/24.10/25.12）统一走 Go 执行器 exec mynet，已全面弃用 Lua 执行器。
+	execStd := execMynetStd
 	api.Ops = execMynet
-	if executorKind() == "lua" {
-		api.Ops = func(argv []string) (any, error) { return execLua(argv) }
-	}
 	// B2：proxy 状态读写经注入，localapi 不 import shared/config / mynet
 	api.ProxyLoad = config.LoadProxyIntent
 	api.ProxySave = config.SaveProxyIntent
@@ -308,7 +305,7 @@ func runAgent(ctx context.Context) {
 	}
 
 	// S3-1：心跳组装 + 命令分派 + WS 长连接。
-	// ops 用 selectExecutor()（直接给 stdout 字符串），省掉在 beat 里再拆 map。
+	// ops 用 execMynetStd（直接给 stdout 字符串），省掉在 beat 里再拆 map。
 	// ⚠️ 这里只**创建**不启动 —— 启动放在下面节点面客户端装配完之后，
 	// 否则 `--once`（专门用来调试上报的模式）会在 reporter 还没绑上时就跑完，
 	// 表现为「采了但没上报」，而这恰恰是最难查的一种静默失败。
@@ -614,7 +611,7 @@ func runAgent(ctx context.Context) {
 	_ = api.Close()
 }
 
-// execMynet 命令分派：桌面 exec mynet <子命令>；OpenWrt 构建可换 lua -e。
+// execMynet 命令分派：全平台统一 exec mynet <子命令>。
 func execMynet(argv []string) (any, error) {
 	bin := mynetBin()
 	// service 生命周期命令要等驱动 flock（lifecycleLockTimeout=60s）再执行，

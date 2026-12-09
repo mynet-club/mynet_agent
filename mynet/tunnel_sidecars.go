@@ -101,11 +101,15 @@ func dnsHookRunning() bool {
 
 // sidecarResult 单项结果：编排层据此打日志，不中断兄弟侧车。
 type sidecarResult struct {
-	name string
-	err  error
+	name    string
+	skipped bool
+	err     error
 }
 
 func (r sidecarResult) log() {
+	if r.skipped {
+		return
+	}
 	if r.err != nil {
 		fmt.Fprintf(os.Stderr, "⚠ %s: %v\n", r.name, r.err)
 		return
@@ -118,7 +122,7 @@ func (r sidecarResult) log() {
 func syncProxySidecar() sidecarResult {
 	p := EffectiveProxyPolicy()
 	if p == nil || !p.Enabled {
-		return sidecarResult{name: "proxy", err: nil} // 未启用 = 跳过，不是错误
+		return sidecarResult{name: "proxy", skipped: true} // 未启用 = 跳过，不是错误
 	}
 	if err := SyncPluginProxyFromPolicy(p); err != nil {
 		return sidecarResult{name: "proxy", err: err}
@@ -134,18 +138,18 @@ func syncProxySidecar() sidecarResult {
 // 门禁未过 = 跳过（不是错误）；状态面报 waiting_node / waiting_dns。
 func startDNSHookSidecar() sidecarResult {
 	if !isPCDNSPlatform() || !DNSHookWanted() {
-		return sidecarResult{name: "dns-hook", err: nil} // 用户没开 = 跳过
+		return sidecarResult{name: "dns-hook", skipped: true} // 非 PC 平台或用户没开 = 跳过
 	}
 	if dnsHookRunning() {
 		return sidecarResult{name: "dns-hook"} // 已在跑 = 幂等成功
 	}
 	if err := accelerationStartGate(); err != nil {
 		fmt.Printf("dns-hook: 跳过启动 —— %v\n", err)
-		return sidecarResult{name: "dns-hook", err: nil} // 等节点/隧道，不报错
+		return sidecarResult{name: "dns-hook", skipped: true} // 等节点/隧道，不报错
 	}
 	if err := dnsHookStartGate(); err != nil {
 		fmt.Printf("dns-hook: 跳过启动 —— %v\n", err)
-		return sidecarResult{name: "dns-hook", err: nil} // 等 DNS，不报错
+		return sidecarResult{name: "dns-hook", skipped: true} // 等 DNS，不报错
 	}
 	if rc := dnsHookStart(DNSHookListenDefault); rc != 0 {
 		return sidecarResult{name: "dns-hook", err: fmt.Errorf("exit %d", rc)}
@@ -157,7 +161,7 @@ func startDNSHookSidecar() sidecarResult {
 // **不改**用户意图（DNSHookWanted 保持），下次隧道起来还能自动跟上。
 func stopDNSHookSidecar() sidecarResult {
 	if !dnsHookRunning() && !hookWatcherAlive() && !DNSRestoreNeeded() && len(LoadDNSHookPins()) == 0 {
-		return sidecarResult{name: "dns-hook", err: nil}
+		return sidecarResult{name: "dns-hook", skipped: true}
 	}
 	if rc := dnsHookStop(); rc != 0 {
 		return sidecarResult{name: "dns-hook", err: fmt.Errorf("exit %d", rc)}

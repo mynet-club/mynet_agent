@@ -332,15 +332,20 @@ stop_gnb_instance() {
 				;;
 		esac
 		kill "$pid" 2>/dev/null || true
-		sleep 1
-		kill -9 "$pid" 2>/dev/null || true
+		if [ -d "/proc/${pid}" ]; then
+			sleep 1
+			[ -d "/proc/${pid}" ] && kill -9 "$pid" 2>/dev/null || true
+		fi
 		log "cleaned gnb_es pid=$pid (parent gnb=$ppid)"
 	done
 
-	# procd 精确停实例（不按名字杀进程），随后等待并回收仍存活的本节点 owned gnb
-	# （避免孤儿 gnb 继续持有 utc.lock 导致重启后 procd 崩溃循环）。
+	# procd 精确停实例（不按名字杀进程），同时向已确认归属的本节点 gnb 发 TERM
+	# （避免 procd 停包装进程时 gnb 迟退白等 3 秒）。
 	procd_kill mynet gnb 2>/dev/null || true
 	if [ -n "$owned" ]; then
+		for gnb_pid in $owned; do
+			[ -d "/proc/${gnb_pid}" ] && kill "$gnb_pid" 2>/dev/null || true
+		done
 		local wait_i=0 still
 		while [ "$wait_i" -lt 3 ]; do
 			still=""
@@ -464,7 +469,9 @@ post_start_setup() {
 		return 1
 	}
 
-	apply_routes_with_retry || true
+	if [ "${MYNET_SKIP_POST_START_APPLY:-0}" != "1" ]; then
+		apply_routes_with_retry || true
+	fi
 	run_plugin_hooks "post_start"
 	log "MyNet started ($VPN_TYPE)"
 	return 0

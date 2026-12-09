@@ -32,10 +32,13 @@ func TestOpenWrtInitsEmbedded(t *testing.T) {
 	}
 }
 
-func TestOpenWrtMynetdInitHasLuaExecutor(t *testing.T) {
+func TestOpenWrtMynetdInitHasNoLuaExecutor(t *testing.T) {
 	body, _ := openWrtInit("mynetd")
-	if !strings.Contains(body, "MYNET_EXECUTOR=lua") {
-		t.Fatal("mynetd init must set MYNET_EXECUTOR=lua")
+	if strings.Contains(body, "MYNET_EXECUTOR=lua") {
+		t.Fatal("mynetd init must NOT set MYNET_EXECUTOR=lua (Lua executor retired)")
+	}
+	if !strings.Contains(body, "MYNET_HOME=") {
+		t.Fatal("mynetd init must set MYNET_HOME")
 	}
 	if !strings.Contains(body, "8096") {
 		t.Fatal("mynetd init must listen 8096")
