@@ -43,8 +43,8 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	if meta["name"] != "mynet-local-mcp" || meta["protocolVersion"] != mcpProtocolVersion {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
-	if int(meta["tools_count"].(float64)) != 20 {
-		t.Fatalf("expected 20 tools, got %v", meta["tools_count"])
+	if int(meta["tools_count"].(float64)) != 21 {
+		t.Fatalf("expected 21 tools, got %v", meta["tools_count"])
 	}
 
 	initRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
@@ -86,8 +86,8 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if listResp.Error != nil || len(listResp.Result.Tools) != 20 {
-		t.Fatalf("expected 20 tools, err=%+v len=%d", listResp.Error, len(listResp.Result.Tools))
+	if listResp.Error != nil || len(listResp.Result.Tools) != 21 {
+		t.Fatalf("expected 21 tools, err=%+v len=%d", listResp.Error, len(listResp.Result.Tools))
 	}
 }
 

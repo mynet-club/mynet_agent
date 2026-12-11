@@ -39,9 +39,10 @@ type mcpCredStatus struct {
 }
 
 var (
-	re64Hex       = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	reTokenRedact = regexp.MustCompile(`\b\d{1,10}\|[A-Za-z0-9]{16,}\b`)
-	rePrivKeyPEM  = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+	re64Hex        = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	reNodeIDDigits = regexp.MustCompile(`^[0-9]{1,20}$`)
+	reTokenRedact  = regexp.MustCompile(`\b\d{1,10}\|[A-Za-z0-9]{16,}\b`)
+	rePrivKeyPEM   = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 )
 
 // mcpHomeDir 显式解析 MYNET_HOME（默认 /opt/mynet，禁止猜 cwd/exe）。
@@ -172,6 +173,17 @@ func mcpLifecycleToolDefinitions() []mcpToolDef {
 			},
 		},
 		{
+			Name:        "node_issue_claim_token",
+			Description: "为指定节点签发一次性设备绑定凭证（后端 POST /api/v1/nodes/{id}/claim-token），返回 64 位 hex claim_token 与可直接扫码的 mynet://claim 载荷；凭证 10 分钟内单次有效、用完即焚，不含账号登录态。手机端扫该载荷后在本机生成私钥，只上传公钥完成绑定。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"node_id": map[string]any{"type": "string", "description": "要绑定的节点 ID（纯数字，取自 node_list 的 node_id）"},
+				},
+				"required": []string{"node_id"},
+			},
+		},
+		{
 			Name:        "node_claim",
 			Description: "将指定 node_id（或 64 位 hex 引导 token）认领到本机并渲染驱动配置，随后自动执行 mynet check 自检。因会切换本机活动身份，需传入 confirm=true 二次确认。",
 			InputSchema: map[string]any{
@@ -210,6 +222,9 @@ func (s *Server) executeMCPLifecycleTool(name string, args map[string]any) (any,
 		return out, isErr, true
 	case "node_create":
 		out, isErr := s.mcpNodeCreate(args)
+		return out, isErr, true
+	case "node_issue_claim_token":
+		out, isErr := s.mcpNodeIssueClaimToken(args)
 		return out, isErr, true
 	case "node_claim":
 		out, isErr := s.mcpNodeClaim(args)
@@ -443,6 +458,72 @@ func (s *Server) mcpNodeCreate(args map[string]any) (any, bool) {
 		"overlay_ip": anyToString(env.Data.Node.NodeIP),
 		"next_step":  "请调用 node_claim 认领该 node_id 到本机（需 confirm=true 二次确认）",
 	}, false
+}
+
+// mcpNodeIssueClaimToken 为指定节点签发一次性绑定凭证（后端 POST /api/v1/nodes/{id}/claim-token）。
+// 返回的 claim_token 供手机/终端零登录认领；claim_payload 是可直接渲染成二维码的载荷。
+func (s *Server) mcpNodeIssueClaimToken(args map[string]any) (any, bool) {
+	cred, errObj := s.mcpRequireCredential()
+	if errObj != nil {
+		return errObj, true
+	}
+
+	nodeID := strings.TrimSpace(anyToString(args["node_id"]))
+	if !reNodeIDDigits.MatchString(nodeID) {
+		return map[string]any{"error": "node_id 必填且为纯数字（后端路由只接受数字 ID）"}, true
+	}
+
+	raw, code, err := s.mcpCloudCall(context.Background(), cred, http.MethodPost, "/api/v1/nodes/"+nodeID+"/claim-token", nil)
+	if err != nil {
+		return map[string]any{"error": redactSecretsString(err.Error())}, true
+	}
+	var env struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			NodeID     any    `json:"node_id"`
+			NodeName   string `json:"node_name"`
+			ClaimToken string `json:"claim_token"`
+			ExpiresIn  int    `json:"expires_in"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || code >= 400 || !env.Success {
+		msg := env.Message
+		if msg == "" {
+			msg = fmt.Sprintf("签发引导 Token 失败（HTTP %d）", code)
+		}
+		return map[string]any{"error": redactSecretsString(msg), "http_status": code}, true
+	}
+	token := strings.TrimSpace(env.Data.ClaimToken)
+	if !re64Hex.MatchString(token) {
+		return map[string]any{"error": "后端返回的 claim_token 不是 64 位十六进制"}, true
+	}
+
+	return map[string]any{
+		"success":       true,
+		"node_id":       anyToString(env.Data.NodeID),
+		"node_name":     env.Data.NodeName,
+		"claim_token":   token,
+		"expires_in":    env.Data.ExpiresIn,
+		"expires_note":  "一次性凭证：10 分钟内单次有效，认领后立即失效；不含账号登录态",
+		"claim_payload": buildClaimPayload(token),
+		"cli_command":   "mynet node claim --token " + token,
+	}, false
+}
+
+// buildClaimPayload 生成手机端认领载荷 mynet://claim?gw=<host>&token=<hex>，
+// 形态与 GUI 的 buildClaimQrPayload 一致；gw 取本机已配置网关的 host。
+func buildClaimPayload(token string) string {
+	host := ""
+	if base := firstGateway(); base != "" {
+		if u, err := url.Parse(base); err == nil {
+			host = u.Host
+		}
+	}
+	if host == "" {
+		return "mynet://claim?token=" + url.QueryEscape(token)
+	}
+	return "mynet://claim?gw=" + url.QueryEscape(host) + "&token=" + url.QueryEscape(token)
 }
 
 func (s *Server) readCurrentIdentitySummary() map[string]any {

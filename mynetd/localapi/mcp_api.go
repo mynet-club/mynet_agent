@@ -31,6 +31,7 @@ var mcpMutatingTools = map[string]bool{
 	"mynet_manage_exit_domains": true,
 	"mynet_write_share_file":    true,
 	"node_create":               true,
+	"node_issue_claim_token":    true,
 	"node_claim":                true,
 	"config_use":                true,
 }

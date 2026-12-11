@@ -248,3 +248,46 @@ func TestMCPNodeCreateClaimConfirmCheckAndConfigUse(t *testing.T) {
 		t.Fatalf("unexpected config_use argv: %+v", calls)
 	}
 }
+
+func TestMCPNodeIssueClaimToken(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	writeTestCred(t, home, 0o600)
+	s := NewServer(Config{})
+
+	token := strings.Repeat("a1", 32) // 64 hex
+	var gotCall string
+	s.Relay = func(_ context.Context, method, backPath string, _ []byte) ([]byte, int, error) {
+		gotCall = method + " " + backPath
+		return []byte(`{"success":true,"data":{"node_id":6033913161170581,"node_name":"xiaomi_15s_pro","claim_token":"` + token + `","expires_in":600,"back_pub_hex":"ff"}}`), 200, nil
+	}
+
+	txt, isErr := callMCPToolForTest(t, s, "node_issue_claim_token", map[string]any{"node_id": "6033913161170581"})
+	if isErr {
+		t.Fatalf("node_issue_claim_token failed: %s", txt)
+	}
+	if gotCall != "POST /api/v1/nodes/6033913161170581/claim-token" {
+		t.Fatalf("unexpected backend call: %q", gotCall)
+	}
+	if !strings.Contains(txt, token) {
+		t.Fatalf("claim_token 未透出: %s", txt)
+	}
+	if !strings.Contains(txt, `"claim_payload":"mynet://claim?`) {
+		t.Fatalf("缺少二维码载荷: %s", txt)
+	}
+	if !strings.Contains(txt, `"node_name":"xiaomi_15s_pro"`) || !strings.Contains(txt, `"expires_in":600`) {
+		t.Fatalf("缺字段: %s", txt)
+	}
+
+	// 非法 node_id 必须本地拒绝，不打后端
+	gotCall = ""
+	for _, bad := range []string{"", "abc", "1/../x", "-1", "6033913161170581/../../admin"} {
+		txt, isErr = callMCPToolForTest(t, s, "node_issue_claim_token", map[string]any{"node_id": bad})
+		if !isErr {
+			t.Fatalf("node_id=%q 应被拒绝，got %s", bad, txt)
+		}
+	}
+	if gotCall != "" {
+		t.Fatalf("非法入参不应打后端，got %q", gotCall)
+	}
+}
