@@ -66,6 +66,10 @@ func (s *Server) handleAIProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
 		return
 	}
+	if ok, retry := s.rateLimiter().Allow("ai_proxy", 30, time.Minute); !ok {
+		writeRateLimited(w, retry, "AI 代理请求过于频繁，请稍后再试")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, aiProxyMaxRequestBytes)
 	var req aiProxyRequest

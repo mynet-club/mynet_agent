@@ -95,6 +95,8 @@ type Server struct {
 	RemoteMonitorSet func(enabled bool) error
 	// AIProxyTransport 可注入的 HTTP Transport（供 /api/v1/ai/proxy 单元测试使用）。
 	AIProxyTransport http.RoundTripper
+	// limiter 本地限流器（保护 /mcp 与 /api/v1/ai/proxy 防暴力访问与死循环）。
+	limiter *slidingWindowLimiter
 }
 
 func NewServer(cfg Config) *Server {

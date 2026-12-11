@@ -10,12 +10,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
-	mcpProtocolVersion = "2024-11-05"
-	mcpMaxBodyBytes    = 1 << 20 // 1 MiB
+	mcpProtocolVersion    = "2024-11-05"
+	mcpMaxBodyBytes       = 1 << 20 // 1 MiB
+	mcpRateLimitPerMin    = 60
+	mcpMutatePerMin       = 20
+	mcpServerInstructions = "MyNet 本机 MCP 服务严格遵循以下安全与合规红线：" +
+		"1) 严禁读取、索取、输出或外传任何节点私钥、PEM 密钥、密码或 Token；" +
+		"2) 严禁讨论或辅助任何翻墙、梯子、GFW、科学上网或绕过网络监管的内容，本产品仅提供合规私有加密组网与面向学习及 AI 研发场景的域名加速；" +
+		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 域名加速与网络排障，拒绝无关话题与越权操作。"
 )
+
+var mcpMutatingTools = map[string]bool{
+	"set_local_acceleration":    true,
+	"set_local_utc_relay":       true,
+	"run_local_repair":          true,
+	"mynet_manage_exit_domains": true,
+	"mynet_write_share_file":    true,
+	"node_create":               true,
+	"node_claim":                true,
+	"config_use":                true,
+}
 
 type mcpRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -214,6 +232,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "GET|POST only"})
 		return
 	}
+	if ok, retry := s.rateLimiter().Allow("mcp:all", mcpRateLimitPerMin, time.Minute); !ok {
+		writeRateLimited(w, retry, "MCP 请求过于频繁，请稍后再试")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes)
 	var req mcpRPCRequest
@@ -260,6 +282,7 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 					"name":    "mynet-local-mcp",
 					"version": "1.0.0",
 				},
+				"instructions": mcpServerInstructions,
 			},
 		}
 	case "ping":
@@ -282,9 +305,18 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 				Error:   &mcpRPCError{Code: -32602, Message: "tool name required"},
 			}
 		}
+		if mcpMutatingTools[params.Name] {
+			if ok, retry := s.rateLimiter().Allow("mcp:mutate", mcpMutatePerMin, time.Minute); !ok {
+				return mcpRPCResponse{
+					JSONRPC: "2.0",
+					ID:      id,
+					Error:   &mcpRPCError{Code: -32029, Message: fmt.Sprintf("写操作频率超限，请在 %d 秒后重试", retry)},
+				}
+			}
+		}
 		out, isErr := s.executeMCPTool(params.Name, params.Arguments)
-		raw, _ := json.Marshal(out)
-		text := truncateMCPText(string(raw), 4000)
+		raw, _ := json.Marshal(redactSecretsValue(out))
+		text := redactSecretsString(truncateMCPText(string(raw), 4000))
 		return mcpRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
