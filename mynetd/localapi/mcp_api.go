@@ -189,6 +189,19 @@ func mcpToolDefinitions() []mcpToolDef {
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		// MCP Streamable HTTP 客户端用 `Accept: text/event-stream` 的 GET 打开
+		// 服务端→客户端 SSE 流。本服务不推送事件（tools.listChanged=false），
+		// 按规范必须回 405 —— 回 200 JSON 会让客户端以为流已建立，断开后
+		// 每秒重连一次（实测 1 req/s 的 GET /mcp 直到进程退出）。
+		// 不带 SSE 的 GET 仍是人类/健康检查用的元数据探针，保持 200。
+		if acceptsEventStream(r) {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+				"success": false,
+				"message": "SSE stream not supported; use POST for MCP JSON-RPC",
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":            "mynet-local-mcp",
 			"protocolVersion": mcpProtocolVersion,
@@ -225,6 +238,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	resp := s.dispatchMCP(req, id)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// acceptsEventStream 判断请求是否在要求服务端 SSE 流（MCP Streamable HTTP 的 GET）。
+func acceptsEventStream(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 }
 
 func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {

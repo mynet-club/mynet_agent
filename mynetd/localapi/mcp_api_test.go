@@ -91,6 +91,25 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	}
 }
 
+func TestMCPGetWithSSEAcceptIsMethodNotAllowed(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	s := NewServer(Config{})
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8096/mcp", nil)
+	req.Host = "127.0.0.1:8096"
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /mcp with SSE accept status=%d body=%s，期望 405（回 200 会让 MCP 客户端每秒重连）",
+			rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Allow"); got != http.MethodPost {
+		t.Fatalf("Allow header=%q，期望 POST", got)
+	}
+}
+
 func TestMCPToolCallsAndSanitization(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
 	s := NewServer(Config{})
