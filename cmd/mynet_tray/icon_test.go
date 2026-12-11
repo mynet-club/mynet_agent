@@ -137,3 +137,19 @@ func TestIconBytesFallsBackOnBadKind(t *testing.T) {
 		t.Error("iconUnset 应回退到淡态")
 	}
 }
+
+func TestWrapPNGAsICOProducesValidHeader(t *testing.T) {
+	pngData := iconBytes(iconConnected, false)
+	ico := wrapPNGAsICO(pngData)
+	if len(ico) != 22+len(pngData) {
+		t.Fatalf("expected len=%d, got %d", 22+len(pngData), len(ico))
+	}
+	// ICONDIR: 0,0, 1,0, 1,0
+	if ico[0] != 0 || ico[1] != 0 || ico[2] != 1 || ico[3] != 0 || ico[4] != 1 || ico[5] != 0 {
+		t.Fatalf("invalid ICONDIR header: %v", ico[:6])
+	}
+	// PNG magic at offset 22
+	if !bytes.Equal(ico[22:26], []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("expected PNG payload at offset 22, got %v", ico[22:26])
+	}
+}

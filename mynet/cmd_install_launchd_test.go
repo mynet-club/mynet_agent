@@ -14,8 +14,8 @@ import (
 // 与服务名矩阵（lifecycle-contract §3）对齐：Label 与 plist 目录必须在位。
 // 这些符号按 build tag 只在 darwin 编译，故断言放在本文件而非共享 fixture。
 func TestLaunchdRegistrationNamesMatchContract(t *testing.T) {
-	if LabelMynetd != "com.mynet.mynetd" {
-		t.Errorf("LabelMynetd=%q，合同=com.mynet.mynetd", LabelMynetd)
+	if LabelMynetd != "club.mynet.mynetd" {
+		t.Errorf("LabelMynetd=%q，合同=club.mynet.mynetd", LabelMynetd)
 	}
 	if launchdPlistDir != "/Library/LaunchDaemons" {
 		t.Errorf("launchdPlistDir=%q，合同=/Library/LaunchDaemons", launchdPlistDir)
@@ -41,19 +41,19 @@ func TestWriteLaunchdPlistShape(t *testing.T) {
 		"MYNET_BIN":      "/opt/mynet/bin/mynet",
 		"PATH":           "/usr/sbin:/usr/bin:/sbin:/bin",
 	}
-	err := writeLaunchdPlist("com.mynet.gnb", dir,
+	err := writeLaunchdPlist("club.mynet.gnb", dir,
 		[]string{"/usr/local/bin/gnb", "--systemd", "-c", "/opt/mynet/var/gnb"},
 		env, "/var/log/mynet/gnb.log", "/var/log/mynet/gnb.err", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "com.mynet.gnb.plist"))
+	b, err := os.ReadFile(filepath.Join(dir, "club.mynet.gnb.plist"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(b)
 	for _, want := range []string{
-		"<string>com.mynet.gnb</string>",
+		"<string>club.mynet.gnb</string>",
 		"<string>/usr/local/bin/gnb</string>",
 		"<string>--systemd</string>", // 前台受监管，不自 daemon
 		"<key>KeepAlive</key>",

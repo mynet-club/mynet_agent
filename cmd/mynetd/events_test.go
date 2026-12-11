@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -563,4 +565,248 @@ func TestCommandResultQueuedOnReportFailureAndFlushedOnReconnect(t *testing.T) {
 	if len(delivered) != 1 || delivered[0] != "88" {
 		t.Fatalf("重连后应补发命令 88 的结果，实际 delivered=%v", delivered)
 	}
+}
+
+// ── driverConfFingerprint 与 reload 短路回归 ───────────────────────────────
+
+func setupFingerprintTestHome(t *testing.T, nodeID string) (homeDir, nodeDir string) {
+	t.Helper()
+	homeDir = t.TempDir()
+	t.Setenv("MYNET_HOME", homeDir)
+	t.Setenv("MYNET_CONFIG_HOME", "")
+	t.Setenv("MYNET_DATA_HOME", "")
+
+	confDir := filepath.Join(homeDir, "conf")
+	nodeDir = filepath.Join(confDir, "online", nodeID)
+	if err := os.MkdirAll(filepath.Join(nodeDir, "ed25519"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(nodeDir, "security"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	modeJSON := fmt.Sprintf(`{"mode":"online","active":{"node_id":%q}}`, nodeID)
+	if err := os.WriteFile(filepath.Join(confDir, "mode.json"), []byte(modeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(nodeDir, rel), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("node.conf", "nodeid "+nodeID+"\nlisten 9001\n")
+	mustWrite("route.conf", nodeID+"|10.182.236.182|255.255.255.255\n")
+	mustWrite("address.conf", "i|0|1.2.3.4|9001\n")
+	mustWrite("proxy.conf", "proxy off\n")
+	mustWrite("ed25519/6033913161170581.public", "af3ad774"+strings.Repeat("a", 56))
+	mustWrite("ed25519/3722810996882027.public", "11112222"+strings.Repeat("b", 56))
+	mustWrite("security/"+nodeID+".private", strings.Repeat("c", 128))
+	mustWrite("security/"+nodeID+".public", strings.Repeat("d", 64))
+	return homeDir, nodeDir
+}
+
+func hasReloadCall(calls []string) bool {
+	for _, c := range calls {
+		if strings.Contains(c, "service reload") || strings.Contains(c, " reload") {
+			return true
+		}
+	}
+	return false
+}
+
+// 纯换钥场景（四个投影文件不变，仅 ed25519/<peer>.public 内容变化）：
+// 指纹必须变化，runBundleLifecycle 不得跳过 service.reload。
+func TestDriverConfFingerprintDetectsEd25519KeyRotation(t *testing.T) {
+	_, nodeDir := setupFingerprintTestHome(t, "8283289760467957")
+
+	fpBefore := driverConfFingerprint()
+	if fpBefore == "" {
+		t.Fatal("初始指纹不应为空")
+	}
+	recordReloadFingerprint(fpBefore)
+
+	// 1) 未变更时（且驱动在跑）：应跳过 reload，只刷路由。
+	exSkip := &recordingExec{}
+	dSkip, logsSkip := newTestDispatcher(exSkip.run)
+	dSkip.nodeID = "8283289760467957"
+	dSkip.setDriverRunning(func() bool { return true })
+	dSkip.runBundleLifecycle()
+	if hasReloadCall(exSkip.snapshot()) {
+		t.Fatalf("配置与密钥均未变时应跳过 reload，实际 calls=%v", exSkip.snapshot())
+	}
+	if !strings.Contains(logsSkip.joined(), "跳过 reload") {
+		t.Fatalf("跳过 reload 时应有日志，实际: %q", logsSkip.joined())
+	}
+
+	// 2) 仅更新 ed25519/<peer>.public（四个投影文件完全不变）→ 指纹变化 → 必须执行 reload。
+	newKey := "c891aa02" + strings.Repeat("f", 56)
+	if err := os.WriteFile(filepath.Join(nodeDir, "ed25519", "6033913161170581.public"), []byte(newKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpAfter := driverConfFingerprint()
+	if fpAfter == "" {
+		t.Fatal("换钥后指纹不应为空")
+	}
+	if fpAfter == fpBefore {
+		t.Fatal("仅 ed25519/*.public 变化时指纹必须变化")
+	}
+
+	exReload := &recordingExec{}
+	dReload, logsReload := newTestDispatcher(exReload.run)
+	dReload.nodeID = "8283289760467957"
+	dReload.setDriverRunning(func() bool { return true })
+	dReload.runBundleLifecycle()
+	if !hasReloadCall(exReload.snapshot()) {
+		t.Fatalf("仅 ed25519 公钥变化时必须触发 reload，实际 calls=%v, logs=%q", exReload.snapshot(), logsReload.joined())
+	}
+	if strings.Contains(logsReload.joined(), "跳过 reload") {
+		t.Fatalf("换钥后不应出现跳过 reload 日志: %q", logsReload.joined())
+	}
+	if got := lastReloadFingerprint(); got != fpAfter {
+		t.Fatalf("reload 成功后应更新 last-reload-fingerprint: got=%q want=%q", got, fpAfter)
+	}
+
+	// 3) 新增 / 删除对端 .public 文件也必须使指纹变化。
+	peerAdded := filepath.Join(nodeDir, "ed25519", "9999888877776666.public")
+	if err := os.WriteFile(peerAdded, []byte(strings.Repeat("9", 64)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpAdded := driverConfFingerprint()
+	if fpAdded == "" || fpAdded == fpAfter {
+		t.Fatalf("新增 ed25519/*.public 后指纹必须变化: before=%q after=%q", fpAfter, fpAdded)
+	}
+	if err := os.Remove(peerAdded); err != nil {
+		t.Fatal(err)
+	}
+	if got := driverConfFingerprint(); got != fpAfter {
+		t.Fatalf("删除新增公钥后指纹应稳定回到原值: got=%q want=%q", got, fpAfter)
+	}
+
+	// 4) 非 .public 的备份文件（如 .public.bak-*）不应干扰指纹。
+	if err := os.WriteFile(filepath.Join(nodeDir, "ed25519", "6033913161170581.public.bak-1"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := driverConfFingerprint(); got != fpAfter {
+		t.Fatalf("非 .public 备份文件不应改变指纹: got=%q want=%q", got, fpAfter)
+	}
+}
+
+// 自身私钥（security/<nodeId>.private）变化时也必须触发 reload。
+func TestDriverConfFingerprintDetectsSelfPrivateKeyChange(t *testing.T) {
+	_, nodeDir := setupFingerprintTestHome(t, "8283289760467957")
+
+	fpBefore := driverConfFingerprint()
+	recordReloadFingerprint(fpBefore)
+
+	if err := os.WriteFile(filepath.Join(nodeDir, "security", "8283289760467957.private"), []byte(strings.Repeat("e", 128)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpAfter := driverConfFingerprint()
+	if fpAfter == "" || fpAfter == fpBefore {
+		t.Fatalf("security/*.private 变化时指纹必须变化: before=%q after=%q", fpBefore, fpAfter)
+	}
+
+	ex := &recordingExec{}
+	d, _ := newTestDispatcher(ex.run)
+	d.nodeID = "8283289760467957"
+	d.setDriverRunning(func() bool { return true })
+	d.runBundleLifecycle()
+	if !hasReloadCall(ex.snapshot()) {
+		t.Fatalf("security/*.private 变化时必须触发 reload，实际 calls=%v", ex.snapshot())
+	}
+}
+
+// 回归：四个投影文件任一变化都必须触发 reload。
+func TestDriverConfFingerprintDetectsAllProjectionConfChanges(t *testing.T) {
+	for _, confName := range []string{"node.conf", "route.conf", "address.conf", "proxy.conf"} {
+		t.Run(confName, func(t *testing.T) {
+			_, nodeDir := setupFingerprintTestHome(t, "8283289760467957")
+			fpBefore := driverConfFingerprint()
+			recordReloadFingerprint(fpBefore)
+
+			if err := os.WriteFile(filepath.Join(nodeDir, confName), []byte("# changed "+confName+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if fpAfter := driverConfFingerprint(); fpAfter == "" || fpAfter == fpBefore {
+				t.Fatalf("%s 变化后指纹未变", confName)
+			}
+
+			ex := &recordingExec{}
+			d, _ := newTestDispatcher(ex.run)
+			d.nodeID = "8283289760467957"
+			d.setDriverRunning(func() bool { return true })
+			d.runBundleLifecycle()
+			if !hasReloadCall(ex.snapshot()) {
+				t.Fatalf("%s 变化后必须触发 reload，实际 calls=%v", confName, ex.snapshot())
+			}
+		})
+	}
+}
+
+// 保守路径：ed25519 目录缺失/为空，或 last-reload-fingerprint 缺失/损坏时，均不得跳过 reload。
+func TestDriverConfFingerprintConservativeFallback(t *testing.T) {
+	t.Run("ed25519_dir_missing", func(t *testing.T) {
+		_, nodeDir := setupFingerprintTestHome(t, "8283289760467957")
+		fpBefore := driverConfFingerprint()
+		recordReloadFingerprint(fpBefore)
+
+		if err := os.RemoveAll(filepath.Join(nodeDir, "ed25519")); err != nil {
+			t.Fatal(err)
+		}
+		if got := driverConfFingerprint(); got != "" {
+			t.Fatalf("ed25519 目录缺失时应返回空串，实际=%q", got)
+		}
+
+		ex := &recordingExec{}
+		d, _ := newTestDispatcher(ex.run)
+		d.nodeID = "8283289760467957"
+		d.setDriverRunning(func() bool { return true })
+		d.runBundleLifecycle()
+		if !hasReloadCall(ex.snapshot()) {
+			t.Fatalf("ed25519 缺失时应走保守路径执行 reload，实际 calls=%v", ex.snapshot())
+		}
+	})
+
+	t.Run("ed25519_dir_empty", func(t *testing.T) {
+		_, nodeDir := setupFingerprintTestHome(t, "8283289760467957")
+		entries, err := os.ReadDir(filepath.Join(nodeDir, "ed25519"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if err := os.Remove(filepath.Join(nodeDir, "ed25519", e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := driverConfFingerprint(); got != "" {
+			t.Fatalf("ed25519 目录为空时应返回空串，实际=%q", got)
+		}
+	})
+
+	t.Run("last_fingerprint_missing_or_corrupted", func(t *testing.T) {
+		_, _ = setupFingerprintTestHome(t, "8283289760467957")
+		// 缺失 last-reload-fingerprint
+		ex1 := &recordingExec{}
+		d1, _ := newTestDispatcher(ex1.run)
+		d1.nodeID = "8283289760467957"
+		d1.setDriverRunning(func() bool { return true })
+		d1.runBundleLifecycle()
+		if !hasReloadCall(ex1.snapshot()) {
+			t.Fatalf("指纹文件缺失时必须 reload，实际 calls=%v", ex1.snapshot())
+		}
+
+		// 损坏 last-reload-fingerprint
+		if err := os.WriteFile(lastReloadFingerprintFile(), []byte("corrupted-not-a-hash\x00\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ex2 := &recordingExec{}
+		d2, _ := newTestDispatcher(ex2.run)
+		d2.nodeID = "8283289760467957"
+		d2.setDriverRunning(func() bool { return true })
+		d2.runBundleLifecycle()
+		if !hasReloadCall(ex2.snapshot()) {
+			t.Fatalf("指纹文件损坏时必须 reload，实际 calls=%v", ex2.snapshot())
+		}
+	})
 }

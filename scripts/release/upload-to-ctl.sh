@@ -18,30 +18,32 @@
 #   · 默认拒绝 dev 版本（v0.0.0-<sha>）：ctl 上堆一堆 v0.0.0-* 会让语义比较失效
 #
 # 用法：
-#   sh scripts/release/upload-to-ctl.sh                 # dry-run（默认）
-#   sh scripts/release/upload-to-ctl.sh --upload        # 真上传（需 CTL_UPLOAD_TOKEN）
+#   sh scripts/release/upload-to-ctl.sh                                  # dry-run（默认）
+#   sh scripts/release/upload-to-ctl.sh --upload                         # 真上传（需 CTL_UPLOAD_TOKEN）
+#   sh scripts/release/upload-to-ctl.sh --dist ../mynet_desktop/dist --product all --upload
 #   sh scripts/release/upload-to-ctl.sh --upload --allow-dev
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DIST="$ROOT/dist"
 CTL_BASE_URL=${CTL_BASE_URL:-https://ctl.mynet.club}
-PRODUCT=mynet_agent
+PRODUCT_FILTER=all
 
 MODE=dry
 ALLOW_DEV=0
-for a in "$@"; do
-  case "$a" in
-    --upload)    MODE=upload ;;
-    --dry-run)   MODE=dry ;;
-    --allow-dev) ALLOW_DEV=1 ;;
-    -h|--help)   sed -n '2,26p' "$0"; exit 0 ;;
-    *) echo "未知参数: $a" >&2; exit 2 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --upload)    MODE=upload; shift ;;
+    --dry-run)   MODE=dry; shift ;;
+    --allow-dev) ALLOW_DEV=1; shift ;;
+    --dist)      DIST="$2"; shift 2 ;;
+    --product)   PRODUCT_FILTER="$2"; shift 2 ;;
+    -h|--help)   sed -n '2,28p' "$0"; exit 0 ;;
+    *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
 
-[ -d "$DIST" ] || { echo "✗ 没有 $DIST —— 先跑 make dist" >&2; exit 1; }
-[ -f "$DIST/checksums.txt" ] || { echo "✗ 缺 dist/checksums.txt —— 先跑 make dist" >&2; exit 1; }
+[ -d "$DIST" ] || { echo "✗ 没有 $DIST —— 先跑构建/打包" >&2; exit 1; }
 if [ "$MODE" = upload ] && [ -z "${CTL_UPLOAD_TOKEN:-}" ]; then
   echo "✗ --upload 需要 CTL_UPLOAD_TOKEN（只从环境取，不走命令行）" >&2
   echo "  推荐：crt use <ctl release token 条目> -- CTL_UPLOAD_TOKEN=\"\$<VAR>\" sh $0 --upload" >&2
@@ -53,18 +55,29 @@ if command -v sha256sum >/dev/null 2>&1; then SHA_TOOL=sha256sum
 elif command -v shasum >/dev/null 2>&1; then SHA_TOOL="shasum -a 256"
 else echo "✗ 找不到 sha256sum / shasum —— 无法核校验和，拒绝上传" >&2; exit 1; fi
 
+case "$PRODUCT_FILTER" in
+  all) PRODUCTS="mynet_agent mynet_lite mynet_desktop" ;;
+  mynet_agent|mynet_lite|mynet_desktop) PRODUCTS="$PRODUCT_FILTER" ;;
+  *) echo "✗ 不支持的 --product: $PRODUCT_FILTER（可选 mynet_agent|mynet_lite|mynet_desktop|all）" >&2; exit 2 ;;
+esac
+
 echo "▸ 模式：$([ "$MODE" = upload ] && echo '真上传' || echo 'dry-run（不碰网络）')"
-echo "▸ 目标：${CTL_BASE_URL}/api/v2/releases  product=${PRODUCT}"
+echo "▸ 目录：${DIST}"
+echo "▸ 目标：${CTL_BASE_URL}/api/v2/releases  products=${PRODUCTS}"
 echo
 
 n=0; skipped=0; failed=0
-# 同批要传：tgz 裸包 + 桌面安装器（exe/dmg/pkg）。zip 是 windows 裸包。
-for f in "$DIST"/${PRODUCT}_*.tgz "$DIST"/${PRODUCT}_*.zip "$DIST"/${PRODUCT}_*.exe "$DIST"/${PRODUCT}_*.dmg "$DIST"/${PRODUCT}_*.pkg; do
+# 同批支持：tgz/tar.gz/zip 命令行归档 + exe/dmg/pkg 原生安装器
+for PRODUCT in $PRODUCTS; do
+for f in "$DIST"/${PRODUCT}_*.tgz "$DIST"/${PRODUCT}_*.tar.gz "$DIST"/${PRODUCT}_*.zip "$DIST"/${PRODUCT}_*.exe "$DIST"/${PRODUCT}_*.dmg "$DIST"/${PRODUCT}_*.pkg; do
   [ -f "$f" ] || continue
   base=$(basename "$f")
-  ext="${base##*.}"
+  case "$base" in
+    *.tar.gz) ext="tar.gz" ;;
+    *)        ext="${base##*.}" ;;
+  esac
 
-  # 文件名形状：mynet_agent_<platform>_<arch>_<version>.<ext>
+  # 文件名形状：<product>_<platform>_<arch>_<version>.<ext>
   rest=${base#"${PRODUCT}_"}
   rest=${rest%."$ext"}
   platform=${rest%%_*}
@@ -87,14 +100,16 @@ for f in "$DIST"/${PRODUCT}_*.tgz "$DIST"/${PRODUCT}_*.zip "$DIST"/${PRODUCT}_*.
       fi ;;
   esac
 
-  # 校验和：与 dist/checksums.txt 比
-  want=$(awk -v n="$base" '$2==n{print $1}' "$DIST/checksums.txt")
-  if [ -z "$want" ]; then
-    echo "✗ $base 不在 checksums.txt 里 —— 产物与清单不同批，拒绝上传"; failed=$((failed+1)); continue
-  fi
   got=$($SHA_TOOL "$f" | awk '{print $1}')
-  if [ "$want" != "$got" ]; then
-    echo "✗ $base 校验和不符"; echo "    清单 $want"; echo "    实际 $got"; failed=$((failed+1)); continue
+  # 若目录内存在 checksums.txt，则严格核对校验和
+  if [ -f "$DIST/checksums.txt" ]; then
+    want=$(awk -v n="$base" '$2==n{print $1}' "$DIST/checksums.txt")
+    if [ -z "$want" ]; then
+      echo "✗ $base 不在 checksums.txt 里 —— 产物与清单不同批，拒绝上传"; failed=$((failed+1)); continue
+    fi
+    if [ "$want" != "$got" ]; then
+      echo "✗ $base 校验和不符"; echo "    清单 $want"; echo "    实际 $got"; failed=$((failed+1)); continue
+    fi
   fi
 
   size=$(wc -c < "$f" | tr -d ' ')
@@ -112,7 +127,7 @@ for f in "$DIST"/${PRODUCT}_*.tgz "$DIST"/${PRODUCT}_*.zip "$DIST"/${PRODUCT}_*.
     printf '     -H "Authorization: Bearer $CTL_UPLOAD_TOKEN" \\\n'
     printf '     -F product=%s -F version=%s -F platform=%s -F arch=%s \\\n' \
            "$PRODUCT" "$version" "$platform" "$arch"
-    printf '     -F is_stable=1 -F "file=@dist/%s"\n' "$base"
+    printf '     -F is_stable=1 -F "file=@%s"\n' "$f"
     continue
   fi
 
@@ -130,6 +145,7 @@ for f in "$DIST"/${PRODUCT}_*.tgz "$DIST"/${PRODUCT}_*.zip "$DIST"/${PRODUCT}_*.
     failed=$((failed+1))
   fi
   rm -f "$resp"
+done
 done
 
 echo

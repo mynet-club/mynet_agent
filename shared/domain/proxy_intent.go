@@ -14,6 +14,7 @@ package domain
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -134,6 +135,8 @@ func (s *ProxyIntentState) ApplyLocal(p ProxyPolicy, now time.Time) error {
 	} else {
 		s.Status.Dirty = true
 		s.Status.PendingRevision = next
+		// 新一轮本地写入清除历史遗留同步错误，等待本次回写结果刷新
+		s.Status.LastError = ""
 	}
 	return nil
 }
@@ -149,6 +152,24 @@ func (s *ProxyIntentState) HealLocalOnlyDirty() {
 		s.Status.PendingRevision = 0
 		s.Status.LastError = ""
 	}
+}
+
+// HealLegacyExecutorError 旧状态自愈：清理已退役 Lua 执行器遗留的 LastError
+// （例如 "lua 执行器不支持子命令: proxy"），避免升级至纯 Go 执行器后历史错误长期滞留。
+func (s *ProxyIntentState) HealLegacyExecutorError() bool {
+	if s == nil || s.Status.LastError == "" {
+		return false
+	}
+	lower := strings.ToLower(s.Status.LastError)
+	if !strings.Contains(lower, "lua 执行器") && !strings.Contains(lower, "lua executor") {
+		return false
+	}
+	s.Status.LastError = ""
+	if s.Status.Dirty && s.Local != nil {
+		s.Status.Dirty = false
+		s.Status.PendingRevision = 0
+	}
+	return true
 }
 
 // ApplyCloud 云端写入。已知云端 generation 时用 knownRevision；0 则自增。

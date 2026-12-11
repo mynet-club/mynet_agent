@@ -495,7 +495,8 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	bundlePath := filepath.Join(home, "var", "bundle.json")
 
 	st := NodeStatus{
-		Home: home,
+		Home:  home,
+		Peers: []PeerRow{},
 		Actions: map[string]bool{
 			ActInstall: false, ActConfigure: false, ActStart: false,
 			ActRestart: false, ActStop: false, ActFixRoutes: false,

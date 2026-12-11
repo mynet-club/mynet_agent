@@ -70,7 +70,7 @@ func Run(args []string) int {
 	// 其他有配置树的命令统一使用 env > 平台默认，禁止相对路径。
 	switch cmd {
 	case "help", "-h", "--help", "version", "-v", "--version", "platform",
-		"install", "uninstall":
+		"install", "uninstall", "mcp":
 	default:
 		if _, rc := requireHome(); rc != 0 {
 			return rc
@@ -86,6 +86,8 @@ func Run(args []string) int {
 	switch cmd {
 	case "node-status":
 		return cmdNodeStatusJSON(rest)
+	case "remote-desktop":
+		return cmdRemoteDesktop(rest)
 	}
 	switch strings.SplitN(cmd, "-", 2)[0] {
 	case "detector":
@@ -180,6 +182,10 @@ func Run(args []string) int {
 		return cmdPlugin(rest)
 	case "proxy":
 		return cmdProxy(rest)
+	case "mcp":
+		return cmdMCP(rest)
+	case "share":
+		return cmdShare(rest)
 	case "monitor":
 		return cmdStub(cmd, rest)
 	case "help", "-h", "--help":

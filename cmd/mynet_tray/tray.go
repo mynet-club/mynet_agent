@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"fyne.io/systray"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 const (
@@ -220,7 +221,7 @@ func (a *App) onReady() {
 	// 若没图标，菜单栏会空一格；之后图标只随状态变化推（acceptIcon）。
 	k := iconKindFor(a.fsm.State())
 	a.pushedIcon = k
-	systray.SetTemplateIcon(iconBytes(k, true), iconBytes(k, false))
+	systray.SetTemplateIcon(trayIconBytes(k, true), trayIconBytes(k, false))
 	systray.SetTooltip("MyNet Agent")
 
 	// 冷启动还没探过，不能先断言「已停止」—— 那等于说「服务在跑、只是隧道没连」，
@@ -259,8 +260,8 @@ func (a *App) onReady() {
 
 	// 加速：dns-hook 开关 + DNS 状态 + 管理域名入口。
 	// 域名编辑在 WebUI（支持 *.example.com）；托盘不收集域名文本（systray 无输入框）。
-	a.mAccel = systray.AddMenuItem("加速", "代理加速：本地 DNS 钩子 + 域名白名单钉扎")
-	a.mAccelOn = a.mAccel.AddSubMenuItem("开启加速", "启动 dns-hook：劫持本机 DNS，白名单域名解析后钉进隧道")
+	a.mAccel = systray.AddMenuItem("加速", "代理加速：本地 DNS 接管 + 域名白名单加速")
+	a.mAccelOn = a.mAccel.AddSubMenuItem("开启加速", "启动 dns-hook：接管本机 DNS，白名单域名解析后走隧道加速")
 	a.mAccelNode = a.mAccel.AddSubMenuItem("加速节点：—", "出口节点探测（15s，驱动探活）")
 	a.mAccelNode.Disable()
 	a.mAccelDNS = a.mAccel.AddSubMenuItem("DNS：—", "当前 DNS 加速状态")
@@ -466,12 +467,13 @@ func ensureDaemon() {
 	name := "mynetd"
 	switch runtime.GOOS {
 	case "darwin":
+		plist := "/Library/LaunchDaemons/" + utils.LaunchdLabelMynetd + ".plist"
 		// 优先 kickstart（plist 仍在时有效）；失败再 bootstrap。
-		_ = exec.Command("launchctl", "kickstart", "system/com.mynet.mynetd").Run()
-		if out, err := exec.Command("launchctl", "bootstrap", "system", "/Library/LaunchDaemons/com.mynet.mynetd.plist").CombinedOutput(); err != nil {
+		_ = exec.Command("launchctl", "kickstart", "system/"+utils.LaunchdLabelMynetd).Run()
+		if out, err := exec.Command("launchctl", "bootstrap", "system", plist).CombinedOutput(); err != nil {
 			_ = out
 			// 无 root 时用系统授权对话框（普通用户唯一可靠路径）。
-			script := `do shell script "launchctl bootstrap system /Library/LaunchDaemons/com.mynet.mynetd.plist" with administrator privileges`
+			script := fmt.Sprintf(`do shell script "launchctl bootstrap system %s" with administrator privileges`, plist)
 			_ = exec.Command("osascript", "-e", script).Run()
 		}
 	case "linux":
@@ -884,7 +886,7 @@ func (a *App) push(v view) {
 	}
 
 	if a.acceptIcon(v.icon) {
-		systray.SetTemplateIcon(iconBytes(v.icon, true), iconBytes(v.icon, false))
+		systray.SetTemplateIcon(trayIconBytes(v.icon, true), trayIconBytes(v.icon, false))
 	}
 
 	a.mToggle.SetTitle(v.toggleTitle)
@@ -1310,7 +1312,7 @@ func accelMenuTextStructured(wanted bool, state string, active bool, domains int
 		return "加速：已中断", "重新开启加速", "DNS：已被外部更改"
 	}
 	if active {
-		return "加速：运行中", "关闭加速", fmt.Sprintf("DNS：钉扎 %d 个域名", domains)
+		return "加速：运行中", "关闭加速", fmt.Sprintf("DNS：加速 %d 个域名", domains)
 	}
 	if wanted {
 		// 已暂停（等待隧道/节点/DNS）：动作是「启动」而不是「关闭」——
@@ -1394,7 +1396,7 @@ func accelMenuText(out string) (title, action, dns string) {
 				pins = rest[:j]
 			}
 		}
-		return "加速：运行中", "关闭加速", "DNS：钩子运行中 · 钉扎 " + pins
+		return "加速：运行中", "关闭加速", "DNS：钩子运行中 · 加速 " + pins
 	}
 	if strings.Contains(out, "state=waiting_node") {
 		return "加速：已暂停", "启动加速", "DNS：已停止 · 等待加速节点可达"

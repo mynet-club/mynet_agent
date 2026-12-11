@@ -10,8 +10,10 @@ import "testing"
 // 都会在这里或 tray 侧的 control_test.go 红。
 func TestServiceNamesMatchLifecycleContract(t *testing.T) {
 	cases := map[string]struct{ got, want string }{
-		"darwin LaunchDaemon label": {LaunchdLabelMynetd, "com.mynet.mynetd"},
-		"gnb legacy label":          {LaunchdLabelGNB, "com.mynet.gnb"},
+		"darwin LaunchDaemon label": {LaunchdLabelMynetd, "club.mynet.mynetd"},
+		"gnb legacy label":          {LaunchdLabelGNB, "club.mynet.gnb"},
+		"legacy mynetd label":       {LegacyLaunchdLabelMynetd, "com.mynet.mynetd"},
+		"legacy gnb label":          {LegacyLaunchdLabelGNB, "com.mynet.gnb"},
 		"tray LaunchAgent label":    {LaunchdLabelTray, "club.mynet.tray"},
 		"systemd/SCM/procd 名":       {ServiceNameMynetd, "mynetd"},
 		"gnb systemd 单元名":           {ServiceNameGNB, "mynet_gnb"},

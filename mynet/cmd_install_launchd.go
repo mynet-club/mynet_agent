@@ -17,7 +17,7 @@ import (
 // 与 Linux systemd 的对应关系：
 //
 //	systemd unit              launchd plist                    Label
-//	/etc/systemd/system/…     /Library/LaunchDaemons/….plist   com.mynet.*
+//	/etc/systemd/system/…     /Library/LaunchDaemons/….plist   club.mynet.*
 //	systemctl enable --now    launchctl bootstrap system / load
 //	systemctl disable --now   launchctl bootout system
 //	EnvironmentFile           EnvironmentVariables（写进 plist）
@@ -44,9 +44,11 @@ import (
 // install 注册什么，托盘就启停什么（C1-S3：两侧各写各的字面量时，
 // 托盘打的是 install 从不注册的 club.mynet.mynetd）。
 const (
-	LabelMynetd = utils.LaunchdLabelMynetd
-	LabelGNB    = utils.LaunchdLabelGNB
-	LabelTray   = utils.LaunchdLabelTray
+	LabelMynetd       = utils.LaunchdLabelMynetd
+	LabelGNB          = utils.LaunchdLabelGNB
+	LegacyLabelMynetd = utils.LegacyLaunchdLabelMynetd
+	LegacyLabelGNB    = utils.LegacyLaunchdLabelGNB
+	LabelTray         = utils.LaunchdLabelTray
 )
 
 // launchdPlistDir root 专属目录；launchAgentsDir 是全体登录用户的
@@ -92,6 +94,14 @@ func launchdTraySpec(home, binDir string) (argv []string, env map[string]string)
 func installLaunchd(home, gateways, binDir, gnbBin string, enable bool) error {
 	if err := os.MkdirAll("/var/log/mynet", 0o755); err != nil {
 		return err
+	}
+	// 迁移清理：移除历史 com.mynet.* plist，避免升级后出现双 daemon。
+	for _, legacy := range []string{LegacyLabelGNB, LegacyLabelMynetd} {
+		_, _ = launchctl("bootout", "system/"+legacy)
+		p := filepath.Join(launchdPlistDir, legacy+".plist")
+		if err := os.Remove(p); err == nil {
+			fmt.Println("migrated (removed legacy)", p)
+		}
 	}
 	argv, env := launchdMynetdSpec(home, gateways, binDir)
 	if err := writeLaunchdPlist(LabelMynetd, launchdPlistDir, argv,
@@ -186,7 +196,7 @@ func consoleUserUID() string {
 
 // uninstallLaunchd bootout 并删 plist。**不动** home 下的节点身份与数据。
 func uninstallLaunchd(keepBin bool, home string) error {
-	for _, label := range []string{LabelGNB, LabelMynetd} {
+	for _, label := range []string{LabelGNB, LabelMynetd, LegacyLabelGNB, LegacyLabelMynetd} {
 		_, _ = launchctl("bootout", "system/"+label)
 		p := filepath.Join(launchdPlistDir, label+".plist")
 		if err := os.Remove(p); err == nil {
@@ -286,7 +296,7 @@ func platformDescriptor() PlatformDescriptor {
 // platformUninstall 是 `mynet uninstall` 的 darwin 入口。
 func platformUninstall(home string, keepBin, dry bool) int {
 	printInstallActionsHeader("", dry)
-	fmt.Println("  launchctl bootout system/com.mynet.{mynetd,gnb}")
+	fmt.Println("  launchctl bootout system/club.mynet.{mynetd,gnb}（含历史 com.mynet.* 清理）")
 	fmt.Printf("  删 %s/%s.plist\n", launchdPlistDir, LabelMynetd)
 	fmt.Println("  launchctl asuser <控制台uid> bootout gui/<uid>/" + LabelTray)
 	fmt.Printf("  删 %s/%s.plist（托盘）\n", launchAgentsDir, LabelTray)
@@ -323,7 +333,7 @@ func installDarwin(prefix, home, gateways, gnbBin string, enable, dry bool) int 
 	fmt.Printf("  置备 gnb 四件套到标准位 %s/bin（源: 旧 home 树/包内位 → /usr/local/bin → --gnb-bin 同目录）\n", prefix)
 	fmt.Printf("  建 %s/{conf,var}，写 %s/conf/gateways.json  (%s)\n", home, home, gateways)
 	if enable {
-		fmt.Println("  launchctl bootstrap system（com.mynet.mynetd；gnb 由 mynetd 拉起）")
+		fmt.Println("  launchctl bootstrap system（club.mynet.mynetd；gnb 由 mynetd 拉起）")
 		fmt.Printf("  写 %s/%s.plist 并 bootstrap 到控制台用户 gui 域（托盘；mynet_tray 不在位则跳过）\n",
 			launchAgentsDir, LabelTray)
 	}
@@ -357,9 +367,10 @@ func installDarwin(prefix, home, gateways, gnbBin string, enable, dry bool) int 
 		fmt.Fprintln(os.Stderr, "⚠", w)
 	}
 
-	// 1) 先停服务（改单元时旧进程不能占着文件）
-	_, _ = launchctl("bootout", "system/"+LabelMynetd)
-	_, _ = launchctl("bootout", "system/"+LabelGNB)
+	// 1) 先停服务（改单元时旧进程不能占着文件；同时停历史 com.mynet.* 防双 daemon）
+	for _, label := range []string{LabelMynetd, LabelGNB, LegacyLabelMynetd, LegacyLabelGNB} {
+		_, _ = launchctl("bootout", "system/"+label)
+	}
 
 	// 2) MYNET_HOME 目录 + 初始网关落 conf/gateways.json（不写进 plist 环境变量）
 	for _, sub := range []string{"conf", "var"} {

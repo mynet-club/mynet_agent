@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"image/draw"
 	"image/png"
 	"math"
+	"runtime"
 
 	_ "embed"
 )
@@ -133,4 +135,44 @@ func iconBytes(k iconKind, template bool) []byte {
 		return icons[k].template
 	}
 	return icons[k].regular
+}
+
+// trayIconBytes 返回传给 systray 的图标字节；Windows 下 systray.SetIcon 只认 ICO 容器，
+// 传裸 PNG 会报 "unable to set icon"。这里用 Vista+ PNG-in-ICO 22 字节头包装。
+func trayIconBytes(k iconKind, template bool) []byte {
+	b := iconBytes(k, template)
+	if !template && runtime.GOOS == "windows" {
+		return wrapPNGAsICO(b)
+	}
+	return b
+}
+
+func wrapPNGAsICO(pngBytes []byte) []byte {
+	cfg, err := png.DecodeConfig(bytes.NewReader(pngBytes))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return pngBytes
+	}
+	w, h := byte(0), byte(0)
+	if cfg.Width < 256 {
+		w = byte(cfg.Width)
+	}
+	if cfg.Height < 256 {
+		h = byte(cfg.Height)
+	}
+	out := make([]byte, 22+len(pngBytes))
+	// ICONDIR: reserved(2)=0, type(2)=1(ICO), count(2)=1
+	binary.LittleEndian.PutUint16(out[0:2], 0)
+	binary.LittleEndian.PutUint16(out[2:4], 1)
+	binary.LittleEndian.PutUint16(out[4:6], 1)
+	// ICONDIRENTRY (16 bytes)
+	out[6] = w
+	out[7] = h
+	out[8] = 0                                                       // colorCount
+	out[9] = 0                                                       // reserved
+	binary.LittleEndian.PutUint16(out[10:12], 1)                     // planes
+	binary.LittleEndian.PutUint16(out[12:14], 32)                    // bitCount
+	binary.LittleEndian.PutUint32(out[14:18], uint32(len(pngBytes))) // bytesInRes
+	binary.LittleEndian.PutUint32(out[18:22], 22)                    // imageOffset
+	copy(out[22:], pngBytes)
+	return out
 }

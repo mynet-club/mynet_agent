@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -227,8 +228,8 @@ func (d *eventDispatcher) runBundleLifecycle() {
 	}
 
 	// 指纹：与「上次成功 reload 时」比。refresh-config 已写完新投影，
-	// 若内容与上次 reload 后一致，说明 bundle 只动了 keys/status 等元数据 ——
-	// 再 Stop+Start 一次会把好端端的隧道打断（「通了不久就断」的一类）。
+	// 若驱动配置与密钥（含 ed25519/*.public 与 security/*.{private,public}）均未变，
+	// 说明 bundle 只动了 status/OS 路由等元数据 —— 再 Stop+Start 会把好端端的隧道打断。
 	fp := driverConfFingerprint()
 	if fp != "" && fp == lastReloadFingerprint() && d.driverLikelyRunning() {
 		d.logf("event: bundle_changed → 驱动配置未变，跳过 reload（保留当前隧道）")
@@ -295,13 +296,18 @@ func (d *eventDispatcher) runLifecycleStep(label, op string) {
 	d.logf("event: bundle_changed → %s（%s）失败: %s%s", label, op, res.Error, stderrSuffix(res.Stderr))
 }
 
-// driverConfFingerprint 驱动投影指纹（node.conf/route.conf/address.conf 等）。
+// driverConfFingerprint 驱动投影指纹（node.conf/route.conf/address.conf/proxy.conf +
+// ed25519/*.public + security/*.{private,public}）。
 // 空串 = 算不出来（保守：调用方不得据此跳过 reload）。
 func driverConfFingerprint() string {
 	dir, err := utils.ActiveNodeRuntimeDir()
 	if err != nil {
 		return ""
 	}
+	return driverConfFingerprintOf(dir)
+}
+
+func driverConfFingerprintOf(dir string) string {
 	names := []string{"node.conf", "route.conf", "address.conf", "proxy.conf"}
 	h := sha256.New()
 	for _, n := range names {
@@ -313,7 +319,58 @@ func driverConfFingerprint() string {
 		h.Write([]byte(n + "\n"))
 		h.Write(b)
 	}
+	// ed25519/*.public：gnb 启动时把对端公钥载入内存，纯换钥时四个投影文件不变，
+	// 必须纳入指纹。目录缺失/为空/读失败时返回空串（保守：调用方不得跳过 reload）。
+	if !hashFilteredDir(h, filepath.Join(dir, "ed25519"), "ed25519", true, ".public") {
+		return ""
+	}
+	// security/*.{private,public}：自身密钥在投影重写场景下变化同样必须触发 reload。
+	if !hashFilteredDir(h, filepath.Join(dir, "security"), "security", false, ".private", ".public") {
+		return ""
+	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// hashFilteredDir 按字典序稳定哈希目录内匹配后缀的常规文件（含文件名与内容）。
+// required=true 时，目录缺失/不可读或无匹配文件均返回 false（调用方保守返回空串）。
+// required=false 时，目录不存在写缺失标记后返回 true；目录不可读或文件读取失败返回 false。
+func hashFilteredDir(h io.Writer, dirPath, label string, required bool, suffixes ...string) bool {
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		if !required && os.IsNotExist(err) {
+			_, _ = fmt.Fprintf(h, "%s!\n", label)
+			return true
+		}
+		return false
+	}
+	var matched []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		for _, suf := range suffixes {
+			if strings.HasSuffix(name, suf) {
+				matched = append(matched, name)
+				break
+			}
+		}
+	}
+	if required && len(matched) == 0 {
+		return false
+	}
+	sort.Strings(matched)
+	_, _ = fmt.Fprintf(h, "%s:%d\n", label, len(matched))
+	for _, name := range matched {
+		b, err := os.ReadFile(filepath.Join(dirPath, name))
+		if err != nil {
+			return false
+		}
+		_, _ = fmt.Fprintf(h, "%s/%s:%d\n", label, name, len(b))
+		_, _ = h.Write(b)
+		_, _ = h.Write([]byte("\n"))
+	}
+	return true
 }
 
 func lastReloadFingerprintFile() string {

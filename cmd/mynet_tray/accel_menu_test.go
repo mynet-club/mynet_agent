@@ -10,7 +10,7 @@ func TestAccelMenuSeparatesStoppedHookFromRestorePreference(t *testing.T) {
 		{"alive=true wanted=true state=dns_overridden active=false", "加速：已中断", "重新开启加速", "DNS：已被外部更改 · 自动接管已暂停"},
 		{"alive=true wanted=true state=dns_unknown active=false", "加速：状态待确认", "关闭加速", "DNS：无法确认系统接管状态"},
 		{"alive=false wanted=true state=waiting_tunnel pins=0", "加速：已暂停", "启动加速", "DNS：已停止 · 等待隧道连接"},
-		{"alive=true wanted=true state=running pins=42", "加速：运行中", "关闭加速", "DNS：钩子运行中 · 钉扎 42"},
+		{"alive=true wanted=true state=running pins=42", "加速：运行中", "关闭加速", "DNS：钩子运行中 · 加速 42"},
 		{"alive=false wanted=false state=disabled pins=0", "加速：未开启", "开启加速", "DNS：已停止 · 未接管"},
 		{"alive=false wanted=true state=failed pins=0", "加速：启动异常", "启动加速", "DNS：未运行，请重试或查看诊断"},
 	} {

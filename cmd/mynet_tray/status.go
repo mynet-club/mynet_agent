@@ -83,7 +83,7 @@ func NewHTTPProber(base string) *HTTPProber {
 	}
 	return &HTTPProber{
 		Base: base,
-		HC:   &http.Client{Timeout: 2 * time.Second},
+		HC:   &http.Client{Timeout: 15 * time.Second},
 	}
 }
 

@@ -205,6 +205,45 @@ func TestHealLocalOnlyDirty(t *testing.T) {
 	}
 }
 
+func TestHealLegacyExecutorError(t *testing.T) {
+	now := time.Now()
+	s := &ProxyIntentState{}
+	if err := s.ApplyLocal(mustOKPolicy(), now); err != nil {
+		t.Fatal(err)
+	}
+	s.MarkWritebackFail(errors.New("lua 执行器不支持子命令: proxy"), now)
+	if !s.HealLegacyExecutorError() {
+		t.Fatal("应自愈旧版 Lua 执行器遗留错误")
+	}
+	if s.Status.LastError != "" || s.Status.Dirty || s.Status.PendingRevision != 0 {
+		t.Fatalf("自愈后应清空遗留状态: %+v", s.Status)
+	}
+	if got := s.Describe(); strings.Contains(got, "lua") || strings.Contains(got, "dirty") {
+		t.Fatalf("自愈后 Describe 不应再含旧错误: %q", got)
+	}
+
+	// 普通网络同步错误不得被误清
+	s2 := &ProxyIntentState{}
+	if err := s2.ApplyLocal(mustOKPolicy(), now); err != nil {
+		t.Fatal(err)
+	}
+	s2.MarkWritebackFail(errors.New("gateway timeout"), now)
+	if s2.HealLegacyExecutorError() {
+		t.Fatal("普通同步错误不得被误清")
+	}
+	if !s2.Status.Dirty || s2.Status.LastError != "gateway timeout" {
+		t.Fatalf("普通错误状态应保留: %+v", s2.Status)
+	}
+
+	// 再次 ApplyLocal 应清理旧 LastError
+	if err := s2.ApplyLocal(mustOKPolicy(), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if s2.Status.LastError != "" {
+		t.Fatalf("新一轮 ApplyLocal 应清空旧 LastError，got %q", s2.Status.LastError)
+	}
+}
+
 // 旧 generation 重放：knownRevision 不大于当前 Cloud.Revision 时必须拒绝，
 // 保留已有许可，不得被乱序/重复推送覆盖。
 func TestApplyCloudRejectsStaleReplay(t *testing.T) {

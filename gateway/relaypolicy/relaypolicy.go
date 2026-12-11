@@ -22,6 +22,7 @@ var AllowedPathPrefixes = []string{
 	"/api/v1/routes",
 	"/api/v1/route/",
 	"/api/v1/node",
+	"/api/v1/mynet",
 	"/api/v1/monitor", // 旧链兼容，新码勿加
 	"/api/v1/heartbeat",
 	// gui 控制台：IP 池 / 服务 / 社交 / 租户 / 用户
@@ -31,6 +32,7 @@ var AllowedPathPrefixes = []string{
 	"/api/v1/social",
 	"/api/v1/tenants",
 	"/api/v1/user",
+	"/api/v1/user-ai",
 	"/api/v1/users",
 	"/api/v1/dashboard",
 	"/api/v1/config",
@@ -45,6 +47,9 @@ var AllowedPathPrefixes = []string{
 	"/api/v1/utc",
 	// 公共知识库公开只读面（本机 BYO 同步 manifest / chunks.jsonl / search）
 	"/api/v1/public/kb",
+	// 极致版：好友一次性配对码（/api/v1/pairing/*）与跨设备会话信令（/api/v1/peer-sessions/*）
+	"/api/v1/pairing",
+	"/api/v1/peer-sessions",
 	// C 端 AI 流式通道（Node SSE 引擎，/ai-stream/chat 等；/admin 仍被 deniedFragments 拦截）
 	"/ai-stream/",
 }

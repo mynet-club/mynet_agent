@@ -1,0 +1,628 @@
+package localapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	mcpProtocolVersion = "2024-11-05"
+	mcpMaxBodyBytes    = 1 << 20 // 1 MiB
+)
+
+type mcpRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type mcpRPCResponse struct {
+	JSONRPC string       `json:"jsonrpc"`
+	ID      any          `json:"id,omitempty"`
+	Result  any          `json:"result,omitempty"`
+	Error   *mcpRPCError `json:"error,omitempty"`
+}
+
+type mcpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mcpToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+var mcpRepairActionArgv = map[string][]string{
+	"apply-config":      {"apply", "--active", "--auto"},
+	"refresh-routes":    {"config", "sync"},
+	"restart-gnb":       {"service", "restart", "gnb"},
+	"restart-wireguard": {"service", "restart", "wireguard"},
+}
+
+func (s *Server) registerMCPRoutes() {
+	s.mux.HandleFunc("/mcp", s.handleMCP)
+}
+
+func mcpToolDefinitions() []mcpToolDef {
+	defs := []mcpToolDef{
+		{
+			Name:        "get_local_status",
+			Description: "读取本机 mynetd 状态、网关连接态、节点运行态与 UTC 加速状态（只读）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "get_local_acceleration_status",
+			Description: "读取本机 PC 加速开关、DNS hook 运行态与出口探测状态（只读）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "set_local_acceleration",
+			Description: "开启或关闭本机 PC 加速与 DNS 分流（自动保存并 apply，关闭时恢复系统 DNS 与路由）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"enabled":     map[string]any{"type": "boolean", "description": "true=开启加速；false=关闭加速并恢复系统 DNS"},
+					"dns_enabled": map[string]any{"type": "boolean", "description": "可选：开启加速时是否同步开启 DNS hook"},
+				},
+				"required": []string{"enabled"},
+			},
+		},
+		{
+			Name:        "get_local_utc_relay_status",
+			Description: "读取本机个人 UTC 加密中转（utc-edge）运行状态与端口（只读，不含敏感指纹）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "set_local_utc_relay",
+			Description: "启动或暂停本机个人 UTC 加密中转进程（utc-edge）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"enabled": map[string]any{"type": "boolean", "description": "true=启动本机中转；false=暂停本机中转"},
+				},
+				"required": []string{"enabled"},
+			},
+		},
+		{
+			Name:        "get_local_remote_monitor_policy",
+			Description: "读取本机远程监控与云端指令接收（accept_remote_commands）策略开关（只读）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "get_local_logs",
+			Description: "读取本机最近运行事件与 mynetd/gnb 日志尾部（只读，最多 100 行）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"lines": map[string]any{"type": "integer", "description": "日志行数（默认 50，上限 100）"},
+				},
+			},
+		},
+		{
+			Name:        "run_local_check",
+			Description: "执行只读健康检查 mynet check，核对系统能力、网关、密钥权限与驱动一致性。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "run_local_parity",
+			Description: "执行只读对端一致性检查 mynet config parity --json，对比 zip/crypto/passcode。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "run_local_repair",
+			Description: "执行本机白名单内的网络修复动作（apply-config / refresh-routes / restart-gnb / restart-wireguard）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action_id": map[string]any{
+						"type":        "string",
+						"enum":        []string{"apply-config", "refresh-routes", "restart-gnb", "restart-wireguard"},
+						"description": "白名单修复动作 ID",
+					},
+				},
+				"required": []string{"action_id"},
+			},
+		},
+		{
+			Name:        "mynet_list_devices",
+			Description: "读取本机当前节点状态与已缓存的关联对端设备名称列表（只读）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "mynet_manage_exit_domains",
+			Description: "查看、添加或移除本机单出口自定义加速域名（action: list | add | remove）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{"type": "string", "enum": []string{"list", "add", "remove"}},
+					"domain": map[string]any{"type": "string", "description": "add/remove 时必填的目标域名，例如 youtube.com"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "mynet_list_share_files",
+			Description: "列出本机已授权共享目录内的文件与子目录（只读，严格禁止越权访问目录外路径）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"subpath": map[string]any{"type": "string", "description": "相对共享根目录的子路径，留空表示根目录"},
+				},
+			},
+		},
+		{
+			Name:        "mynet_read_share_file",
+			Description: "读取本机已授权共享目录内的文本文件内容（上限 64KB，严禁路径遍历）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "description": "相对共享根目录的文件路径"},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "mynet_write_share_file",
+			Description: "向本机已开启的授权共享目录写入文本文件（严禁路径遍历；共享未启用时拒绝写入）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":    map[string]any{"type": "string", "description": "相对共享根目录的目标文件路径"},
+					"content": map[string]any{"type": "string", "description": "要写入的文本内容（上限 64KB）"},
+				},
+				"required": []string{"path", "content"},
+			},
+		},
+	}
+	return append(defs, mcpLifecycleToolDefinitions()...)
+}
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":            "mynet-local-mcp",
+			"protocolVersion": mcpProtocolVersion,
+			"transport":       "streamable-http",
+			"tools_count":     len(mcpToolDefinitions()),
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "GET|POST only"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes)
+	var req mcpRPCRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, mcpRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &mcpRPCError{Code: -32700, Message: "invalid json: " + err.Error()},
+		})
+		return
+	}
+
+	var id any
+	if len(req.ID) > 0 && string(bytes.TrimSpace(req.ID)) != "null" {
+		_ = json.Unmarshal(req.ID, &id)
+	}
+
+	// JSON-RPC notifications have no id and expect 202/204 without body.
+	if strings.HasPrefix(req.Method, "notifications/") && id == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	resp := s.dispatchMCP(req, id)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
+	switch req.Method {
+	case "initialize":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"protocolVersion": mcpProtocolVersion,
+				"capabilities": map[string]any{
+					"tools": map[string]any{"listChanged": false},
+				},
+				"serverInfo": map[string]any{
+					"name":    "mynet-local-mcp",
+					"version": "1.0.0",
+				},
+			},
+		}
+	case "ping":
+		return mcpRPCResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{}}
+	case "tools/list":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result:  map[string]any{"tools": mcpToolDefinitions()},
+		}
+	case "tools/call":
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+			return mcpRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &mcpRPCError{Code: -32602, Message: "tool name required"},
+			}
+		}
+		out, isErr := s.executeMCPTool(params.Name, params.Arguments)
+		raw, _ := json.Marshal(out)
+		text := truncateMCPText(string(raw), 4000)
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": text},
+				},
+				"isError": isErr,
+			},
+		}
+	default:
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &mcpRPCError{Code: -32601, Message: "method not found: " + req.Method},
+		}
+	}
+}
+
+func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	switch name {
+	case "get_local_status":
+		statusData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/status", nil)
+		nodeData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/node-status", nil)
+		utcData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/utc/status", nil)
+		return map[string]any{
+			"status":      statusData,
+			"node_status": nodeData,
+			"utc":         utcData,
+		}, false
+
+	case "get_local_acceleration_status":
+		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration/status", nil)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return data, false
+
+	case "set_local_acceleration":
+		enabled, ok := args["enabled"].(bool)
+		if !ok {
+			return map[string]any{"error": "enabled (boolean) required"}, true
+		}
+		currentRaw, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
+		if err != nil {
+			currentRaw = map[string]any{}
+		}
+		cfg, _ := currentRaw.(map[string]any)
+		if cfg == nil {
+			cfg = map[string]any{}
+		}
+		dnsEnabled := false
+		if enabled {
+			if v, has := args["dns_enabled"].(bool); has {
+				dnsEnabled = v
+			} else if cur, has := cfg["dns_enabled"].(bool); has {
+				dnsEnabled = cur
+			} else {
+				dnsEnabled = true
+			}
+		}
+		cfg["enabled"] = enabled
+		cfg["dns_enabled"] = dnsEnabled
+		if _, err := s.callLocalJSON(http.MethodPut, "/api/v1/acceleration", cfg); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if _, err := s.callLocalJSON(http.MethodPost, "/api/v1/acceleration/apply", map[string]any{}); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{
+			"success":     true,
+			"enabled":     enabled,
+			"dns_enabled": dnsEnabled,
+			"message":     "本机加速配置已保存并应用",
+		}, false
+
+	case "get_local_utc_relay_status":
+		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/utc/relay/status", nil)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if m, ok := data.(map[string]any); ok {
+			delete(m, "spki_sha256")
+			return m, false
+		}
+		return data, false
+
+	case "set_local_utc_relay":
+		enabled, ok := args["enabled"].(bool)
+		if !ok {
+			return map[string]any{"error": "enabled (boolean) required"}, true
+		}
+		data, err := s.callLocalJSON(http.MethodPut, "/api/v1/utc/relay/toggle", map[string]any{"enabled": enabled})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{"success": true, "enabled": enabled, "data": data}, false
+
+	case "get_local_remote_monitor_policy":
+		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/policy/remote-monitor", nil)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return data, false
+
+	case "get_local_logs":
+		lines := 50
+		if raw, ok := args["lines"].(float64); ok {
+			n := int(raw)
+			if n < 10 {
+				n = 10
+			}
+			if n > 100 {
+				n = 100
+			}
+			lines = n
+		}
+		data, err := s.callLocalJSON(http.MethodGet, fmt.Sprintf("/api/v1/logs?lines=%d", lines), nil)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return data, false
+
+	case "run_local_check":
+		return s.runMCPOps([]string{"check"})
+
+	case "run_local_parity":
+		return s.runMCPOps([]string{"config", "parity", "--json"})
+
+	case "run_local_repair":
+		actionID, _ := args["action_id"].(string)
+		argv, ok := mcpRepairActionArgv[strings.TrimSpace(actionID)]
+		if !ok {
+			return map[string]any{"error": "unsupported repair action_id: " + actionID}, true
+		}
+		res, isErr := s.runMCPOps(argv)
+		if isErr {
+			return res, true
+		}
+		return map[string]any{"success": true, "action_id": actionID, "result": res}, false
+
+	case "mynet_list_devices":
+		nodeData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/node-status", nil)
+		namesData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/peers/names", nil)
+		return map[string]any{
+			"local_node": nodeData,
+			"peer_names": namesData,
+		}, false
+
+	case "mynet_manage_exit_domains":
+		action, _ := args["action"].(string)
+		action = strings.TrimSpace(strings.ToLower(action))
+		if action == "list" {
+			data, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration/domains", nil)
+			if err != nil {
+				return map[string]any{"error": err.Error()}, true
+			}
+			return data, false
+		}
+		domainVal, _ := args["domain"].(string)
+		domainVal = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domainVal), "."))
+		if domainVal == "" {
+			return map[string]any{"error": "domain is required for add/remove"}, true
+		}
+		currentRaw, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		cfg, _ := currentRaw.(map[string]any)
+		if cfg == nil {
+			cfg = map[string]any{}
+		}
+		existing := toStringSlice(cfg["custom_domains"])
+		next := make([]string, 0, len(existing)+1)
+		found := false
+		for _, item := range existing {
+			norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(item), "."))
+			if norm == "" {
+				continue
+			}
+			if norm == domainVal {
+				found = true
+				if action == "remove" {
+					continue
+				}
+			}
+			next = append(next, norm)
+		}
+		if action == "add" && !found {
+			next = append(next, domainVal)
+		} else if action != "add" && action != "remove" {
+			return map[string]any{"error": "action must be list, add, or remove"}, true
+		}
+		cfg["custom_domains"] = next
+		if _, err := s.callLocalJSON(http.MethodPut, "/api/v1/acceleration", cfg); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{
+			"success":        true,
+			"action":         action,
+			"domain":         domainVal,
+			"custom_domains": next,
+		}, false
+
+	case "mynet_list_share_files":
+		cfg := s.readLocalShareConfig()
+		subpath, _ := args["subpath"].(string)
+		target, err := safeSharePath(cfg.Path, subpath)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		entries, err := os.ReadDir(target)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		files := make([]map[string]any, 0, len(entries))
+		for _, e := range entries {
+			info, _ := e.Info()
+			var size int64
+			if info != nil {
+				size = info.Size()
+			}
+			files = append(files, map[string]any{
+				"name":   e.Name(),
+				"is_dir": e.IsDir(),
+				"size":   size,
+			})
+		}
+		return map[string]any{"root": cfg.Path, "subpath": subpath, "entries": files}, false
+
+	case "mynet_read_share_file":
+		cfg := s.readLocalShareConfig()
+		rel, _ := args["path"].(string)
+		if strings.TrimSpace(rel) == "" {
+			return map[string]any{"error": "path is required"}, true
+		}
+		target, err := safeSharePath(cfg.Path, rel)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		f, err := os.Open(target)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{"path": rel, "bytes": len(raw), "content": string(raw)}, false
+
+	case "mynet_write_share_file":
+		cfg := s.readLocalShareConfig()
+		if !cfg.Enabled {
+			return map[string]any{"error": "本机共享文件夹未开启，拒绝写入"}, true
+		}
+		rel, _ := args["path"].(string)
+		content, _ := args["content"].(string)
+		if strings.TrimSpace(rel) == "" {
+			return map[string]any{"error": "path is required"}, true
+		}
+		if len(content) > 64*1024 {
+			return map[string]any{"error": "content exceeds 64KB limit"}, true
+		}
+		target, err := safeSharePath(cfg.Path, rel)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{"success": true, "path": rel, "bytes": len(content)}, false
+
+	default:
+		if out, isErr, handled := s.executeMCPLifecycleTool(name, args); handled {
+			return out, isErr
+		}
+		return map[string]any{"error": "unknown tool: " + name}, true
+	}
+}
+
+func (s *Server) runMCPOps(argv []string) (any, bool) {
+	if s.Ops == nil {
+		return map[string]any{"error": "executor unavailable"}, true
+	}
+	out, err := s.Ops(argv)
+	if err != nil {
+		return map[string]any{"error": err.Error(), "output": out}, true
+	}
+	return out, false
+}
+
+// callLocalJSON reuses existing localapi handlers in-process (preserving configMutation & validation).
+func (s *Server) callLocalJSON(method, path string, body any) (any, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, "http://127.0.0.1"+path, reader)
+	req.Host = "127.0.0.1"
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, req)
+
+	var env map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		if rec.Code >= 400 {
+			return nil, fmt.Errorf("localapi %s %s failed (%d)", method, path, rec.Code)
+		}
+		return rec.Body.String(), nil
+	}
+	if okVal, has := env["success"].(bool); has && !okVal {
+		msg, _ := env["message"].(string)
+		if msg == "" {
+			msg = fmt.Sprintf("localapi %s %s failed (%d)", method, path, rec.Code)
+		}
+		return nil, fmt.Errorf("%s", msg)
+	}
+	if data, has := env["data"]; has {
+		return data, nil
+	}
+	return env, nil
+}
+
+func toStringSlice(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func truncateMCPText(s string, maxChars int) string {
+	if len(s) <= maxChars {
+		return s
+	}
+	return s[:maxChars] + "…(truncated)"
+}

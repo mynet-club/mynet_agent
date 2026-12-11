@@ -29,8 +29,12 @@ func LoadProxyIntent(base string) (*domain.ProxyIntentState, error) {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return nil, err
 	}
-	// 旧状态自愈：LocalOnly 不该挂 dirty（历史 ApplyLocal 无条件标脏）
+	// 旧状态自愈：LocalOnly 不该挂 dirty（历史 ApplyLocal 无条件标脏），
+	// 同时清理已退役的 Lua 执行器遗留报错并回写盘面。
 	st.HealLocalOnlyDirty()
+	if st.HealLegacyExecutorError() {
+		_ = SaveProxyIntent(base, &st)
+	}
 	baseline, err := LoadProxyDomainBaseline(base)
 	if err != nil {
 		return nil, err

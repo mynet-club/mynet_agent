@@ -84,3 +84,21 @@ func TestAiStreamPaths(t *testing.T) {
 		t.Fatal("/ai-stream/admin/* must stay denied")
 	}
 }
+
+func TestExtremePairingAndPeerSessionPaths(t *testing.T) {
+	for _, path := range []string{
+		"/api/v1/pairing/codes",
+		"/api/v1/pairing/requests",
+		"/api/v1/pairing/requests/42/respond",
+		"/api/v1/pairing/settings",
+		"/api/v1/peer-sessions/share/open",
+		"/api/v1/peer-sessions/remote/request",
+	} {
+		if !IsAllowed(path) {
+			t.Fatalf("extreme path blocked: %s", path)
+		}
+	}
+	if IsAllowed("/api/v1/pairing/admin/reset") {
+		t.Fatal("pairing admin path must stay denied")
+	}
+}
