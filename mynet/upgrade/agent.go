@@ -131,7 +131,12 @@ func queueAgent(src, bin, state, from, to string) error {
 		return err
 	}
 	helper := filepath.Join(stage, agentName("executor"))
-	if err := copyFileAtomic(filepath.Join(bin, agentName("mynet")), helper, 0755); err != nil {
+	// Use the invoking CLI. The installed CLI may predate upgrade-apply.
+	executor, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := copyFileAtomic(executor, helper, 0755); err != nil {
 		return err
 	}
 	_, err = BeginPending(state, PendingUpgrade{Component: ComponentMynet, BinDir: bin, Files: agentFiles(), FromVersion: from, ToVersion: to, Managed: true, Stage: stage})
@@ -265,67 +270,30 @@ func waitAgent(version string) error {
 	}
 }
 
+// A broken or disabled MCP endpoint must not prevent the CLI from repairing Agent.
 func probeAgent(ctx context.Context, base, version string) error {
 	client := http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	fetch := func(path, body string, dst any) error {
-		method := http.MethodGet
-		if body != "" {
-			method = http.MethodPost
-		}
-		req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
-		if err != nil {
-			return err
-		}
-		if body != "" {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
-		}
-		return json.NewDecoder(resp.Body).Decode(dst)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/upgrade/status", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("Local API: HTTP %d", resp.StatusCode)
 	}
 	var api struct {
 		Success bool
 		Data    StatusRecord
 	}
-	if err := fetch("/api/v1/upgrade/status", "", &api); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&api); err != nil {
 		return err
 	}
 	if !api.Success || !sameVersion(api.Data.CurrentVersion, version) {
 		return fmt.Errorf("Local API version mismatch")
-	}
-	var catalog struct {
-		Result struct{ Tools []struct{ Name string } }
-	}
-	if err := fetch("/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, &catalog); err != nil {
-		return err
-	}
-	present := map[string]bool{}
-	for _, tool := range catalog.Result.Tools {
-		present[tool.Name] = true
-	}
-	for _, name := range []string{"get_upgrade_status", "check_upgrade", "set_upgrade_config", "run_upgrade"} {
-		if !present[name] {
-			return fmt.Errorf("MCP missing %s", name)
-		}
-	}
-	var envelope struct {
-		Result struct {
-			IsError bool
-			Content []struct{ Text string }
-		}
-	}
-	if err := fetch("/mcp", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_upgrade_status","arguments":{}}}`, &envelope); err != nil {
-		return err
-	}
-	var status StatusRecord
-	if envelope.Result.IsError || len(envelope.Result.Content) == 0 || json.Unmarshal([]byte(envelope.Result.Content[0].Text), &status) != nil || !sameVersion(status.CurrentVersion, version) {
-		return fmt.Errorf("MCP get_upgrade_status failed")
 	}
 	return nil
 }

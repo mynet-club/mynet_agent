@@ -2,7 +2,6 @@ package upgrade
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -96,43 +95,23 @@ func TestAgentSwitch(t *testing.T) {
 	}
 }
 
-func TestAgentHealthNeedsBothEndpoints(t *testing.T) {
-	for _, test := range []struct {
-		api, mcp string
-		ok       bool
-	}{{"v2", "2", true}, {"v1", "2", false}, {"v2", "1", false}, {"v2", "", false}, {"v2", "missing-tool", false}} {
+func TestAgentHealthIndependentOfMCP(t *testing.T) {
+	for _, tc := range []struct {
+		version     string
+		success, ok bool
+	}{{"v2", true, true}, {"v1", true, false}, {"v2", false, false}} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v1/upgrade/status" {
-				fmt.Fprintf(w, `{"success":true,"data":{"current_version":%q}}`, test.api)
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v1/upgrade/status" {
+				t.Errorf("unexpected dependency: %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
 				return
 			}
-			if r.URL.Path != "/mcp" || r.Method != "POST" || test.mcp == "" {
-				http.Error(w, "missing", 404)
-				return
-			}
-			var request struct{ Method string }
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Error(err)
-				return
-			}
-			if request.Method == "tools/list" {
-				if test.mcp == "missing-tool" {
-					fmt.Fprint(w, `{"result":{"tools":[{"name":"get_upgrade_status"}]}}`)
-					return
-				}
-				fmt.Fprint(w, `{"result":{"tools":[{"name":"get_upgrade_status"},{"name":"check_upgrade"},{"name":"set_upgrade_config"},{"name":"run_upgrade"}]}}`)
-				return
-			}
-			if test.mcp == "missing-tool" {
-				t.Error("queried status without required tools")
-				return
-			}
-			fmt.Fprintf(w, `{"result":{"content":[{"text":%q}]}}`, fmt.Sprintf(`{"current_version":%q}`, test.mcp))
+			fmt.Fprintf(w, `{"success":%t,"data":{"current_version":%q}}`, tc.success, tc.version)
 		}))
 		err := probeAgent(context.Background(), srv.URL, "2")
 		srv.Close()
-		if (err == nil) != test.ok {
-			t.Fatalf("%+v: %v", test, err)
+		if (err == nil) != tc.ok {
+			t.Fatalf("%+v: %v", tc, err)
 		}
 	}
 }
