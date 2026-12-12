@@ -50,44 +50,42 @@ type productManifest struct {
 }
 
 type manifestVersion struct {
-	Channel   string             `json:"channel"`
-	Artifacts []manifestArtifact `json:"artifacts"`
+	Channel        string             `json:"channel"`
+	RolloutPercent *int               `json:"rollout_percent,omitempty"`
+	MinVersion     string             `json:"min_version,omitempty"`
+	Paused         bool               `json:"paused,omitempty"`
+	Artifacts      []manifestArtifact `json:"artifacts"`
 }
 
 type manifestArtifact struct {
-	OS     string `json:"os"`
-	Arch   string `json:"arch"`
-	File   string `json:"file"`
-	URL    string `json:"url"`
-	Ext    string `json:"ext"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
+	File      string `json:"file"`
+	URL       string `json:"url"`
+	Ext       string `json:"ext"`
+	Kind      string `json:"kind,omitempty"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Signature string `json:"signature,omitempty"`
 }
 
 // productToComponent 把 ctl 的产品（apps.json 的键，即**外部名**）映射到组件。
-//
-// ⚠️ 命名在这一带很乱，映射必须显式而不能靠猜：
-//   - `tui` 是**旧** Go 终端客户端，其外部别名是 `mynet`（ManifestService::ALIASES），
-//     且 ctl 已把它标记 deprecated、successor 指向 `client`；
-//   - `mynet_agent` 才是本仓（mynetd + mynet + mynet_gateway）对应的产品。
-//
-// 所以 **`mynet` 不映射到 ComponentMynet** —— 否则 `mynet update` 会去装那个
-// 早已废弃的 TUI。这条是显式决定，不是遗漏。
 var productToComponent = map[string]Component{
 	"mynet_agent": ComponentMynet,
 	"gnb":         ComponentGNB,
 	"wireguard":   ComponentWireGuard,
+	"utc":         ComponentUTC,
 }
 
-// ignoredProducts 明确列出「看得见但有意不映射」的产品，便于排障时分辨
-// 「没映射」与「没发布」。
+// ignoredProducts 明确列出「看得见但有意不映射」的产品，便于排障时分辨「没映射」与「没发布」。
 var ignoredProducts = map[string]string{
-	"mynet":  "旧 TUI 客户端的外部别名（已 deprecated），agent 用 mynet_agent",
-	"tui":    "旧 TUI 客户端",
-	"client": "Node.js 客户端（计划中）",
-	"proxy":  "Mihomo 代理管理器",
-	"lua":    "OpenWrt LuCI 插件",
-	"utc":    "UDP→TCP 隧道转换器",
+	"mynet":         "旧 TUI 客户端的外部别名（已 deprecated），agent 用 mynet_agent",
+	"tui":           "旧 TUI 客户端",
+	"client":        "Node.js 客户端（已退役）",
+	"proxy":         "Mihomo 代理管理器",
+	"lua":           "OpenWrt 旧版 Lua LuCI 插件",
+	"luci":          "OpenWrt LuCI 前端包（走 opkg/apk）",
+	"mynet_desktop": "Tauri 桌面端壳（走 Tauri updater）",
 }
 
 // HTTPDoer 便于测试注入
@@ -211,32 +209,52 @@ func (c *indexClient) fetchManifest(comp Component, manifestURL string) ([]Artif
 
 	var out []Artifact
 	for version, mv := range m.Versions {
+		rollout := 100
+		if mv.RolloutPercent != nil {
+			rollout = *mv.RolloutPercent
+		}
+		channel := strings.TrimSpace(mv.Channel)
+		if channel == "" {
+			channel = "stable"
+		}
 		for _, a := range mv.Artifacts {
 			if a.URL == "" {
 				continue
 			}
 			arch := a.Arch
-			// manifest 的 arch 可能是 `amd64` 或带 variant 的 `armv7-softfp`；
-			// Platform 保留 ctl 的原始 os/arch 组合，便于排障时对上 ctl 的矩阵。
 			platform := a.OS
 			if arch != "" {
 				platform = a.OS + "/" + arch
 			}
-			kind := ""
-			switch strings.ToLower(a.Ext) {
-			case "exe", "dmg", "pkg", "ipk":
-				kind = "installer"
-			case "zip", "tgz", "tar.gz":
-				kind = "archive"
+			kind := strings.ToLower(strings.TrimSpace(a.Kind))
+			if kind == "" {
+				switch strings.ToLower(a.Ext) {
+				case "exe", "dmg", "pkg", "ipk":
+					kind = "installer"
+				case "zip", "tgz", "tar.gz":
+					kind = "archive"
+				}
+			}
+			prod := strings.TrimSpace(m.Project)
+			if prod == "" {
+				prod = comp.ProductName()
 			}
 			out = append(out, Artifact{
-				Component: comp,
-				Version:   version,
-				URL:       a.URL,
-				Checksum:  normalizeChecksum(a.SHA256),
-				Platform:  platform,
-				Ext:       strings.ToLower(a.Ext),
-				Kind:      kind,
+				Component:      comp,
+				Product:        prod,
+				Version:        version,
+				URL:            a.URL,
+				Filename:       a.File,
+				Size:           a.Size,
+				Checksum:       normalizeChecksum(a.SHA256),
+				Signature:      strings.TrimSpace(a.Signature),
+				Platform:       platform,
+				Channel:        channel,
+				RolloutPercent: rollout,
+				MinVersion:     strings.TrimSpace(mv.MinVersion),
+				Paused:         mv.Paused,
+				Ext:            strings.ToLower(a.Ext),
+				Kind:           kind,
 			})
 		}
 	}

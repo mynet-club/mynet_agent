@@ -39,6 +39,8 @@ var (
 	agentBinaryNames = []string{"mynet", "mynetd", "mynet_gateway"}
 	gnbBinaryNames   = []string{"gnb", "gnb_ctl", "gnb_es", "gnb_crypto"}
 	wgBinaryNames    = []string{"wg", "wg-quick"}
+	utcBinaryNames   = []string{"utcd"}
+	trayBinaryNames  = []string{"mynet_tray"}
 )
 
 func binaryNamesFor(c Component) []string {
@@ -47,6 +49,10 @@ func binaryNamesFor(c Component) []string {
 		return gnbBinaryNames
 	case ComponentWireGuard:
 		return wgBinaryNames
+	case ComponentUTC:
+		return utcBinaryNames
+	case ComponentTray:
+		return trayBinaryNames
 	default:
 		return agentBinaryNames
 	}
@@ -67,12 +73,17 @@ type InstallOptions struct {
 	// HTTPDoer 下载用；nil 则用带超时的默认 client。
 	HTTPDoer HTTPDoer
 	// HealthCheck 替换后自检；返回非 nil 即触发回滚。
-	// 空则用默认实现（对装好的 mynet 跑 version）。
 	HealthCheck func(binDir string) error
 	// RemoveBackup 装完自检通过后删掉 .bak。
-	// ⚠️ 语义是「删除」而非「保留」：bool 零值是 false，用 KeepBackup 命名会让
-	// 默认行为（删备份）与字面意思（保留）相反 —— 首次写就踩了这个坑。
 	RemoveBackup bool
+	// RequireSignature 为 true 时强制校验 Ed25519 产物签名，未签名或验签失败直接拒绝。
+	RequireSignature bool
+	// TrustedPublicKeys 自定义受信任公钥列表（测试注入用）；空时回退 TrustedReleasePublicKeys。
+	TrustedPublicKeys []string
+	// StateDir 非空时在替换前写入 upgrade_pending.json 供重启看门狗自动回滚。
+	StateDir string
+	// FromVersion 升级前版本号（写入 upgrade_pending.json 审计用）。
+	FromVersion string
 }
 
 // InstallWith 按给定选项安装一个产物。
@@ -92,8 +103,7 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 	names := binaryNamesFor(a.Component)
 	binDir := opts.BinDir
 	if binDir == "" {
-		if a.Component == ComponentGNB {
-			// D4-E：driver/ 安装层退役，gnb 四件套与 agent 同装 <prefix>/bin。
+		if a.Component == ComponentGNB || a.Component == ComponentUTC {
 			binDir = utils.PrefixBinDir()
 		} else {
 			var err error
@@ -118,14 +128,54 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 		return err
 	}
 
+	archiveStat, err := os.Stat(archive)
+	if err != nil {
+		return fmt.Errorf("install: 读取产物大小失败: %w", err)
+	}
+	// 磁盘空间预检（保护 OpenWrt overlay 不写满变砖）
+	if err := checkDiskSpace(binDir, archiveStat.Size()*3); err != nil {
+		return err
+	}
+
 	got, err := sha256File(archive)
 	if err != nil {
 		return fmt.Errorf("install: 计算校验和: %w", err)
 	}
 	want := normalizeChecksum(a.Checksum)
 	if got != want {
-		// 校验失败必须在解包**之前**拒绝——绝不执行未通过校验的内容。
 		return fmt.Errorf("install: sha256 不匹配\n  期望 %s\n  实际 %s", want, got)
+	}
+
+	// Ed25519 离线验签（必须在解包之前执行）
+	if opts.RequireSignature || a.Signature != "" {
+		if a.Signature == "" {
+			return fmt.Errorf("install: 产物缺少 Ed25519 签名，拒绝安装（%s）", a.URL)
+		}
+		pubs := opts.TrustedPublicKeys
+		if len(pubs) == 0 {
+			pubs = TrustedReleasePublicKeys
+		}
+		plat, arch := splitPlatformArch(a.Platform)
+		prod := a.Product
+		if prod == "" {
+			prod = a.Component.ProductName()
+		}
+		fname := a.Filename
+		if fname == "" {
+			fname = filepath.Base(a.URL)
+		}
+		meta := ArtifactSignMeta{
+			Product:  prod,
+			Version:  a.Version,
+			Platform: plat,
+			Arch:     arch,
+			Filename: fname,
+			Size:     archiveStat.Size(),
+			SHA256:   got,
+		}
+		if err := VerifyArtifactSignature(a.Signature, meta, pubs); err != nil {
+			return fmt.Errorf("install: %w", err)
+		}
 	}
 
 	unpacked := filepath.Join(work, "unpacked")
@@ -147,7 +197,7 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 		var missing []string
 		have := map[string]bool{}
 		for _, n := range found {
-			have[n] = true
+			have[strings.TrimSuffix(n, ".exe")] = true
 		}
 		for _, n := range names {
 			if !have[n] {
@@ -155,9 +205,21 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 			}
 		}
 		if len(missing) > 0 {
-			// R2：gnb_ctl/gnb_es 必须与 gnb 同套件；缺件装半套 = tools_missing
 			return fmt.Errorf("install: %s 套件缺件 %s（整套 %s 缺一不装）",
 				a.Component, strings.Join(missing, "/"), strings.Join(names, "/"))
+		}
+	}
+
+	// 写入 Pending-Commit 看门狗回滚快照（若启用 StateDir）
+	if opts.StateDir != "" {
+		if _, err := BeginPending(opts.StateDir, PendingUpgrade{
+			Component:   a.Component,
+			FromVersion: opts.FromVersion,
+			ToVersion:   a.Version,
+			BinDir:      binDir,
+			Files:       found,
+		}); err != nil {
+			return fmt.Errorf("install: %w", err)
 		}
 	}
 
@@ -168,7 +230,7 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 	}
 
 	if err := replaceBinaries(srcDir, binDir, found); err != nil {
-		restoreErr := restoreBinaries(binDir, backups, names)
+		restoreErr := restoreBinaries(binDir, backups, found)
 		if restoreErr != nil {
 			return fmt.Errorf("install: 替换失败（%w），且回滚也失败（%v）—— 需人工介入", err, restoreErr)
 		}
@@ -177,14 +239,17 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 
 	check := opts.HealthCheck
 	if check == nil {
-		if a.Component == ComponentGNB {
+		switch a.Component {
+		case ComponentGNB:
 			check = gnbHealthCheck
-		} else {
+		case ComponentUTC:
+			check = utcHealthCheck
+		default:
 			check = defaultHealthCheck
 		}
 	}
 	if err := check(binDir); err != nil {
-		restoreErr := restoreBinaries(binDir, backups, names)
+		restoreErr := restoreBinaries(binDir, backups, found)
 		if restoreErr != nil {
 			return fmt.Errorf("install: 自检失败（%w），且回滚也失败（%v）—— 需人工介入", err, restoreErr)
 		}
@@ -397,11 +462,11 @@ func locateBinaries(root string, names []string) (string, []string, error) {
 		}
 		base := filepath.Base(path)
 		for _, want := range names {
-			if base == want {
-				if prev, dup := byName[want]; dup {
-					return fmt.Errorf("产物里有多个 %s：%s 与 %s", want, prev, path)
+			if base == want || base == want+".exe" {
+				if prev, dup := byName[base]; dup {
+					return fmt.Errorf("产物里有多个 %s：%s 与 %s", base, prev, path)
 				}
-				byName[want] = path
+				byName[base] = path
 			}
 		}
 		return nil
@@ -426,6 +491,8 @@ func locateBinaries(root string, names []string) (string, []string, error) {
 	for _, n := range names {
 		if _, ok := byName[n]; ok {
 			found = append(found, n)
+		} else if _, ok := byName[n+".exe"]; ok {
+			found = append(found, n+".exe")
 		}
 	}
 	return dir, found, nil
@@ -472,36 +539,47 @@ func backupBinaries(binDir string, names []string) (map[string]string, error) {
 func replaceBinaries(srcDir, binDir string, names []string) error {
 	for _, name := range names {
 		src := filepath.Join(srcDir, name)
-		tmp := filepath.Join(binDir, "."+name+".new")
-
-		in, err := os.Open(src)
-		if err != nil {
-			return fmt.Errorf("打开新 %s: %w", name, err)
-		}
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-		if err != nil {
-			in.Close()
-			return fmt.Errorf("写入 %s: %w", tmp, err)
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
-			in.Close()
-			os.Remove(tmp)
-			return fmt.Errorf("复制 %s: %w", name, err)
-		}
-		out.Close()
-		in.Close()
-
-		if err := os.Chmod(tmp, 0o755); err != nil {
-			os.Remove(tmp)
-			return fmt.Errorf("设置 %s 权限: %w", name, err)
-		}
-		if err := os.Rename(tmp, filepath.Join(binDir, name)); err != nil {
-			os.Remove(tmp)
+		dst := filepath.Join(binDir, name)
+		if err := replaceSingleFileSafe(src, dst); err != nil {
 			return fmt.Errorf("落位 %s: %w", name, err)
 		}
 	}
 	return nil
+}
+
+func splitPlatformArch(platform string) (string, string) {
+	parts := strings.SplitN(strings.TrimSpace(platform), "/", 2)
+	if len(parts) == 2 {
+		return parts[0], parts[1]
+	}
+	return parts[0], ""
+}
+
+// utcHealthCheck utcd 二进制冷探针：确认可执行且不缺动态库（如 OpenWrt musl/OpenSSL）。
+func utcHealthCheck(binDir string) error {
+	bin := filepath.Join(binDir, "utcd")
+	if _, err := os.Stat(bin); err != nil {
+		alt := filepath.Join(binDir, "utcd.exe")
+		if _, err2 := os.Stat(alt); err2 == nil {
+			bin = alt
+		} else {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	// 某些 utcd 构建用 -h 打印用法并退出，只要能跑起来输出内容且非 exec/库缺失错误即视为可执行
+	cmd2 := exec.CommandContext(ctx, bin, "-h")
+	out2, err2 := cmd2.CombinedOutput()
+	if len(out2) > 0 && (err2 == nil || strings.Contains(strings.ToLower(string(out2)), "usage")) {
+		return nil
+	}
+	return fmt.Errorf("自检失败（%s）: %w (%s)", bin, err, truncate(string(out), 160))
 }
 
 // restoreBinaries 从备份恢复。缺失的备份项按「原本就不存在」处理（删掉新文件）。
@@ -547,10 +625,14 @@ func runVersionProbe(bin string) (string, error) {
 func defaultHealthCheck(binDir string) error {
 	bin := filepath.Join(binDir, "mynet")
 	if _, err := os.Stat(bin); err != nil {
-		if os.IsNotExist(err) {
+		alt := filepath.Join(binDir, "mynet.exe")
+		if _, err2 := os.Stat(alt); err2 == nil {
+			bin = alt
+		} else if os.IsNotExist(err) {
 			return nil // 本次没装 mynet，无从自检
+		} else {
+			return err
 		}
-		return err
 	}
 	out, err := runVersionProbe(bin)
 	if err != nil {
@@ -567,6 +649,12 @@ func defaultHealthCheck(binDir string) error {
 // 它输出的是 ctl block，不适合当探针。
 func gnbHealthCheck(binDir string) error {
 	bin := filepath.Join(binDir, "gnb")
+	if _, err := os.Stat(bin); err != nil {
+		alt := filepath.Join(binDir, "gnb.exe")
+		if _, err2 := os.Stat(alt); err2 == nil {
+			bin = alt
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, bin, "--version").Output()

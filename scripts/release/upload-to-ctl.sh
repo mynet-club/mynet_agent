@@ -28,6 +28,8 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DIST="$ROOT/dist"
 CTL_BASE_URL=${CTL_BASE_URL:-https://ctl.mynet.club}
 PRODUCT_FILTER=all
+CHANNEL=${RELEASE_CHANNEL:-}
+ROLLOUT=${RELEASE_ROLLOUT:-100}
 
 MODE=dry
 ALLOW_DEV=0
@@ -38,6 +40,8 @@ while [ $# -gt 0 ]; do
     --allow-dev) ALLOW_DEV=1; shift ;;
     --dist)      DIST="$2"; shift 2 ;;
     --product)   PRODUCT_FILTER="$2"; shift 2 ;;
+    --channel)   CHANNEL="$2"; shift 2 ;;
+    --rollout)   ROLLOUT="$2"; shift 2 ;;
     -h|--help)   sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
@@ -117,27 +121,47 @@ for f in "$DIST"/${PRODUCT}_*.tgz "$DIST"/${PRODUCT}_*.tar.gz "$DIST"/${PRODUCT}
     echo "✗ $base 是 ${size} 字节，超过服务端 100MB 上限"; failed=$((failed+1)); continue
   fi
 
+  sig=""
+  if [ -f "$DIST/signatures.txt" ]; then
+    sig=$(awk -v n="$base" '$2==n{print $1}' "$DIST/signatures.txt")
+  fi
+  ch="$CHANNEL"
+  if [ -z "$ch" ]; then
+    case "$version" in
+      *-dev*) ch=dev ;;
+      *-rc*|*-beta*|*-alpha*) ch=beta ;;
+      *) ch=stable ;;
+    esac
+  fi
+  is_stable=0
+  [ "$ch" = stable ] && is_stable=1
+
   n=$((n+1))
   printf '── %s\n' "$base"
-  printf '   product=%s version=%s platform=%s arch=%s  (%s 字节, sha256 %s…)\n' \
-         "$PRODUCT" "$version" "$platform" "$arch" "$size" "$(printf '%s' "$got" | cut -c1-12)"
+  printf '   product=%s version=%s platform=%s arch=%s channel=%s rollout=%s%%  (%s 字节, sha256 %s…%s)\n' \
+         "$PRODUCT" "$version" "$platform" "$arch" "$ch" "$ROLLOUT" "$size" "$(printf '%s' "$got" | cut -c1-12)" "$([ -n "$sig" ] && echo ', signed' || echo '')"
 
   if [ "$MODE" = dry ]; then
     printf '   curl -sS -X POST "%s/api/v2/releases" \\\n' "$CTL_BASE_URL"
     printf '     -H "Authorization: Bearer $CTL_UPLOAD_TOKEN" \\\n'
     printf '     -F product=%s -F version=%s -F platform=%s -F arch=%s \\\n' \
            "$PRODUCT" "$version" "$platform" "$arch"
-    printf '     -F is_stable=1 -F "file=@%s"\n' "$f"
+    printf '     -F channel=%s -F rollout_percent=%s -F is_stable=%s%s -F "file=@%s"\n' \
+           "$ch" "$ROLLOUT" "$is_stable" "$([ -n "$sig" ] && printf ' -F signature=%s' "$sig" || true)" "$f"
     continue
   fi
 
   # 真上传。响应体落文件再判，避免把 token 或错误细节混进管道丢失
   resp=$(mktemp)
-  code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST "$CTL_BASE_URL/api/v2/releases" \
+  set -- -sS -o "$resp" -w '%{http_code}' -X POST "$CTL_BASE_URL/api/v2/releases" \
     -H "Authorization: Bearer $CTL_UPLOAD_TOKEN" \
     -F "product=$PRODUCT" -F "version=$version" \
     -F "platform=$platform" -F "arch=$arch" \
-    -F "is_stable=1" -F "file=@$f")
+    -F "channel=$ch" -F "rollout_percent=$ROLLOUT" \
+    -F "is_stable=$is_stable"
+  [ -n "$sig" ] && set -- "$@" -F "signature=$sig"
+  set -- "$@" -F "file=@$f"
+  code=$(curl "$@")
   if [ "$code" = 201 ]; then
     printf '   ✓ 已上传（201）\n'
   else

@@ -3,34 +3,129 @@ package mynet
 import (
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
+	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/upgrade"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-// cmdUpdate — R2-5 / U4：agent 自更新（ComponentMynet）。
-// 驱动升级走 `mynet driver install|upgrade`（D-9，scope 互补）。
-//
-//		mynet update [--dry-run] [--check]
-//
-//	  - --dry-run 只打印升级计划（目标版本/校验和/备份/回滚步骤），不下载不替换
-//	  - --check   只比较版本，有新版本退出码 10（脚本可判断）
-//
-// 真升级顺序（InstallWith）：下载 → sha256 校验 → 解包 → 备份 → 原子替换 → 自检 → 失败回滚。
-func cmdUpdate(args []string) int {
-	dryRun := false
-	checkOnly := false
-	for _, a := range args {
+type updateCLIOptions struct {
+	dryRun        bool
+	checkOnly     bool
+	silent        bool
+	allowUnsigned bool
+	rollback      bool
+	channel       string
+	component     string
+}
+
+func parseUpdateArgs(args []string) (updateCLIOptions, error) {
+	opts := updateCLIOptions{component: "mynet"}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		switch a {
 		case "--dry-run":
-			dryRun = true
+			opts.dryRun = true
 		case "--check":
-			checkOnly = true
+			opts.checkOnly = true
+		case "--silent":
+			opts.silent = true
+		case "--allow-unsigned":
+			opts.allowUnsigned = true
+		case "--rollback":
+			opts.rollback = true
+		case "--channel":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("--channel 缺少参数（stable|beta|dev）")
+			}
+			i++
+			opts.channel = strings.ToLower(strings.TrimSpace(args[i]))
+		case "--component":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("--component 缺少参数（mynet|gnb|utc|all）")
+			}
+			i++
+			opts.component = strings.ToLower(strings.TrimSpace(args[i]))
 		default:
-			fmt.Fprintf(os.Stderr, "用法: mynet update [--dry-run] [--check]\n")
-			return 2
+			if strings.HasPrefix(a, "--channel=") {
+				opts.channel = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--channel=")))
+			} else if strings.HasPrefix(a, "--component=") {
+				opts.component = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--component=")))
+			} else {
+				return opts, fmt.Errorf("未知参数: %s", a)
+			}
 		}
+	}
+	if opts.channel != "" && opts.channel != "stable" && opts.channel != "beta" && opts.channel != "dev" {
+		return opts, fmt.Errorf("非法 --channel %q（只认 stable|beta|dev）", opts.channel)
+	}
+	switch opts.component {
+	case "mynet", "gnb", "utc", "all":
+	default:
+		return opts, fmt.Errorf("非法 --component %q（只认 mynet|gnb|utc|all）", opts.component)
+	}
+	return opts, nil
+}
+
+// resolveUpdateComponents 按安全依赖顺序返回要升级的组件列表：
+// utc（最外围可独立重启）→ gnb（隧道核心）→ mynet（最后替换自身/mynetd）。
+func resolveUpdateComponents(spec string) []upgrade.Component {
+	switch spec {
+	case "utc":
+		return []upgrade.Component{upgrade.ComponentUTC}
+	case "gnb":
+		return []upgrade.Component{upgrade.ComponentGNB}
+	case "all":
+		return []upgrade.Component{upgrade.ComponentUTC, upgrade.ComponentGNB, upgrade.ComponentMynet}
+	default:
+		return []upgrade.Component{upgrade.ComponentMynet}
+	}
+}
+
+// cmdUpdate — 安全静默自更新引擎（支持 mynet / gnb / utc / all）。
+//
+//	mynet update [--dry-run] [--check] [--silent] [--channel stable|beta|dev]
+//	             [--component mynet|gnb|utc|all] [--allow-unsigned] [--rollback]
+//
+// 安全流程：拉索引 → 渠道/熔断/黑名单/防降级/灰度筛选 → 下载 → 磁盘空间预检 →
+// sha256 校验 → Ed25519 离线验签 → 解包 → 写看门狗回滚快照 → 备份 → 原子替换 → 冷探针自检 → 失败回滚。
+func cmdUpdate(args []string) int {
+	opts, err := parseUpdateArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "用法: mynet update [--dry-run] [--check] [--silent] [--channel stable|beta|dev] [--component mynet|gnb|utc|all] [--allow-unsigned] [--rollback]\n(%v)\n", err)
+		return 2
+	}
+
+	stateDir := utils.StateDir()
+	confDir := utils.ConfDir()
+
+	if opts.rollback {
+		pending, pErr := upgrade.LoadPending(stateDir)
+		if pErr != nil {
+			fmt.Fprintf(os.Stderr, "update: 读取待回滚状态失败: %v\n", pErr)
+			return 1
+		}
+		if pending == nil {
+			fmt.Println("update: 当前无挂起的升级记录可回滚")
+			return 0
+		}
+		if err := upgrade.RollbackPending(stateDir, "manual rollback via CLI"); err != nil {
+			fmt.Fprintf(os.Stderr, "update: 手动回滚失败: %v\n", err)
+			return 1
+		}
+		fmt.Printf("update: 已将 %s 从 %s 回滚至 %s，并拉黑故障版本\n",
+			pending.Component, pending.ToVersion, pending.FromVersion)
+		return 0
+	}
+
+	pol, _ := upgrade.LoadPolicy(confDir)
+	channel := pol.Channel
+	if opts.channel != "" {
+		channel = opts.channel
+	}
+	if opts.silent && (!pol.Enabled || pol.Mode == "manual") {
+		return 0
 	}
 
 	index := "https://ctl.mynet.club"
@@ -38,46 +133,102 @@ func cmdUpdate(args []string) int {
 		index = v
 	}
 	svc := upgrade.NewService(index)
-
 	all, err := svc.Fetch(index)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "update: 拉索引失败: %v\n", err)
 		return 1
 	}
-	best := pickLatestMynet(all)
-	if best == nil {
-		fmt.Fprintf(os.Stderr, "update: 索引中无当前平台 %s/%s 的 mynet 组件\n", runtime.GOOS, runtime.GOARCH)
-		return 1
+
+	_, nodeID := utils.ActiveNodeInfo()
+	platform := upgrade.HostPlatform()
+	comps := resolveUpdateComponents(opts.component)
+
+	requireSig := pol.RequireSignature && !opts.allowUnsigned
+	if opts.silent {
+		// 静默自动升级一律强制验签，禁止绕过
+		requireSig = !opts.allowUnsigned
 	}
 
-	cur := Version
-	cmp := upgrade.CompareVersions(best.Version, cur)
+	hasUpdate := false
+	statusRec := upgrade.LoadStatus(stateDir)
+	if statusRec.Components == nil {
+		statusRec.Components = map[string]string{}
+	}
 
-	if checkOnly {
-		if cmp > 0 {
-			fmt.Printf("update available: %s -> %s\n", cur, best.Version)
+	for _, comp := range comps {
+		curVer := currentComponentVersion(comp, statusRec.Components)
+		cand, reason := upgrade.SelectCandidate(all, upgrade.CandidateRequest{
+			Component:      comp,
+			Platform:       platform,
+			CurrentVersion: curVer,
+			Channel:        channel,
+			NodeID:         nodeID,
+			PinnedVersion:  pol.PinnedVersion,
+			IsBlocked: func(c upgrade.Component, v string) bool {
+				return upgrade.IsBlocked(stateDir, c, v)
+			},
+		})
+		if cand == nil {
+			if !opts.silent {
+				if opts.component == "mynet" && reason == "已是最新" {
+					fmt.Printf("up to date: %s\n", curVer)
+				} else {
+					fmt.Printf("%s: %s（当前 %s）\n", comp, reason, curVer)
+				}
+			}
+			continue
+		}
+
+		hasUpdate = true
+		if opts.checkOnly {
+			fmt.Printf("update available: %s %s -> %s\n", comp, curVer, cand.Version)
+			continue
+		}
+		if opts.dryRun {
+			cmp := upgrade.CompareVersions(cand.Version, curVer)
+			printUpdatePlan(curVer, *cand, cmp)
+			continue
+		}
+
+		if !opts.silent {
+			fmt.Printf("upgrading %s %s -> %s (%s)\n", comp, curVer, cand.Version, cand.Platform)
+		}
+		installOpts := upgrade.InstallOptions{
+			RequireSignature: requireSig,
+			StateDir:         stateDir,
+			FromVersion:      curVer,
+		}
+		if err := upgrade.InstallWith(*cand, installOpts); err != nil {
+			fmt.Fprintf(os.Stderr, "update (%s): %v\n", comp, err)
+			return 1
+		}
+		statusRec.Components[string(comp)] = cand.Version
+		statusRec.LastCheckAt = time.Now().Unix()
+		statusRec.LastResult = "installed"
+		statusRec.LastError = ""
+		_ = upgrade.SaveStatus(stateDir, statusRec)
+		if !opts.silent {
+			fmt.Printf("upgraded %s -> %s\n", comp, cand.Version)
+		}
+	}
+
+	if opts.checkOnly {
+		if hasUpdate {
 			return 10
 		}
-		fmt.Printf("up to date: %s\n", cur)
 		return 0
-	}
-
-	if dryRun {
-		printUpdatePlan(cur, *best, cmp)
-		return 0
-	}
-
-	if cmp <= 0 {
-		fmt.Printf("已是最新 %s（索引 %s）\n", cur, best.Version)
-		return 0
-	}
-
-	fmt.Printf("latest mynet %s %s\n", best.Version, best.Platform)
-	if err := svc.Install(*best); err != nil {
-		fmt.Fprintf(os.Stderr, "update: %v\n", err)
-		return 1
 	}
 	return 0
+}
+
+func currentComponentVersion(comp upgrade.Component, recorded map[string]string) string {
+	if comp == upgrade.ComponentMynet {
+		return Version
+	}
+	if v := strings.TrimSpace(recorded[string(comp)]); v != "" {
+		return v
+	}
+	return "0.0.0"
 }
 
 // pickLatestMynet 按语义版本取最新的 mynet 组件。
@@ -109,11 +260,12 @@ func pickLatestMynetForPlatform(all []upgrade.Artifact, platform string) *upgrad
 	return best
 }
 
-// printUpdatePlan — U4 dry-run：把「校验和 + 回滚」计划摊开，不执行。
+// printUpdatePlan — U4 dry-run：把「校验和 + 签名 + 回滚」计划摊开，不执行。
 func printUpdatePlan(cur string, a upgrade.Artifact, cmp int) {
 	fmt.Println("update plan（--dry-run，未下载未替换）")
+	fmt.Printf("  组件:     %s\n", a.Component)
 	fmt.Printf("  当前版本: %s\n", cur)
-	fmt.Printf("  目标版本: %s  (%s)\n", a.Version, a.Platform)
+	fmt.Printf("  目标版本: %s  (%s, channel=%s)\n", a.Version, a.Platform, a.Channel)
 	switch {
 	case cmp > 0:
 		fmt.Println("  动作:     升级")
@@ -125,15 +277,23 @@ func printUpdatePlan(cur string, a upgrade.Artifact, cmp int) {
 	fmt.Printf("  产物 URL: %s\n", a.URL)
 	if a.Checksum != "" {
 		fmt.Printf("  校验和:   sha256 %s\n", normalizeSum(a.Checksum))
-		fmt.Println("  校验步骤: 下载 → 算 sha256 → 与上值比对；不符即拒，不解包不替换")
+		fmt.Println("  校验步骤: 下载 → 磁盘空间预检 → sha256 校验 → Ed25519 离线验签；不符即拒")
 	} else {
 		fmt.Println("  校验和:   缺失 —— Install 会拒绝安装（完整性保护不降级）")
 	}
-	fmt.Println("  安装步骤: 解包 → 备份现有二进制为 *.bak → 原子替换 → 自检 (mynet version)")
-	fmt.Println("  回滚步骤: 自检失败 → 用 *.bak 还原原二进制 → 报错退出")
-	fmt.Println("  成功之后: 自检通过才删 *.bak（默认保留，除非 RemoveBackup）")
+	if a.Signature != "" {
+		fmt.Println("  签名状态: 已附带 Ed25519 离线签名")
+	} else {
+		fmt.Println("  签名状态: 缺失 —— 默认强制验签将拒绝安装")
+	}
+	fmt.Println("  安装步骤: 解包 → 写 upgrade_pending.json 看门狗快照 → 备份 *.bak → 原子替换 → 冷探针自检")
+	fmt.Println("  回滚步骤: 自检或重启看门狗失败 → 自动还原原二进制并拉黑故障版本")
 }
 
 func normalizeSum(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func cmdReleaseSign(args []string) int {
+	return upgrade.RunSignCLI(args)
 }

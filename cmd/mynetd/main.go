@@ -174,6 +174,16 @@ func runAgent(ctx context.Context) {
 	api.UTCRelaySetEnabled = utcRelayMgr.SetEnabled
 	api.UTCRelayConfigure = utcRelayMgr.Configure
 
+	// 静默安全升级管理器：启动看门狗自检（崩溃回滚）+ Local API + 后台巡检。
+	upgradeMgr := newUpgradeManager(execMynet, api.TryRunExclusive)
+	if rolledBack, why := upgradeMgr.StartupWatchdog(); rolledBack {
+		logger.Error("检测到升级后异常并已完成自动回滚，退出进程以便服务管理器拉起旧版", "reason", why)
+		os.Exit(1)
+	}
+	api.UpgradeStatus = upgradeMgr.Status
+	api.UpgradeCheck = upgradeMgr.CheckNow
+	api.UpgradeConfigure = upgradeMgr.Configure
+
 	// 托盘「退出应用」：停隧道 + 注销并退出 mynetd（2026-10-28 用户裁定）。
 	api.DaemonQuit = newDaemonQuit(func() {
 		utcRelayMgr.Stop()
@@ -232,6 +242,10 @@ func runAgent(ctx context.Context) {
 		os.Exit(1)
 	}
 	logger.Info("localapi 已启动", "addr", api.Addr())
+
+	if !*flagOnce {
+		go upgradeMgr.Run(ctx)
+	}
 
 	// tips-kb 知识库基线：后台周期刷新（同域名基线模式），缓存缺失由 localapi 端点按需拉。
 	// 拉取/校验/合并/缓存在 shared/tipskb；这里只起刷新循环。

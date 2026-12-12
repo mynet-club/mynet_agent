@@ -23,15 +23,37 @@ const (
 	ComponentMynet     Component = "mynet"
 	ComponentGNB       Component = "gnb"
 	ComponentWireGuard Component = "wireguard"
+	ComponentUTC       Component = "utc"
+	ComponentTray      Component = "tray"
 )
+
+// ProductName 返回组件在 ctl 分发服务中的标准产品名（参与 Ed25519 签名校验）。
+func (c Component) ProductName() string {
+	switch c {
+	case ComponentMynet:
+		return "mynet_agent"
+	case ComponentTray:
+		return "mynet_lite"
+	default:
+		return string(c)
+	}
+}
 
 // Artifact 分发件元数据（来自 ctl 的 apps 索引）
 type Artifact struct {
-	Component Component `json:"component"`
-	Version   string    `json:"version"`
-	URL       string    `json:"url"`
-	Checksum  string    `json:"checksum,omitempty"`
-	Platform  string    `json:"platform"`
+	Component      Component `json:"component"`
+	Product        string    `json:"product,omitempty"`
+	Version        string    `json:"version"`
+	URL            string    `json:"url"`
+	Filename       string    `json:"filename,omitempty"`
+	Size           int64     `json:"size,omitempty"`
+	Checksum       string    `json:"checksum,omitempty"`
+	Signature      string    `json:"signature,omitempty"`
+	Platform       string    `json:"platform"`
+	Channel        string    `json:"channel,omitempty"`
+	RolloutPercent int       `json:"rollout_percent,omitempty"`
+	MinVersion     string    `json:"min_version,omitempty"`
+	Paused         bool      `json:"paused,omitempty"`
 	// Ext 文件扩展（zip/tgz/exe/ipk…）；Kind = installer|archive（G4-D4-B）
 	Ext  string `json:"ext,omitempty"`
 	Kind string `json:"kind,omitempty"`

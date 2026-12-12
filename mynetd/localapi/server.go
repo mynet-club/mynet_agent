@@ -93,6 +93,10 @@ type Server struct {
 	// RemoteMonitorGet / RemoteMonitorSet 读写本机是否接受云端远程监控与指令执行策略（B2：组合根注入）。
 	RemoteMonitorGet func() bool
 	RemoteMonitorSet func(enabled bool) error
+	// UpgradeStatus / UpgradeCheck / UpgradeConfigure 静默安全升级状态、巡检与策略配置（组合根注入）。
+	UpgradeStatus    func() UpgradeStatusResponse
+	UpgradeCheck     func() (UpgradeStatusResponse, error)
+	UpgradeConfigure func(patch UpgradeConfigPatch) (UpgradeStatusResponse, error)
 	// AIProxyTransport 可注入的 HTTP Transport（供 /api/v1/ai/proxy 单元测试使用）。
 	AIProxyTransport http.RoundTripper
 	// limiter 本地限流器（保护 /mcp 与 /api/v1/ai/proxy 防暴力访问与死循环）。
@@ -135,6 +139,7 @@ func (s *Server) routes() {
 	s.registerMCPRoutes()           // 本机 MCP Streamable HTTP（/mcp，复用现有 Web 监听并下沉 BYO 本机工具）
 	s.registerShareRoutes()         // M3：本机共享文件夹配置/启停/挂载
 	s.registerRemoteDesktopRoutes() // M4：本机远程桌面状态/临时放行/原生拉起
+	s.registerUpgradeRoutes()       // M2：全组件静默安全升级状态/巡检/策略配置
 	// 退出不占 configMutation：用户要关应用时必须能出去，不能被在途配置操作 409。
 	s.mux.HandleFunc("/api/v1/daemon/quit", s.handleDaemonQuit)
 	if hasWebUI {

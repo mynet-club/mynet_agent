@@ -1,7 +1,13 @@
 package mynet
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/mynet-club/mynet_agent/mynet/upgrade"
@@ -47,6 +53,95 @@ func TestPickLatestMynetPrerelease(t *testing.T) {
 func TestCmdUpdateUsage(t *testing.T) {
 	if code := cmdUpdate([]string{"--bogus"}); code != 2 {
 		t.Fatalf("非法参数应返回 2，实得 %d", code)
+	}
+	if code := cmdUpdate([]string{"--channel", "canary"}); code != 2 {
+		t.Fatalf("非法 channel 应返回 2，实得 %d", code)
+	}
+	if code := cmdUpdate([]string{"--component", "kernel"}); code != 2 {
+		t.Fatalf("非法 component 应返回 2，实得 %d", code)
+	}
+}
+
+func TestParseUpdateArgsAndOrder(t *testing.T) {
+	opts, err := parseUpdateArgs([]string{"--silent", "--channel=beta", "--component", "all", "--allow-unsigned"})
+	if err != nil {
+		t.Fatalf("parseUpdateArgs: %v", err)
+	}
+	if !opts.silent || !opts.allowUnsigned || opts.channel != "beta" || opts.component != "all" {
+		t.Fatalf("unexpected opts: %+v", opts)
+	}
+	comps := resolveUpdateComponents("all")
+	if len(comps) != 3 || comps[0] != upgrade.ComponentUTC || comps[1] != upgrade.ComponentGNB || comps[2] != upgrade.ComponentMynet {
+		t.Fatalf("all 顺序应为 utc -> gnb -> mynet，实得 %+v", comps)
+	}
+}
+
+func TestCmdUpdateCheckAndManualRollback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	oldVer := Version
+	Version = "v0.5.0"
+	defer func() { Version = oldVer }()
+
+	platParts := strings.SplitN(upgrade.HostPlatform(), "/", 2)
+	osName, archName := platParts[0], platParts[1]
+
+	// 1. Mock ctl server returning v0.5.1 for mynet_agent
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/d/apps.json":
+			fmt.Fprintf(w, `{"schema_version":"2","products":{"mynet_agent":{"name":"mynet_agent","latest":"v0.5.1","manifest_url":"/d/mynet_agent/manifest.json"}}}`)
+		case "/d/mynet_agent/manifest.json":
+			fmt.Fprintf(w, `{"schema_version":"2","project":"mynet_agent","latest_stable":"v0.5.1","versions":{"v0.5.1":{"channel":"stable","rollout_percent":100,"artifacts":[{"os":%q,"arch":%q,"file":"mynet.tgz","url":"%s/d/mynet.tgz","sha256":"abc","ext":"tgz","kind":"archive"}]}}}`, osName, archName, srv.URL)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("MYNET_APPS_INDEX", srv.URL)
+
+	// --check 发现 v0.5.1 应返回 10
+	if code := cmdUpdate([]string{"--check", "--channel", "stable", "--component", "mynet"}); code != 10 {
+		t.Fatalf("有新版本时 --check 应返回 10，实得 %d", code)
+	}
+
+	// 将 v0.5.1 加入黑名单后，--check 应跳过并返回 0
+	stateDir := filepath.Join(home, "state")
+	if err := upgrade.AddBlocked(stateDir, upgrade.ComponentMynet, "v0.5.1", "test rollback"); err != nil {
+		t.Fatal(err)
+	}
+	if code := cmdUpdate([]string{"--check", "--channel", "stable", "--component", "mynet"}); code != 0 {
+		t.Fatalf("被拉黑版本应跳过并返回 0，实得 %d", code)
+	}
+
+	// 2. --rollback 测试
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "mynet")
+	if err := os.WriteFile(binPath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgrade.BeginPending(stateDir, upgrade.PendingUpgrade{
+		Component:   upgrade.ComponentMynet,
+		FromVersion: "v0.5.0",
+		ToVersion:   "v0.5.2",
+		BinDir:      binDir,
+		Files:       []string{"mynet"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binPath, []byte("broken-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code := cmdUpdate([]string{"--rollback"}); code != 0 {
+		t.Fatalf("--rollback 应返回 0，实得 %d", code)
+	}
+	got, _ := os.ReadFile(binPath)
+	if string(got) != "old-binary" {
+		t.Fatalf("回滚后应恢复 old-binary，实得 %q", string(got))
+	}
+	if !upgrade.IsBlocked(stateDir, upgrade.ComponentMynet, "v0.5.2") {
+		t.Fatal("回滚后应拉黑 v0.5.2")
 	}
 }
 
@@ -100,6 +195,7 @@ func TestPickLatestSkipsInstallerAndOpenWrtNotLinux(t *testing.T) {
 		t.Fatal("linux 选自己的 tgz")
 	}
 }
+
 func TestPickLatestMynetMipsAlias(t *testing.T) {
 	all := []upgrade.Artifact{{
 		Component: upgrade.ComponentMynet, Version: "v0.1.1",
