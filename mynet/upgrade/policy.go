@@ -15,12 +15,12 @@ import (
 // Policy 静默升级策略配置（持久化于 $MYNET_HOME/conf/upgrade.json）。
 type Policy struct {
 	Enabled            bool   `json:"enabled"`
-	Channel            string `json:"channel"`                    // stable | beta | dev
-	Mode               string `json:"mode"`                       // silent | notify | manual
-	CheckIntervalHours int    `json:"check_interval_hours"`       // 默认 6
-	MaintenanceWindow  string `json:"maintenance_window"`         // 可选，如 "02:00-05:00"
-	PinnedVersion      string `json:"pinned_version,omitempty"`   // 非空时锁定版本，禁止自动升级
-	RequireSignature   bool   `json:"require_signature"`          // 默认 true（强制 Ed25519 离线验签）
+	Channel            string `json:"channel"`                  // stable | beta | dev
+	Mode               string `json:"mode"`                     // silent | notify | manual
+	CheckIntervalHours int    `json:"check_interval_hours"`     // 默认 6
+	MaintenanceWindow  string `json:"maintenance_window"`       // 可选，如 "02:00-05:00"
+	PinnedVersion      string `json:"pinned_version,omitempty"` // 非空时锁定版本，禁止自动升级
+	RequireSignature   bool   `json:"require_signature"`        // 默认 true（强制 Ed25519 离线验签）
 }
 
 // DefaultPolicy 返回安全的默认静默升级策略。
