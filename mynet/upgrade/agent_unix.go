@@ -14,7 +14,16 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-func cleanupStage(stage string) { _ = os.RemoveAll(stage) }
+func applyLabel(stage string) string { return "club.mynet." + filepath.Base(stage)[1:] }
+func cleanupStage(stage string) {
+	_ = os.RemoveAll(stage)
+	if runtime.GOOS == "darwin" {
+		// launchctl submit creates a KeepAlive job. Remove it last because launchd
+		// may terminate this executor immediately after accepting the request.
+		_ = runServiceCommand("/bin/launchctl", "remove", applyLabel(stage))
+	}
+}
+
 func runServiceCommand(args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -47,7 +56,7 @@ func launchApply(stage string, args []string) error {
 	if runtime.GOOS == "linux" {
 		err = runServiceCommand(append([]string{"systemd-run", "--collect", "--quiet", "--"}, args...)...)
 	} else {
-		err = runServiceCommand(append([]string{"/bin/launchctl", "submit", "-l", "club.mynet." + filepath.Base(stage)[1:], "--"}, args...)...)
+		err = runServiceCommand(append([]string{"/bin/launchctl", "submit", "-l", applyLabel(stage), "--"}, args...)...)
 	}
 	return err
 }

@@ -190,6 +190,7 @@ func ApplyAgent(state string) error {
 		rec.LastResult = "apply_failed"
 		if errors.Is(err, errRolledBack) {
 			rec.LastResult = "rolled_back"
+			rec.AvailableVersion = ""
 			rec.CurrentVersion = p.FromVersion
 		}
 		rec.LastError = err.Error()

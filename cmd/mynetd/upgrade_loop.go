@@ -257,22 +257,10 @@ func (m *upgradeManager) RunNow(channel, component string) (localapi.UpgradeStat
 	if m.ops == nil {
 		return m.Status(), fmt.Errorf("executor unavailable")
 	}
-	var (
-		out    any
-		runErr error
-	)
-	execFn := func() error {
-		out, runErr = m.ops([]string{"update", "--channel", ch, "--component", comp})
-		m.recordExecResult("run", out, runErr)
-		return runErr
-	}
-	if m.tryExclusive != nil {
-		if !m.tryExclusive(execFn) {
-			return m.Status(), fmt.Errorf("another upgrade or maintenance operation is in progress")
-		}
-	} else {
-		_ = execFn()
-	}
+	// Local API 的 withConfigMutation 已持有互斥锁，MCP 也走同一路由。
+	// 仅后台巡检需要自行调用 tryExclusive。
+	out, runErr := m.ops([]string{"update", "--channel", ch, "--component", comp})
+	m.recordExecResult("run", out, runErr)
 	return m.Status(), runErr
 }
 
@@ -312,6 +300,9 @@ func (m *upgradeManager) recordExecResult(mode string, out any, err error) bool 
 			rec.LastResult = "silent_ok"
 		} else {
 			rec.LastResult = "up_to_date"
+			if mode == "check" || mode == "notify" {
+				rec.AvailableVersion = ""
+			}
 		}
 	}
 	_ = upgrade.SaveStatus(m.stateDir, rec)
