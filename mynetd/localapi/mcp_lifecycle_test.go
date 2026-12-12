@@ -275,6 +275,10 @@ func TestMCPNodeIssueClaimToken(t *testing.T) {
 	if !strings.Contains(txt, `"claim_payload":"mynet://claim?`) {
 		t.Fatalf("缺少二维码载荷: %s", txt)
 	}
+	// 载荷必须带 node=<id>，手机端才能在消费 token 前判断本机是否已有该设备
+	if !strings.Contains(txt, "node=6033913161170581") {
+		t.Fatalf("二维码载荷缺少 node 参数: %s", txt)
+	}
 	if !strings.Contains(txt, `"node_name":"xiaomi_15s_pro"`) || !strings.Contains(txt, `"expires_in":600`) {
 		t.Fatalf("缺字段: %s", txt)
 	}
@@ -289,5 +293,53 @@ func TestMCPNodeIssueClaimToken(t *testing.T) {
 	}
 	if gotCall != "" {
 		t.Fatalf("非法入参不应打后端，got %q", gotCall)
+	}
+}
+
+func TestMCPNodeClaimTokenPassesRebuildKeysAfterConfirm(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	s := NewServer(Config{})
+
+	var calls [][]string
+	s.Ops = func(argv []string) (any, error) {
+		calls = append(calls, append([]string(nil), argv...))
+		return map[string]any{"stdout": "ok"}, nil
+	}
+
+	// 未确认：只回预览，不下发任何本机操作
+	if txt, isErr := callMCPToolForTest(t, s, "node_claim", map[string]any{
+		"token": strings.Repeat("ab", 32),
+	}); isErr || !strings.Contains(txt, "confirmation_required") {
+		t.Fatalf("未确认时应只回确认预览: isErr=%v txt=%s", isErr, txt)
+	}
+	for _, c := range calls {
+		if len(c) >= 2 && c[0] == "node" && c[1] == "claim" {
+			t.Fatalf("未确认时不得执行 claim，got %v", calls)
+		}
+	}
+
+	// 已确认：token 路径必须带 --rebuild-keys（用户已批准重建密钥）
+	if _, isErr := callMCPToolForTest(t, s, "node_claim", map[string]any{
+		"token":   strings.Repeat("ab", 32),
+		"confirm": true,
+	}); isErr {
+		t.Fatal("确认后认领不应失败")
+	}
+	if len(calls) == 0 {
+		t.Fatal("确认后应执行 claim")
+	}
+	var claim []string
+	for _, c := range calls {
+		if len(c) >= 2 && c[0] == "node" && c[1] == "claim" {
+			claim = c
+		}
+	}
+	if claim == nil {
+		t.Fatalf("确认后未执行 claim，got %v", calls)
+	}
+	joined := strings.Join(claim, " ")
+	if !strings.Contains(joined, "--token") || !strings.Contains(joined, "--rebuild-keys") {
+		t.Fatalf("token 路径认领应带 --rebuild-keys，got %v", claim)
 	}
 }

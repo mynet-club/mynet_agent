@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -340,6 +341,8 @@ func nodeClaim(args []string) int {
 func nodeClaimWithToken(args []string) int {
 	token := ""
 	vpnType := "gnb"
+	nodeHint := ""
+	rebuildKeys := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--token":
@@ -349,6 +352,19 @@ func nodeClaimWithToken(args []string) int {
 			}
 			i++
 			token = strings.TrimSpace(args[i])
+		case "--node":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "✗ --node 需要数字节点 ID")
+				return 2
+			}
+			i++
+			nodeHint = strings.TrimSpace(args[i])
+			if !isAllDigits(nodeHint) {
+				fmt.Fprintf(os.Stderr, "✗ --node 必须是数字节点 ID（得到 %q）\n", nodeHint)
+				return 2
+			}
+		case "--rebuild-keys":
+			rebuildKeys = true
 		case "--vpn-type":
 			if i+1 >= len(args) {
 				fmt.Fprintln(os.Stderr, "✗ --vpn-type 需要 gnb|wireguard")
@@ -370,6 +386,17 @@ func nodeClaimWithToken(args []string) int {
 		return 2
 	}
 
+	// 本机已有该节点的私钥：默认绝不动它。
+	// 换钥会让旧私钥作废、旧设备与已同步旧公钥的对端全部失联，必须显式 --rebuild-keys。
+	if nodeHint != "" && !rebuildKeys {
+		if p := existingLocalKeyPath(nodeHint); p != "" {
+			fmt.Fprintf(os.Stderr, "✗ 本机已有该设备的密钥：%s\n", p)
+			fmt.Fprintln(os.Stderr, "  认领会重新生成密钥并替换它，旧私钥随即失效、旧设备与已同步旧公钥的对端会失联。")
+			fmt.Fprintln(os.Stderr, "  确认要重建，请加 --rebuild-keys 重新执行（引导 Token 本次未被消费）。")
+			return 3
+		}
+	}
+
 	// 1) 仅在本机生成私钥，绝不上传私钥
 	priv, pub, algo, err := keys.GenerateNodeKeys(vpnType)
 	if err != nil {
@@ -379,11 +406,18 @@ func nodeClaimWithToken(args []string) int {
 
 	// 2) 免登录经本机 mynetd 中继调 POST /api/v1/system/node-claim
 	c := newBackClient("")
-	raw, code, err := c.doJSON("POST", "/api/v1/system/node-claim", map[string]string{
+	body := map[string]any{
 		"claim_token": token,
 		"public_key":  pub,
 		"algorithm":   algo,
-	})
+	}
+	if rebuildKeys {
+		body["force"] = true
+	}
+	raw, code, err := c.doJSON("POST", "/api/v1/system/node-claim", body)
+	if code == 409 && claimKeyExists(raw) {
+		return claimKeyExistsExit(raw)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ 引导认领失败（HTTP %d）: %v\n", code, err)
 		return 1
@@ -439,6 +473,9 @@ func nodeClaimWithToken(args []string) int {
 	}
 
 	fmt.Printf("✓ 免登录认领成功：node_id=%s (%s), vpn=%s, back_pub_hex 已写入\n", nodeID, resp.Data.NodeName, vpnType)
+	if rebuildKeys {
+		fmt.Println("⚠ 已按你的确认重建密钥：该节点旧私钥与旧公钥已失效，其他仍用旧密钥的设备需要重新绑定。")
+	}
 	fmt.Println("▸ 正在运行 mynet check 自检：")
 	_ = cmdCheck(nil)
 	fmt.Println("提示：重启 mynetd 后将自动拉取配置包并上线。")
@@ -492,6 +529,75 @@ func downloadBundleOutputWithForce(c *backClient, nodeID string, verbose, force 
 	}
 
 	return 0
+}
+
+// isAllDigits 判断节点 ID 是否为纯数字（后端路由只接受数字 ID）。
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// existingLocalKeyPath 返回本机已存在的该节点私钥路径（gnb=security/<id>.private，wg=wg.conf）。
+// 用 NodeRuntimePath（不建目录）探测，避免只做判断却顺手造出空节点树。
+func existingLocalKeyPath(nodeID string) string {
+	for _, form := range []string{utils.NodeFormOnline, utils.NodeFormLocal} {
+		dir, err := utils.NodeRuntimePath(form, nodeID)
+		if err != nil {
+			continue
+		}
+		if p := filepath.Join(dir, "security", nodeID+".private"); fileExists(p) {
+			return p
+		}
+		if p := filepath.Join(dir, "wg.conf"); fileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// LocalNodeKeyPath 返回本机已存在的该节点私钥路径（空串表示没有）。
+// 供 App / 桥接层在消费一次性 token 之前判断「本机是否已有该设备」，
+// 从而先问用户要不要重建密钥，而不是直接覆盖。
+func LocalNodeKeyPath(nodeID string) string {
+	return existingLocalKeyPath(strings.TrimSpace(nodeID))
+}
+
+// claimKeyExists 判断后端是否以 CLAIM_KEY_EXISTS 拒绝了「未确认的重建」。
+func claimKeyExists(raw []byte) bool {
+	var resp struct {
+		ErrorCode string `json:"error_code"`
+	}
+	return json.Unmarshal(raw, &resp) == nil && resp.ErrorCode == "CLAIM_KEY_EXISTS"
+}
+
+// claimKeyExistsExit 把 409 CLAIM_KEY_EXISTS 翻译成可操作提示，并返回退出码 3（需用户确认）。
+// 退出码 3 供 App/MCP 区分「需要二次确认」与真正的失败。
+func claimKeyExistsExit(raw []byte) int {
+	var resp struct {
+		Error string `json:"error"`
+		Data  struct {
+			NodeID   any    `json:"node_id"`
+			NodeName string `json:"node_name"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	msg := strings.TrimSpace(resp.Error)
+	if msg == "" {
+		msg = "该设备已有有效密钥"
+	}
+	fmt.Fprintf(os.Stderr, "✗ %s\n", msg)
+	if resp.Data.NodeName != "" {
+		fmt.Fprintf(os.Stderr, "  目标设备：%s\n", resp.Data.NodeName)
+	}
+	fmt.Fprintln(os.Stderr, "  确认要重建（旧私钥作废），请加 --rebuild-keys 重新执行；引导 Token 本次未被消费，仍在有效期内。")
+	return 3
 }
 
 func claimUsage(msg string) int {

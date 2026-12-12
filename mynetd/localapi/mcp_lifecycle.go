@@ -185,7 +185,7 @@ func mcpLifecycleToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "node_claim",
-			Description: "将指定 node_id（或 64 位 hex 引导 token）认领到本机并渲染驱动配置，随后自动执行 mynet check 自检。因会切换本机活动身份，需传入 confirm=true 二次确认。",
+			Description: "将指定 node_id（或 64 位 hex 引导 token）认领到本机并渲染驱动配置，随后自动执行 mynet check 自检。因会切换本机活动身份、且 token 路径会重建该节点密钥（本机原有私钥将被替换），必须传入 confirm=true 二次确认。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -506,24 +506,33 @@ func (s *Server) mcpNodeIssueClaimToken(args map[string]any) (any, bool) {
 		"claim_token":   token,
 		"expires_in":    env.Data.ExpiresIn,
 		"expires_note":  "一次性凭证：10 分钟内单次有效，认领后立即失效；不含账号登录态",
-		"claim_payload": buildClaimPayload(token),
+		"claim_payload": buildClaimPayload(anyToString(env.Data.NodeID), token),
 		"cli_command":   "mynet node claim --token " + token,
 	}, false
 }
 
 // buildClaimPayload 生成手机端认领载荷 mynet://claim?gw=<host>&token=<hex>，
 // 形态与 GUI 的 buildClaimQrPayload 一致；gw 取本机已配置网关的 host。
-func buildClaimPayload(token string) string {
+// buildClaimPayload 生成手机端认领载荷 mynet://claim?gw=<host>&token=<hex>&node=<id>，
+// 形态与 GUI 的 buildClaimQrPayload 一致；gw 取本机已配置网关的 host。
+// node=<id> 让手机端在消费 token 之前就能判断「本机是否已有该设备」，从而先问用户要不要重建密钥。
+func buildClaimPayload(nodeID, token string) string {
 	host := ""
 	if base := firstGateway(); base != "" {
 		if u, err := url.Parse(base); err == nil {
 			host = u.Host
 		}
 	}
-	if host == "" {
-		return "mynet://claim?token=" + url.QueryEscape(token)
+	var b strings.Builder
+	b.WriteString("mynet://claim?")
+	if host != "" {
+		b.WriteString("gw=" + url.QueryEscape(host) + "&")
 	}
-	return "mynet://claim?gw=" + url.QueryEscape(host) + "&token=" + url.QueryEscape(token)
+	b.WriteString("token=" + url.QueryEscape(token))
+	if nid := strings.TrimSpace(nodeID); nid != "" {
+		b.WriteString("&node=" + url.QueryEscape(nid))
+	}
+	return b.String()
 }
 
 func (s *Server) readCurrentIdentitySummary() map[string]any {
@@ -586,19 +595,27 @@ func (s *Server) mcpNodeClaim(args map[string]any) (any, bool) {
 	confirm, _ := args["confirm"].(bool)
 	currentIdentity := s.readCurrentIdentitySummary()
 	if !confirm {
+		msg := "node_claim 会切换本机活动节点身份（旧身份文件保留，可通过 config_use 切回）。"
+		if token != "" {
+			msg += "引导 token 路径还会重建该节点密钥：本机原有私钥将被替换、失效，旧设备与已同步旧公钥的对端会失联。"
+		}
+		msg += "请携带 confirm=true 重新调用以执行认领。"
 		return map[string]any{
 			"confirmation_required": true,
 			"current_identity":      currentIdentity,
 			"target_node_id":        nodeID,
 			"using_bootstrap_token": token != "",
+			"rebuilds_node_keys":    token != "",
 			"recoverable_via":       "config_use",
-			"message":               "node_claim 会切换本机活动节点身份（旧身份文件保留，可通过 config_use 切回）。请携带 confirm=true 重新调用以执行认领。",
+			"message":               msg,
 		}, false
 	}
 
 	var argv []string
 	if token != "" {
-		argv = []string{"node", "claim", "--token", token}
+		// confirm=true 已由本工具二次确认过，等价于用户批准重建密钥；
+		// 不带 --rebuild-keys 时 CLI 会对「本机已有该设备」直接拒绝（退出码 3）。
+		argv = []string{"node", "claim", "--token", token, "--rebuild-keys"}
 		if vpnType != "" {
 			argv = append(argv, "--vpn-type", vpnType)
 		}
