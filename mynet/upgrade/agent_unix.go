@@ -5,10 +5,12 @@ package upgrade
 import (
 	"context"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/utils"
@@ -18,9 +20,9 @@ func applyLabel(stage string) string { return "club.mynet." + filepath.Base(stag
 func cleanupStage(stage string) {
 	_ = os.RemoveAll(stage)
 	if runtime.GOOS == "darwin" {
-		// launchctl submit creates a KeepAlive job. Remove it last because launchd
+		// Remove the system job last because launchd
 		// may terminate this executor immediately after accepting the request.
-		_ = runServiceCommand("/bin/launchctl", "remove", applyLabel(stage))
+		_ = runServiceCommand("/bin/launchctl", "bootout", "system/"+applyLabel(stage))
 	}
 }
 
@@ -51,12 +53,27 @@ func agentService(start bool) error {
 	return fmt.Errorf("unsupported Agent manager: %s", runtime.GOOS)
 }
 
-func launchApply(stage string, args []string) error {
-	var err error
-	if runtime.GOOS == "linux" {
-		err = runServiceCommand(append([]string{"systemd-run", "--collect", "--quiet", "--"}, args...)...)
-	} else {
-		err = runServiceCommand(append([]string{"/bin/launchctl", "submit", "-l", applyLabel(stage), "--"}, args...)...)
+// submit inherits the login bootstrap domain even under sudo. A one-shot
+// system job must be explicitly bootstrapped alongside the target daemon.
+func applyPlist(stage string, args []string) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>`)
+	b.WriteString(html.EscapeString(applyLabel(stage)))
+	b.WriteString(`</string><key>RunAtLoad</key><true/><key>KeepAlive</key><false/><key>ProgramArguments</key><array>`)
+	for _, arg := range args {
+		b.WriteString("<string>" + html.EscapeString(arg) + "</string>")
 	}
-	return err
+	b.WriteString("</array></dict></plist>")
+	return b.String()
+}
+
+func launchApply(stage string, args []string) error {
+	if runtime.GOOS == "linux" {
+		return runServiceCommand(append([]string{"systemd-run", "--collect", "--quiet", "--"}, args...)...)
+	}
+	plist := filepath.Join(stage, "apply.plist")
+	if err := os.WriteFile(plist, []byte(applyPlist(stage, args)), 0600); err != nil {
+		return err
+	}
+	return runServiceCommand("/bin/launchctl", "bootstrap", "system", plist)
 }
