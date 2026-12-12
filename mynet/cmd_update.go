@@ -1,6 +1,7 @@
 package mynet
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -43,7 +44,7 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 			opts.channel = strings.ToLower(strings.TrimSpace(args[i]))
 		case "--component":
 			if i+1 >= len(args) {
-				return opts, fmt.Errorf("--component 缺少参数（mynet|gnb|utc|all）")
+				return opts, fmt.Errorf("--component 缺少参数（agent|mynet|gnb|utc|all）")
 			}
 			i++
 			opts.component = strings.ToLower(strings.TrimSpace(args[i]))
@@ -60,16 +61,21 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 	if opts.channel != "" && opts.channel != "stable" && opts.channel != "beta" && opts.channel != "dev" {
 		return opts, fmt.Errorf("非法 --channel %q（只认 stable|beta|dev）", opts.channel)
 	}
+	if opts.rollback && len(args) != 1 {
+		return opts, fmt.Errorf("--rollback 必须单独使用")
+	}
+	if opts.component == "agent" {
+		opts.component = "mynet"
+	}
 	switch opts.component {
 	case "mynet", "gnb", "utc", "all":
 	default:
-		return opts, fmt.Errorf("非法 --component %q（只认 mynet|gnb|utc|all）", opts.component)
+		return opts, fmt.Errorf("非法 --component %q（只认 agent|mynet|gnb|utc|all）", opts.component)
 	}
 	return opts, nil
 }
 
-// resolveUpdateComponents 按安全依赖顺序返回要升级的组件列表：
-// utc（最外围可独立重启）→ gnb（隧道核心）→ mynet（最后替换自身/mynetd）。
+// all 优先恢复管理能力。Agent 有更新时提交异步切换，其余组件留到下一次巡检。
 func resolveUpdateComponents(spec string) []upgrade.Component {
 	switch spec {
 	case "utc":
@@ -77,7 +83,7 @@ func resolveUpdateComponents(spec string) []upgrade.Component {
 	case "gnb":
 		return []upgrade.Component{upgrade.ComponentGNB}
 	case "all":
-		return []upgrade.Component{upgrade.ComponentUTC, upgrade.ComponentGNB, upgrade.ComponentMynet}
+		return []upgrade.Component{upgrade.ComponentMynet, upgrade.ComponentUTC, upgrade.ComponentGNB}
 	default:
 		return []upgrade.Component{upgrade.ComponentMynet}
 	}
@@ -86,20 +92,50 @@ func resolveUpdateComponents(spec string) []upgrade.Component {
 // cmdUpdate — 安全静默自更新引擎（支持 mynet / gnb / utc / all）。
 //
 //	mynet update [--dry-run] [--check] [--silent] [--channel stable|beta|dev]
-//	             [--component mynet|gnb|utc|all] [--allow-unsigned] [--rollback]
+//	             [--component agent|mynet|gnb|utc|all] [--allow-unsigned]
 //
 // 安全流程：拉索引 → 渠道/熔断/黑名单/防降级/灰度筛选 → 下载 → 磁盘空间预检 →
 // sha256 校验 → Ed25519 离线验签 → 解包 → 写看门狗回滚快照 → 备份 → 原子替换 → 冷探针自检 → 失败回滚。
 func cmdUpdate(args []string) int {
+	if len(args) == 1 && args[0] == "--status" {
+		state := utils.StateDir()
+		if _, err := upgrade.LoadPending(state); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		rec := upgrade.LoadStatus(state)
+		rec.CurrentVersion = Version
+		if err := json.NewEncoder(os.Stdout).Encode(rec); err != nil {
+			return 1
+		}
+		return 0
+	}
 	opts, err := parseUpdateArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "用法: mynet update [--dry-run] [--check] [--silent] [--channel stable|beta|dev] [--component mynet|gnb|utc|all] [--allow-unsigned] [--rollback]\n(%v)\n", err)
+		fmt.Fprintf(os.Stderr, "用法: mynet update --status | --rollback | [--dry-run] [--check] [--silent] [--channel stable|beta|dev] [--component agent|mynet|gnb|utc|all] [--allow-unsigned]\n(%v)\n", err)
 		return 2
 	}
 
 	stateDir := utils.StateDir()
 	confDir := utils.ConfDir()
 
+	if opts.rollback || (!opts.dryRun && !opts.checkOnly) {
+		unlock, e := upgrade.LockUpdates(stateDir)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, "update busy:", e)
+			return 1
+		}
+		defer unlock()
+		if !opts.rollback {
+			if pending, e := upgrade.LoadPending(stateDir); e != nil {
+				fmt.Fprintln(os.Stderr, "update:", e)
+				return 1
+			} else if pending != nil {
+				fmt.Fprintf(os.Stderr, "update: pending %s %s, inspect with mynet update --status\n", pending.Component, pending.ToVersion)
+				return 1
+			}
+		}
+	}
 	if opts.rollback {
 		pending, pErr := upgrade.LoadPending(stateDir)
 		if pErr != nil {
@@ -146,7 +182,7 @@ func cmdUpdate(args []string) int {
 	requireSig := pol.RequireSignature && !opts.allowUnsigned
 	if opts.silent {
 		// 静默自动升级一律强制验签，禁止绕过
-		requireSig = !opts.allowUnsigned
+		requireSig = true
 	}
 
 	hasUpdate := false
@@ -157,8 +193,17 @@ func cmdUpdate(args []string) int {
 
 	for _, comp := range comps {
 		curVer := currentComponentVersion(comp, statusRec.Components)
+		product := ""
+		if comp == upgrade.ComponentMynet {
+			product, err = upgrade.InstalledAgentProduct()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "update: Agent variant:", err)
+				return 1
+			}
+		}
 		cand, reason := upgrade.SelectCandidate(all, upgrade.CandidateRequest{
 			Component:      comp,
+			Product:        product,
 			Platform:       platform,
 			CurrentVersion: curVer,
 			Channel:        channel,
@@ -195,12 +240,24 @@ func cmdUpdate(args []string) int {
 		}
 		installOpts := upgrade.InstallOptions{
 			RequireSignature: requireSig,
-			StateDir:         stateDir,
+			ManagedAgent:     comp == upgrade.ComponentMynet,
 			FromVersion:      curVer,
+		}
+		if installOpts.ManagedAgent {
+			installOpts.StateDir = stateDir
 		}
 		if err := upgrade.InstallWith(*cand, installOpts); err != nil {
 			fmt.Fprintf(os.Stderr, "update (%s): %v\n", comp, err)
 			return 1
+		}
+		if installOpts.ManagedAgent {
+			statusRec.LastResult = "agent_queued"
+			statusRec.LastError = ""
+			statusRec.AvailableVersion = cand.Version
+			statusRec.LastCheckAt = time.Now().Unix()
+			_ = upgrade.SaveStatus(stateDir, statusRec)
+			fmt.Printf("agent switch queued: %s (remaining components deferred)\n", cand.Version)
+			return 0
 		}
 		statusRec.Components[string(comp)] = cand.Version
 		statusRec.LastCheckAt = time.Now().Unix()

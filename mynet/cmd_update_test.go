@@ -71,8 +71,8 @@ func TestParseUpdateArgsAndOrder(t *testing.T) {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
 	comps := resolveUpdateComponents("all")
-	if len(comps) != 3 || comps[0] != upgrade.ComponentUTC || comps[1] != upgrade.ComponentGNB || comps[2] != upgrade.ComponentMynet {
-		t.Fatalf("all 顺序应为 utc -> gnb -> mynet，实得 %+v", comps)
+	if len(comps) != 3 || comps[0] != upgrade.ComponentMynet || comps[1] != upgrade.ComponentUTC || comps[2] != upgrade.ComponentGNB {
+		t.Fatalf("all 顺序应为 mynet -> utc -> gnb，实得 %+v", comps)
 	}
 }
 
@@ -204,5 +204,20 @@ func TestPickLatestMynetMipsAlias(t *testing.T) {
 	// HostPlatform 把 mipsle 归一成 mipsel 后再匹配
 	if pickLatestMynetForPlatform(all, "linux/mipsel") == nil {
 		t.Fatal("ctl mipsel alias required")
+	}
+}
+
+func TestAgentAliasAndOfflineStatus(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	t.Setenv("MYNET_APPS_INDEX", "invalid")
+	opts, err := parseUpdateArgs([]string{"--component=agent"})
+	if err != nil || opts.component != "mynet" {
+		t.Fatal(opts, err)
+	}
+	if cmdUpdate([]string{"--status"}) != 0 {
+		t.Fatal("offline status failed")
+	}
+	if cmdUpdate([]string{"--rollback", "--check"}) != 2 {
+		t.Fatal("ambiguous mutation allowed")
 	}
 }

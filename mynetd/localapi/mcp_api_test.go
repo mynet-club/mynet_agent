@@ -43,8 +43,8 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	if meta["name"] != "mynet-local-mcp" || meta["protocolVersion"] != mcpProtocolVersion {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
-	if int(meta["tools_count"].(float64)) != 21 {
-		t.Fatalf("expected 21 tools, got %v", meta["tools_count"])
+	if int(meta["tools_count"].(float64)) != 25 {
+		t.Fatalf("expected 25 tools, got %v", meta["tools_count"])
 	}
 
 	initRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
@@ -86,8 +86,8 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if listResp.Error != nil || len(listResp.Result.Tools) != 21 {
-		t.Fatalf("expected 21 tools, err=%+v len=%d", listResp.Error, len(listResp.Result.Tools))
+	if listResp.Error != nil || len(listResp.Result.Tools) != 25 {
+		t.Fatalf("expected 25 tools, err=%+v len=%d", listResp.Error, len(listResp.Result.Tools))
 	}
 }
 
@@ -225,5 +225,106 @@ func TestMCPSecurityRejectsNonLoopbackHost(t *testing.T) {
 	})
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-loopback host, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMCPUpgradeTools(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	s := NewServer(Config{})
+	cur := UpgradeStatusResponse{
+		Enabled:        true,
+		Channel:        "stable",
+		Mode:           "notify",
+		CurrentVersion: "v0.4.0",
+		LastResult:     "up_to_date",
+	}
+	var ranChannel, ranComponent string
+	s.UpgradeStatus = func() UpgradeStatusResponse { return cur }
+	s.UpgradeCheck = func() (UpgradeStatusResponse, error) {
+		cur.AvailableVersion = "v0.5.0-rc.1"
+		cur.LastResult = "update_available"
+		return cur, nil
+	}
+	s.UpgradeConfigure = func(patch UpgradeConfigPatch) (UpgradeStatusResponse, error) {
+		if patch.Channel != nil {
+			cur.Channel = *patch.Channel
+		}
+		if patch.Mode != nil {
+			cur.Mode = *patch.Mode
+		}
+		return cur, nil
+	}
+	s.UpgradeRun = func(ch, comp string) (UpgradeStatusResponse, error) {
+		ranChannel = ch
+		ranComponent = comp
+		cur.LastResult = "upgraded"
+		return cur, nil
+	}
+
+	// 1. tools/list contains all 4 upgrade tools
+	listRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/list",
+	})
+	for _, want := range []string{"get_upgrade_status", "check_upgrade", "set_upgrade_config", "run_upgrade"} {
+		if !strings.Contains(listRec.Body.String(), want) {
+			t.Fatalf("tools/list missing %s: %s", want, listRec.Body.String())
+		}
+	}
+
+	// 2. get_upgrade_status
+	statusRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "get_upgrade_status", "arguments": map[string]any{}},
+	})
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusRec.Body.String(), "v0.4.0") {
+		t.Fatalf("get_upgrade_status failed: %s", statusRec.Body.String())
+	}
+
+	// 3. check_upgrade
+	checkRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "check_upgrade", "arguments": map[string]any{}},
+	})
+	if checkRec.Code != http.StatusOK || !strings.Contains(checkRec.Body.String(), "v0.5.0-rc.1") {
+		t.Fatalf("check_upgrade failed: %s", checkRec.Body.String())
+	}
+
+	// 4. set_upgrade_config
+	cfgRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "set_upgrade_config", "arguments": map[string]any{"channel": "beta", "mode": "manual"}},
+	})
+	if cfgRec.Code != http.StatusOK || cur.Channel != "beta" || cur.Mode != "manual" {
+		t.Fatalf("set_upgrade_config failed: ch=%s mode=%s body=%s", cur.Channel, cur.Mode, cfgRec.Body.String())
+	}
+
+	// 5. run_upgrade without confirm=true must be rejected
+	denyRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "run_upgrade", "arguments": map[string]any{"channel": "beta"}},
+	})
+	if !strings.Contains(denyRec.Body.String(), `"isError":true`) || ranChannel != "" {
+		t.Fatalf("run_upgrade without confirm should be rejected: ran=%q body=%s", ranChannel, denyRec.Body.String())
+	}
+
+	// 6. run_upgrade with confirm=true executes
+	runRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "run_upgrade", "arguments": map[string]any{"confirm": true, "channel": "beta", "component": "mynet"}},
+	})
+	if runRec.Code != http.StatusOK || strings.Contains(runRec.Body.String(), `"isError":true`) || ranChannel != "beta" || ranComponent != "mynet" {
+		t.Fatalf("run_upgrade failed: ch=%q comp=%q body=%s", ranChannel, ranComponent, runRec.Body.String())
 	}
 }

@@ -126,7 +126,7 @@ func TestInstallHappyPath(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
-		"mynet": "NEW-MYNET", "mynetd": "NEW-MYNETD", "mynet_gateway": "NEW-GW",
+		"mynet": "NEW-MYNET", "mynetd": "NEW-MYNETD", "mynet_gateway": "OLD",
 	} {
 		if got := readFile(t, filepath.Join(dir, name)); got != want {
 			t.Errorf("%s = %q, want %q", name, got, want)
@@ -342,6 +342,7 @@ func TestInstallSupportsZip(t *testing.T) {
 	var buf bytes.Buffer
 	zw := newZipWriter(&buf)
 	writeZipEntry(t, zw, "top/mynet", "NEW-ZIP")
+	writeZipEntry(t, zw, "top/mynetd", "NEW-D")
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}

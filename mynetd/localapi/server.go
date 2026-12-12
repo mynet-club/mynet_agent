@@ -93,10 +93,11 @@ type Server struct {
 	// RemoteMonitorGet / RemoteMonitorSet 读写本机是否接受云端远程监控与指令执行策略（B2：组合根注入）。
 	RemoteMonitorGet func() bool
 	RemoteMonitorSet func(enabled bool) error
-	// UpgradeStatus / UpgradeCheck / UpgradeConfigure 静默安全升级状态、巡检与策略配置（组合根注入）。
+	// UpgradeStatus / UpgradeCheck / UpgradeConfigure / UpgradeRun 静默安全升级状态、巡检、策略配置与执行（组合根注入）。
 	UpgradeStatus    func() UpgradeStatusResponse
 	UpgradeCheck     func() (UpgradeStatusResponse, error)
 	UpgradeConfigure func(patch UpgradeConfigPatch) (UpgradeStatusResponse, error)
+	UpgradeRun       func(channel, component string) (UpgradeStatusResponse, error)
 	// AIProxyTransport 可注入的 HTTP Transport（供 /api/v1/ai/proxy 单元测试使用）。
 	AIProxyTransport http.RoundTripper
 	// limiter 本地限流器（保护 /mcp 与 /api/v1/ai/proxy 防暴力访问与死循环）。

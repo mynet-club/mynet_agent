@@ -36,7 +36,7 @@ const (
 // gnb 是**四件套同目录配套**（AGENTS §1.1 / paths.md R2）：缺件不得捡异构建，
 // 所以 gnb 按整套装（suiteComplete），缺一个就拒装。
 var (
-	agentBinaryNames = []string{"mynet", "mynetd", "mynet_gateway"}
+	agentBinaryNames = []string{"mynet", "mynetd"}
 	gnbBinaryNames   = []string{"gnb", "gnb_ctl", "gnb_es", "gnb_crypto"}
 	wgBinaryNames    = []string{"wg", "wg-quick"}
 	utcBinaryNames   = []string{"utcd"}
@@ -59,7 +59,7 @@ func binaryNamesFor(c Component) []string {
 }
 
 // suiteComplete 该组件是否必须整套齐全才许装。
-func suiteComplete(c Component) bool { return c == ComponentGNB }
+func suiteComplete(c Component) bool { return c == ComponentGNB || c == ComponentMynet }
 
 // defaultInstall 用默认选项安装。
 func defaultInstall(a Artifact) error {
@@ -68,6 +68,8 @@ func defaultInstall(a Artifact) error {
 
 // InstallOptions 安装的可调项（测试注入用；零值即生产默认）。
 type InstallOptions struct {
+	// ManagedAgent 将已验签的配套文件交给临时 CLI 切换。
+	ManagedAgent bool
 	// BinDir 二进制安装目录；空则取当前可执行文件所在目录。
 	BinDir string
 	// HTTPDoer 下载用；nil 则用带超时的默认 client。
@@ -147,7 +149,7 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 	}
 
 	// Ed25519 离线验签（必须在解包之前执行）
-	if opts.RequireSignature || a.Signature != "" {
+	if opts.ManagedAgent || opts.RequireSignature || a.Signature != "" {
 		if a.Signature == "" {
 			return fmt.Errorf("install: 产物缺少 Ed25519 签名，拒绝安装（%s）", a.URL)
 		}
@@ -210,6 +212,12 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 		}
 	}
 
+	if opts.ManagedAgent {
+		if a.Component != ComponentMynet || opts.StateDir == "" {
+			return fmt.Errorf("invalid managed Agent installation")
+		}
+		return queueAgent(srcDir, binDir, opts.StateDir, opts.FromVersion, a.Version)
+	}
 	// 写入 Pending-Commit 看门狗回滚快照（若启用 StateDir）
 	if opts.StateDir != "" {
 		if _, err := BeginPending(opts.StateDir, PendingUpgrade{
@@ -620,8 +628,7 @@ func runVersionProbe(bin string) (string, error) {
 
 // defaultHealthCheck 自检：装好的 mynet 必须能跑起来并报出版本。
 //
-// 只检查 mynet 而非全部：它是三者里唯一「跑一次就退出」的，适合做探针；
-// mynetd/mynet_gateway 是常驻进程，起停应由服务管理器负责，不在这里做。
+// 管理服务使用 queueAgent 和 checkPair，包含 mynetd 探针。
 func defaultHealthCheck(binDir string) error {
 	bin := filepath.Join(binDir, "mynet")
 	if _, err := os.Stat(bin); err != nil {

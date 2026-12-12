@@ -14,6 +14,9 @@ import "time"
 // 60s 总预算会在「刚拿到锁」时被掐死，且 SIGKILL 可能落在 Stop 之后，
 // 隧道就停在「已断开」（2026-10-17 实测）。这类给 120s。
 func ExecTimeoutFor(argv []string) time.Duration {
+	if len(argv) > 0 && argv[0] == "update" {
+		return 15 * time.Minute
+	}
 	if len(argv) >= 2 && argv[0] == "service" {
 		switch argv[1] {
 		case "start", "stop", "reload", "restart":

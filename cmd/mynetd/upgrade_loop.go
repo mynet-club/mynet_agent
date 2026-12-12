@@ -235,6 +235,47 @@ func (m *upgradeManager) Configure(patch localapi.UpgradeConfigPatch) (localapi.
 	return m.Status(), nil
 }
 
+// RunNow 通过 mynet update 执行一次受验签与回滚保护的升级。
+func (m *upgradeManager) RunNow(channel, component string) (localapi.UpgradeStatusResponse, error) {
+	pol, _ := upgrade.LoadPolicy(m.confDir)
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "" {
+		ch = pol.Channel
+	}
+	if ch != "stable" && ch != "beta" && ch != "dev" {
+		return m.Status(), fmt.Errorf("invalid channel %q (want stable|beta|dev)", ch)
+	}
+	comp := strings.ToLower(strings.TrimSpace(component))
+	if comp == "" {
+		comp = "all"
+	}
+	switch comp {
+	case "all", "agent", "mynet", "gnb", "utc":
+	default:
+		return m.Status(), fmt.Errorf("invalid component %q (want all|agent|mynet|gnb|utc)", comp)
+	}
+	if m.ops == nil {
+		return m.Status(), fmt.Errorf("executor unavailable")
+	}
+	var (
+		out    any
+		runErr error
+	)
+	execFn := func() error {
+		out, runErr = m.ops([]string{"update", "--channel", ch, "--component", comp})
+		m.recordExecResult("run", out, runErr)
+		return runErr
+	}
+	if m.tryExclusive != nil {
+		if !m.tryExclusive(execFn) {
+			return m.Status(), fmt.Errorf("another upgrade or maintenance operation is in progress")
+		}
+	} else {
+		_ = execFn()
+	}
+	return m.Status(), runErr
+}
+
 // recordExecResult 记录执行器巡检结果；若为「发现新版本」(exit 10) 返回 true。
 func (m *upgradeManager) recordExecResult(mode string, out any, err error) bool {
 	rec := upgrade.LoadStatus(m.stateDir)
@@ -257,10 +298,17 @@ func (m *upgradeManager) recordExecResult(mode string, out any, err error) bool 
 		} else {
 			rec.LastResult = mode + "_error"
 			rec.LastError = err.Error()
+			if mp, ok := out.(map[string]any); ok {
+				if msg, ok := mp["stderr"].(string); ok && msg != "" {
+					rec.LastError = strings.TrimSpace(msg)
+				}
+			}
 		}
 	} else {
 		rec.LastError = ""
-		if mode == "silent" {
+		if strings.Contains(stdout, "agent switch queued:") {
+			rec.LastResult = "agent_queued"
+		} else if mode == "silent" {
 			rec.LastResult = "silent_ok"
 		} else {
 			rec.LastResult = "up_to_date"

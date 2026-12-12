@@ -72,6 +72,7 @@ type manifestArtifact struct {
 // productToComponent 把 ctl 的产品（apps.json 的键，即**外部名**）映射到组件。
 var productToComponent = map[string]Component{
 	"mynet_agent": ComponentMynet,
+	"mynet_lite":  ComponentMynet,
 	"gnb":         ComponentGNB,
 	"wireguard":   ComponentWireGuard,
 	"utc":         ComponentUTC,
@@ -190,6 +191,9 @@ func (c *indexClient) fetchAll() ([]Artifact, error) {
 				firstErr = fmt.Errorf("产品 %s: %w", key, err)
 			}
 			continue
+		}
+		for i := range arts {
+			arts[i].Product = key
 		}
 		out = append(out, arts...)
 	}

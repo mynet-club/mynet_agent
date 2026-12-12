@@ -33,10 +33,17 @@ type UpgradeConfigPatch struct {
 	PinnedVersion      *string `json:"pinned_version,omitempty"`
 }
 
+// UpgradeRunRequest /api/v1/upgrade/run 写请求。
+type UpgradeRunRequest struct {
+	Channel   string `json:"channel,omitempty"`
+	Component string `json:"component,omitempty"`
+}
+
 func (s *Server) registerUpgradeRoutes() {
 	s.mux.HandleFunc("/api/v1/upgrade/status", getOnly(s.handleUpgradeStatus))
 	s.mux.HandleFunc("/api/v1/upgrade/check", s.withConfigMutation(s.handleUpgradeCheck))
 	s.mux.HandleFunc("/api/v1/upgrade/config", s.withConfigMutation(s.handleUpgradeConfig))
+	s.mux.HandleFunc("/api/v1/upgrade/run", s.withConfigMutation(s.handleUpgradeRun))
 }
 
 func (s *Server) handleUpgradeStatus(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +94,30 @@ func (s *Server) handleUpgradeConfig(w http.ResponseWriter, r *http.Request) {
 	res, err := s.UpgradeConfigure(patch)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
+}
+
+func (s *Server) handleUpgradeRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "method not allowed"})
+		return
+	}
+	if s.UpgradeRun == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"success": false, "error": "upgrade runner not configured"})
+		return
+	}
+	var req UpgradeRunRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json: " + err.Error()})
+			return
+		}
+	}
+	res, err := s.UpgradeRun(req.Channel, req.Component)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error(), "data": res})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})

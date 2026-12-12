@@ -174,6 +174,7 @@ func parseHHMM(s string) (int, bool) {
 
 // CandidateRequest 候选版本筛选条件。
 type CandidateRequest struct {
+	Product        string
 	Component      Component
 	Platform       string
 	CurrentVersion string
@@ -193,6 +194,9 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 	var skipReason string
 	for i := range all {
 		a := &all[i]
+		if req.Product != "" && a.Product != req.Product {
+			continue
+		}
 		if a.Component != req.Component || a.Platform != req.Platform {
 			continue
 		}

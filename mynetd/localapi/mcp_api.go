@@ -30,6 +30,8 @@ var mcpMutatingTools = map[string]bool{
 	"run_local_repair":          true,
 	"mynet_manage_exit_domains": true,
 	"mynet_write_share_file":    true,
+	"set_upgrade_config":        true,
+	"run_upgrade":               true,
 	"node_create":               true,
 	"node_issue_claim_token":    true,
 	"node_claim":                true,
@@ -200,6 +202,44 @@ func mcpToolDefinitions() []mcpToolDef {
 					"content": map[string]any{"type": "string", "description": "要写入的文本内容（上限 64KB）"},
 				},
 				"required": []string{"path", "content"},
+			},
+		},
+		{
+			Name:        "get_upgrade_status",
+			Description: "读取本机当前版本、更新渠道、可用新版本、上次检查结果与回滚观察状态（只读）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "check_upgrade",
+			Description: "立即向 ctl.mynet.club 检查本机组件是否有可用更新（只读探测，不替换二进制）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "set_upgrade_config",
+			Description: "修改本机自动升级策略（enabled / channel / mode / check_interval_hours / maintenance_window / pinned_version）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"enabled":              map[string]any{"type": "boolean", "description": "是否启用自动巡检"},
+					"channel":              map[string]any{"type": "string", "enum": []string{"stable", "beta", "dev"}, "description": "更新渠道"},
+					"mode":                 map[string]any{"type": "string", "enum": []string{"silent", "notify", "manual"}, "description": "升级模式"},
+					"check_interval_hours": map[string]any{"type": "integer", "description": "巡检周期（小时）"},
+					"maintenance_window":   map[string]any{"type": "string", "description": "静默升级维护窗口，例如 02:00-05:00"},
+					"pinned_version":       map[string]any{"type": "string", "description": "锁定版本号（留空表示不锁定）"},
+				},
+			},
+		},
+		{
+			Name:        "run_upgrade",
+			Description: "agent 配套更新 mynet 和 mynetd。all 优先提交 Agent，有 Agent 更新时其余组件延后。agent_queued 仅表示已排队，重连后查询 get_upgrade_status。破坏性操作：必须显式传入 confirm=true 才会执行。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"confirm":   map[string]any{"type": "boolean", "description": "必须为 true 以确认执行版本替换与重启"},
+					"channel":   map[string]any{"type": "string", "enum": []string{"stable", "beta", "dev"}, "description": "可选：覆盖本次升级渠道"},
+					"component": map[string]any{"type": "string", "enum": []string{"all", "agent", "mynet", "gnb", "utc"}, "description": "可选：目标组件（默认 all）"},
+				},
+				"required": []string{"confirm"},
 			},
 		},
 	}
@@ -596,6 +636,58 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 			return map[string]any{"error": err.Error()}, true
 		}
 		return map[string]any{"success": true, "path": rel, "bytes": len(content)}, false
+
+	case "get_upgrade_status":
+		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/upgrade/status", nil)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return data, false
+
+	case "check_upgrade":
+		data, err := s.callLocalJSON(http.MethodPost, "/api/v1/upgrade/check", map[string]any{})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return data, false
+
+	case "set_upgrade_config":
+		patch := map[string]any{}
+		for _, key := range []string{"enabled", "channel", "mode", "check_interval_hours", "maintenance_window", "pinned_version"} {
+			if v, ok := args[key]; ok {
+				patch[key] = v
+			}
+		}
+		if len(patch) == 0 {
+			return map[string]any{"error": "至少提供一个升级配置字段（enabled/channel/mode/check_interval_hours/maintenance_window/pinned_version）"}, true
+		}
+		data, err := s.callLocalJSON(http.MethodPut, "/api/v1/upgrade/config", patch)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{"success": true, "data": data}, false
+
+	case "run_upgrade":
+		confirm, _ := args["confirm"].(bool)
+		if !confirm {
+			cur, _ := s.callLocalJSON(http.MethodGet, "/api/v1/upgrade/status", nil)
+			return map[string]any{
+				"error":   "run_upgrade 会替换本机二进制并可能重启服务，请向用户确认后显式传入 confirm=true 再执行",
+				"current": cur,
+			}, true
+		}
+		body := map[string]any{}
+		if ch, ok := args["channel"].(string); ok && strings.TrimSpace(ch) != "" {
+			body["channel"] = strings.TrimSpace(ch)
+		}
+		if comp, ok := args["component"].(string); ok && strings.TrimSpace(comp) != "" {
+			body["component"] = strings.TrimSpace(comp)
+		}
+		data, err := s.callLocalJSON(http.MethodPost, "/api/v1/upgrade/run", body)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return map[string]any{"success": true, "data": data}, false
 
 	default:
 		if out, isErr, handled := s.executeMCPLifecycleTool(name, args); handled {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -20,16 +21,20 @@ const (
 
 // PendingUpgrade 记录一次尚未提交（committed）的升级状态，用于重启后看门狗自动回滚。
 type PendingUpgrade struct {
-	Component    Component `json:"component"`
-	FromVersion  string    `json:"from_version"`
-	ToVersion    string    `json:"to_version"`
-	BinDir       string    `json:"bin_dir"`
-	BackupDir    string    `json:"backup_dir"`
-	Files        []string  `json:"files"`
-	StartedAt    int64     `json:"started_at"`
-	DeadlineSec  int64     `json:"deadline_sec"`
-	BootAttempts int       `json:"boot_attempts"`
-	MaxAttempts  int       `json:"max_attempts"`
+	Stage            string    `json:"stage,omitempty"`
+	Managed          bool      `json:"managed,omitempty"`
+	Missing          []string  `json:"missing,omitempty"`
+	SnapshotComplete bool      `json:"snapshot_complete,omitempty"`
+	Component        Component `json:"component"`
+	FromVersion      string    `json:"from_version"`
+	ToVersion        string    `json:"to_version"`
+	BinDir           string    `json:"bin_dir"`
+	BackupDir        string    `json:"backup_dir"`
+	Files            []string  `json:"files"`
+	StartedAt        int64     `json:"started_at"`
+	DeadlineSec      int64     `json:"deadline_sec"`
+	BootAttempts     int       `json:"boot_attempts"`
+	MaxAttempts      int       `json:"max_attempts"`
 }
 
 // BlockedVersion 曾升级失败并触发自动回滚的版本记录（防止升级死循环）。
@@ -57,6 +62,11 @@ type StatusRecord struct {
 
 // BeginPending 在替换二进制前保存回滚快照并原子写入 upgrade_pending.json。
 func BeginPending(stateDir string, p PendingUpgrade) (PendingUpgrade, error) {
+	if prev, err := LoadPending(stateDir); err != nil {
+		return p, err
+	} else if prev != nil {
+		return p, fmt.Errorf("pending upgrade: %s %s", prev.Component, prev.ToVersion)
+	}
 	if p.DeadlineSec <= 0 {
 		p.DeadlineSec = DefaultWatchdogDeadlineSec
 	}
@@ -77,6 +87,7 @@ func BeginPending(stateDir string, p PendingUpgrade) (PendingUpgrade, error) {
 		src := filepath.Join(p.BinDir, name)
 		if _, err := os.Stat(src); err != nil {
 			if os.IsNotExist(err) {
+				p.Missing = append(p.Missing, name)
 				continue
 			}
 			return p, fmt.Errorf("watchdog: 检查旧二进制 %s: %w", name, err)
@@ -85,6 +96,7 @@ func BeginPending(stateDir string, p PendingUpgrade) (PendingUpgrade, error) {
 			return p, fmt.Errorf("watchdog: 备份 %s 到回滚目录: %w", name, err)
 		}
 	}
+	p.SnapshotComplete = true
 	if err := writeJSONAtomic(filepath.Join(stateDir, pendingFileName), p); err != nil {
 		return p, fmt.Errorf("watchdog: 写 pending 状态失败: %w", err)
 	}
@@ -114,6 +126,9 @@ func RecordBootAttempt(stateDir string, now time.Time) (rolledBack bool, reason 
 	if err != nil || p == nil {
 		return false, "", err
 	}
+	if p.Managed {
+		return false, "", nil
+	}
 	p.BootAttempts++
 	deadline := p.StartedAt + p.DeadlineSec
 	if p.BootAttempts > p.MaxAttempts {
@@ -137,12 +152,18 @@ func RecordBootAttempt(stateDir string, now time.Time) (rolledBack bool, reason 
 }
 
 // CommitPending 确认新版本健康稳定运行：清理 pending 状态与回滚备份目录。
-func CommitPending(stateDir string) (*PendingUpgrade, error) {
+func CommitPending(stateDir string) (*PendingUpgrade, error) { return commitPending(stateDir, false) }
+func commitPending(stateDir string, managed bool) (*PendingUpgrade, error) {
 	p, err := LoadPending(stateDir)
 	if err != nil || p == nil {
 		return nil, err
 	}
-	_ = os.Remove(filepath.Join(stateDir, pendingFileName))
+	if p.Managed != managed {
+		return nil, nil
+	}
+	if err := os.Remove(filepath.Join(stateDir, pendingFileName)); err != nil {
+		return nil, err
+	}
 	if p.BackupDir != "" {
 		_ = os.RemoveAll(p.BackupDir)
 	}
@@ -158,14 +179,31 @@ func RollbackPending(stateDir, reason string) error {
 	if p == nil {
 		return nil
 	}
+	// 先验证整组备份，避免恢复一半才发现另一半缺失。
+	if p.SnapshotComplete {
+		for _, name := range p.Files {
+			if slices.Contains(p.Missing, name) {
+				continue
+			}
+			st, err := os.Stat(filepath.Join(p.BackupDir, name))
+			if err != nil {
+				return err
+			}
+			if !st.Mode().IsRegular() {
+				return fmt.Errorf("invalid backup: %s", name)
+			}
+		}
+	}
 	var firstErr error
 	for _, name := range p.Files {
 		bak := filepath.Join(p.BackupDir, name)
 		dst := filepath.Join(p.BinDir, name)
 		if _, err := os.Stat(bak); err != nil {
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) && (!p.SnapshotComplete || slices.Contains(p.Missing, name)) {
 				// 升级前不存在该文件：回滚时移除新引入文件
-				_ = os.Remove(dst)
+				if e := os.Remove(dst); e != nil && !os.IsNotExist(e) && firstErr == nil {
+					firstErr = e
+				}
 				continue
 			}
 			if firstErr == nil {
@@ -177,12 +215,19 @@ func RollbackPending(stateDir, reason string) error {
 			firstErr = fmt.Errorf("恢复 %s: %w", name, err)
 		}
 	}
-	_ = AddBlocked(stateDir, p.Component, p.ToVersion, reason)
-	_ = os.Remove(filepath.Join(stateDir, pendingFileName))
-	if firstErr == nil && p.BackupDir != "" {
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := AddBlocked(stateDir, p.Component, p.ToVersion, reason); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(stateDir, pendingFileName)); err != nil {
+		return err
+	}
+	if p.BackupDir != "" {
 		_ = os.RemoveAll(p.BackupDir)
 	}
-	return firstErr
+	return nil
 }
 
 // LoadBlocklist 加载升级黑名单。
@@ -245,6 +290,7 @@ func LoadStatus(stateDir string) StatusRecord {
 	if err == nil {
 		_ = json.Unmarshal(raw, &rec)
 	}
+	rec.Pending = nil
 	if p, err := LoadPending(stateDir); err == nil && p != nil {
 		rec.Pending = p
 	}
@@ -253,6 +299,7 @@ func LoadStatus(stateDir string) StatusRecord {
 
 // SaveStatus 原子保存升级巡检状态快照。
 func SaveStatus(stateDir string, rec StatusRecord) error {
+	rec.Pending = nil
 	return writeJSONAtomic(filepath.Join(stateDir, statusFileName), rec)
 }
 
@@ -272,7 +319,11 @@ func copyFileAtomic(src, dst string, perm os.FileMode) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	_ = out.Sync()
+	if err := out.Sync(); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -328,9 +379,20 @@ func writeJSONAtomic(path string, v any) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".upgrade-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }
