@@ -6,16 +6,12 @@
 package creds
 
 import (
-	"crypto/rand"
 	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/utils"
@@ -69,8 +65,9 @@ func LoadCredential() *Credential {
 }
 
 // DeviceFingerprint 稳定设备指纹（Token Binding）。同机稳定、异机不同。
+// 复用统一跨平台稳定机器码 MachineID()，不再维护两套指纹来源。
 func DeviceFingerprint() string {
-	mid := readMachineID()
+	mid := MachineID()
 	unique := runtime.GOOS + "|" + runtime.GOARCH + "|" + mid
 	var ns [16]byte
 	copy(ns[:], []byte{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8})
@@ -83,30 +80,6 @@ func DeviceFingerprint() string {
 	u[6] = (u[6] & 0x0f) | 0x50
 	u[8] = (u[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
-}
-
-func readMachineID() string {
-	if b, err := os.ReadFile("/etc/machine-id"); err == nil {
-		if s := strings.TrimSpace(string(b)); s != "" {
-			return s
-		}
-	}
-	p := filepath.Join(utils.GetMyNetHome(), "var", "machine-id")
-	if b, err := os.ReadFile(p); err == nil {
-		if s := strings.TrimSpace(string(b)); s != "" {
-			return s
-		}
-	}
-	var buf [16]byte
-	if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
-		h, _ := os.Hostname()
-		return "fallback:" + h
-	}
-	s := hex.EncodeToString(buf[:])
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
-		_ = os.WriteFile(p, []byte(s+"\n"), 0o600)
-	}
-	return s
 }
 
 // NowISO 统一时间戳形状。

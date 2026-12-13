@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/shared"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -25,6 +26,9 @@ import (
 func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 	p := map[string]any{
 		"collected_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	if mid := creds.MachineID(); mid != "" {
+		p["machine_id"] = mid
 	}
 
 	// 1. OS / Kernel / Arch / NICs
