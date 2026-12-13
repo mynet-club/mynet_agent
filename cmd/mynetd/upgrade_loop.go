@@ -164,6 +164,27 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 	defer m.mu.Unlock()
 	pol, _ := upgrade.LoadPolicy(m.confDir)
 	st := upgrade.LoadStatus(m.stateDir)
+	agentProd := st.AgentProduct
+	if agentProd == "" {
+		if p, err := upgrade.InstalledAgentProduct(); err == nil {
+			agentProd = p
+		}
+	}
+	var compStates map[string]localapi.UpgradeComponentStatus
+	if len(st.ComponentStates) > 0 {
+		compStates = make(map[string]localapi.UpgradeComponentStatus, len(st.ComponentStates))
+		for k, v := range st.ComponentStates {
+			compStates[k] = localapi.UpgradeComponentStatus{
+				Component:        v.Component,
+				Product:          v.Product,
+				State:            v.State,
+				CurrentVersion:   v.CurrentVersion,
+				AvailableVersion: v.AvailableVersion,
+				Message:          v.Message,
+				Error:            v.Error,
+			}
+		}
+	}
 	return localapi.UpgradeStatusResponse{
 		Enabled:            pol.Enabled,
 		Channel:            pol.Channel,
@@ -174,11 +195,13 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 		RequireSignature:   pol.RequireSignature,
 		CurrentVersion:     utils.AppVersion,
 		AvailableVersion:   st.AvailableVersion,
+		AgentProduct:       agentProd,
 		LastCheckAt:        st.LastCheckAt,
 		LastResult:         st.LastResult,
 		LastError:          st.LastError,
 		PendingRollback:    st.Pending != nil,
 		Components:         st.Components,
+		ComponentStates:    compStates,
 	}
 }
 
@@ -187,11 +210,20 @@ func (m *upgradeManager) CheckNow() (localapi.UpgradeStatusResponse, error) {
 	return m.checkComponent("all")
 }
 func (m *upgradeManager) checkComponent(component string) (localapi.UpgradeStatusResponse, error) {
+	comp := strings.ToLower(strings.TrimSpace(component))
+	if comp == "" {
+		comp = "all"
+	}
+	switch comp {
+	case "all", "agent", "mynet", "gnb", "utc":
+	default:
+		return m.Status(), fmt.Errorf("invalid component %q (want all|agent|mynet|gnb|utc)", comp)
+	}
 	pol, _ := upgrade.LoadPolicy(m.confDir)
 	if m.ops == nil {
 		return m.Status(), fmt.Errorf("executor unavailable")
 	}
-	out, err := m.ops([]string{"update", "--check", "--channel", pol.Channel, "--component", component})
+	out, err := m.ops([]string{"update", "--check", "--channel", pol.Channel, "--component", comp})
 	if m.recordExecResult("check", out, err) {
 		return m.Status(), nil
 	}
@@ -283,7 +315,7 @@ func (m *upgradeManager) recordExecResult(mode string, out any, err error) bool 
 		// `mynet update --check` 发现新版本时按约定返回退出码 10
 		if strings.Contains(stdout, "update available:") {
 			rec.LastResult = "update_available"
-			rec.LastError = ""
+			// 保留 cmdUpdate 已写入的部分组件源错误提示（如 gnb 异常但不阻塞 agent）
 			rec.AvailableVersion = parseAvailableVersion(stdout)
 			updateAvail = true
 		} else {

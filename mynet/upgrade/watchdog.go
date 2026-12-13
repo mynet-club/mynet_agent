@@ -49,15 +49,28 @@ type Blocklist struct {
 	Blocked map[string][]BlockedVersion `json:"blocked"`
 }
 
+// ComponentStatus 记录单个组件的最新检查/升级状态，明确区分无更新、未安装、无渠道产物、升级源异常与升级失败。
+type ComponentStatus struct {
+	Component        string `json:"component"`
+	Product          string `json:"product,omitempty"`
+	State            string `json:"state"` // up_to_date | update_available | not_installed | no_channel_artifact | source_error | upgrade_failed | agent_queued | installed | blocked
+	CurrentVersion   string `json:"current_version,omitempty"`
+	AvailableVersion string `json:"available_version,omitempty"`
+	Message          string `json:"message,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
 // StatusRecord 持久化于 $MYNET_HOME/state/upgrade_status.json，供 Local API / UI 展示。
 type StatusRecord struct {
-	LastCheckAt      int64             `json:"last_check_at"`
-	LastResult       string            `json:"last_result"`
-	LastError        string            `json:"last_error,omitempty"`
-	CurrentVersion   string            `json:"current_version,omitempty"`
-	AvailableVersion string            `json:"available_version,omitempty"`
-	Pending          *PendingUpgrade   `json:"pending,omitempty"`
-	Components       map[string]string `json:"components,omitempty"`
+	LastCheckAt      int64                      `json:"last_check_at"`
+	LastResult       string                     `json:"last_result"`
+	LastError        string                     `json:"last_error,omitempty"`
+	CurrentVersion   string                     `json:"current_version,omitempty"`
+	AvailableVersion string                     `json:"available_version,omitempty"`
+	AgentProduct     string                     `json:"agent_product,omitempty"`
+	Pending          *PendingUpgrade            `json:"pending,omitempty"`
+	Components       map[string]string          `json:"components,omitempty"`
+	ComponentStates  map[string]ComponentStatus `json:"component_states,omitempty"`
 }
 
 // BeginPending 在替换二进制前保存回滚快照并原子写入 upgrade_pending.json。

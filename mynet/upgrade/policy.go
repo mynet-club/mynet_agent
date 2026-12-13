@@ -196,6 +196,7 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 	}
 	var best *Artifact
 	var skipReason string
+	matchedPlatformChannel := false
 	for i := range all {
 		a := &all[i]
 		if req.Product != "" && a.Product != req.Product {
@@ -215,6 +216,7 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 		if !ChannelAllows(req.Channel, a.Channel) {
 			continue
 		}
+		matchedPlatformChannel = true
 		if CompareVersions(a.Version, req.CurrentVersion) <= 0 {
 			continue
 		}
@@ -243,6 +245,9 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 	if best == nil {
 		if skipReason != "" {
 			return nil, skipReason
+		}
+		if !matchedPlatformChannel {
+			return nil, "当前渠道无可用产物"
 		}
 		return nil, "已是最新"
 	}

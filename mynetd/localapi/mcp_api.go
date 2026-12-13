@@ -212,8 +212,13 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "check_upgrade",
-			Description: "立即向 ctl.mynet.club 检查本机组件是否有可用更新（只读探测，不替换二进制）。",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			Description: "立即向 ctl.mynet.club 检查本机组件是否有可用更新（只读探测，不替换二进制，可选指定 component=all|agent|mynet|gnb|utc）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"component": map[string]any{"type": "string", "enum": []string{"all", "agent", "mynet", "gnb", "utc"}, "description": "可选：检查范围（默认 all）"},
+				},
+			},
 		},
 		{
 			Name:        "set_upgrade_config",
@@ -647,7 +652,11 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 		return data, false
 
 	case "check_upgrade":
-		data, err := s.callLocalJSON(http.MethodPost, "/api/v1/upgrade/check", map[string]any{})
+		path := "/api/v1/upgrade/check"
+		if comp, ok := args["component"].(string); ok && strings.TrimSpace(comp) != "" {
+			path += "?component=" + strings.TrimSpace(comp)
+		}
+		data, err := s.callLocalJSON(http.MethodPost, path, map[string]any{})
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}

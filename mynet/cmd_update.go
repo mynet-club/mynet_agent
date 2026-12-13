@@ -1,9 +1,14 @@
 package mynet
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -170,6 +175,7 @@ func cmdUpdate(args []string) int {
 	}
 	comps := resolveUpdateComponents(opts.component)
 	products := make([]string, len(comps))
+	agentProduct := ""
 	for i, comp := range comps {
 		products[i] = comp.ProductName()
 		if comp == upgrade.ComponentMynet {
@@ -178,9 +184,10 @@ func cmdUpdate(args []string) int {
 				fmt.Fprintln(os.Stderr, "update: Agent variant:", err)
 				return 1
 			}
+			agentProduct = products[i]
 		}
 	}
-	all, err := upgrade.FetchProducts(index, products)
+	all, prodErrs, err := upgrade.FetchProductsPartial(index, products)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "update: 拉索引失败: %v\n", err)
 		return 1
@@ -196,14 +203,64 @@ func cmdUpdate(args []string) int {
 	}
 
 	hasUpdate := false
+	var sourceErrs []string
 	statusRec := upgrade.LoadStatus(stateDir)
+	statusRec.CurrentVersion = Version
+	if agentProduct != "" {
+		statusRec.AgentProduct = agentProduct
+	}
 	if statusRec.Components == nil {
 		statusRec.Components = map[string]string{}
 	}
+	if statusRec.ComponentStates == nil {
+		statusRec.ComponentStates = map[string]upgrade.ComponentStatus{}
+	}
 
 	for i, comp := range comps {
-		curVer := currentComponentVersion(comp, statusRec.Components)
 		product := products[i]
+		curVer, installed := detectInstalledComponentVersion(comp, statusRec.Components)
+
+		// 非 Agent 组件在 --component all 巡检中若本机未安装，标记 not_installed 并跳过，
+		// 避免把未安装组件误判为 0.0.0 触发误装或被其远端源异常阻塞。
+		if !installed && opts.component == "all" {
+			statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+				Component: string(comp),
+				Product:   product,
+				State:     "not_installed",
+				Message:   "本机未安装该组件",
+			}
+			if !opts.silent {
+				fmt.Printf("%s: 未安装（跳过）\n", comp)
+			}
+			continue
+		}
+
+		if pErr := prodErrs[product]; pErr != nil {
+			errMsg := fmt.Sprintf("%s: %v", product, pErr)
+			statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+				Component:      string(comp),
+				Product:        product,
+				State:          "source_error",
+				CurrentVersion: curVer,
+				Message:        "升级源异常",
+				Error:          pErr.Error(),
+			}
+			sourceErrs = append(sourceErrs, errMsg)
+			if opts.component != "all" {
+				statusRec.LastCheckAt = time.Now().Unix()
+				statusRec.LastResult = "source_error"
+				statusRec.LastError = errMsg
+				_ = upgrade.SaveStatus(stateDir, statusRec)
+				fmt.Fprintf(os.Stderr, "update: 升级源异常 (%s): %v\n", comp, pErr)
+				return 1
+			}
+			fmt.Fprintf(os.Stderr, "update: 升级源异常（已隔离，不影响其他组件）%s: %v\n", comp, pErr)
+			continue
+		}
+
+		if curVer == "" {
+			curVer = "0.0.0"
+		}
 		cand, reason := upgrade.SelectCandidate(all, upgrade.CandidateRequest{
 			Component:      comp,
 			Product:        product,
@@ -217,6 +274,20 @@ func cmdUpdate(args []string) int {
 			},
 		})
 		if cand == nil {
+			state := "up_to_date"
+			switch {
+			case reason == "当前渠道无可用产物":
+				state = "no_channel_artifact"
+			case strings.Contains(reason, "拉黑") || strings.Contains(reason, "熔断") || strings.Contains(reason, "锁定"):
+				state = "blocked"
+			}
+			statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+				Component:      string(comp),
+				Product:        product,
+				State:          state,
+				CurrentVersion: curVer,
+				Message:        reason,
+			}
 			if !opts.silent {
 				if opts.component == "mynet" && reason == "已是最新" {
 					fmt.Printf("up to date: %s\n", curVer)
@@ -228,6 +299,14 @@ func cmdUpdate(args []string) int {
 		}
 
 		hasUpdate = true
+		statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+			Component:        string(comp),
+			Product:          product,
+			State:            "update_available",
+			CurrentVersion:   curVer,
+			AvailableVersion: cand.Version,
+			Message:          fmt.Sprintf("发现新版本 %s", cand.Version),
+		}
 		if opts.checkOnly {
 			fmt.Printf("update available: %s %s -> %s\n", comp, curVer, cand.Version)
 			continue
@@ -250,10 +329,31 @@ func cmdUpdate(args []string) int {
 			installOpts.StateDir = stateDir
 		}
 		if err := upgrade.InstallWith(*cand, installOpts); err != nil {
+			statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+				Component:        string(comp),
+				Product:          product,
+				State:            "upgrade_failed",
+				CurrentVersion:   curVer,
+				AvailableVersion: cand.Version,
+				Message:          "升级失败",
+				Error:            err.Error(),
+			}
+			statusRec.LastCheckAt = time.Now().Unix()
+			statusRec.LastResult = "upgrade_failed"
+			statusRec.LastError = err.Error()
+			_ = upgrade.SaveStatus(stateDir, statusRec)
 			fmt.Fprintf(os.Stderr, "update (%s): %v\n", comp, err)
 			return 1
 		}
 		if installOpts.ManagedAgent {
+			statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+				Component:        string(comp),
+				Product:          product,
+				State:            "agent_queued",
+				CurrentVersion:   curVer,
+				AvailableVersion: cand.Version,
+				Message:          "已提交异步切换",
+			}
 			statusRec.LastResult = "agent_queued"
 			statusRec.LastError = ""
 			statusRec.AvailableVersion = cand.Version
@@ -263,6 +363,13 @@ func cmdUpdate(args []string) int {
 			return 0
 		}
 		statusRec.Components[string(comp)] = cand.Version
+		statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
+			Component:      string(comp),
+			Product:        product,
+			State:          "installed",
+			CurrentVersion: cand.Version,
+			Message:        fmt.Sprintf("已升级至 %s", cand.Version),
+		}
 		statusRec.LastCheckAt = time.Now().Unix()
 		statusRec.LastResult = "installed"
 		statusRec.LastError = ""
@@ -272,23 +379,98 @@ func cmdUpdate(args []string) int {
 		}
 	}
 
+	statusRec.LastCheckAt = time.Now().Unix()
+	if len(sourceErrs) > 0 {
+		statusRec.LastError = strings.Join(sourceErrs, "; ")
+	}
+	_ = upgrade.SaveStatus(stateDir, statusRec)
+
 	if opts.checkOnly {
 		if hasUpdate {
 			return 10
 		}
+		if len(sourceErrs) > 0 {
+			return 1
+		}
 		return 0
+	}
+	if len(sourceErrs) > 0 && !hasUpdate {
+		return 1
 	}
 	return 0
 }
 
 func currentComponentVersion(comp upgrade.Component, recorded map[string]string) string {
+	v, _ := detectInstalledComponentVersion(comp, recorded)
+	if v == "" {
+		return "0.0.0"
+	}
+	return v
+}
+
+var semverExtractRe = regexp.MustCompile(`v?(\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?)`)
+
+// detectInstalledComponentVersion 探测本机已安装组件及其真实版本号，避免把未安装或内置组件误报为 0.0.0。
+func detectInstalledComponentVersion(comp upgrade.Component, recorded map[string]string) (string, bool) {
 	if comp == upgrade.ComponentMynet {
-		return Version
+		return Version, true
+	}
+	binName := ""
+	switch comp {
+	case upgrade.ComponentGNB:
+		binName = "gnb"
+	case upgrade.ComponentUTC:
+		binName = "utcd"
+	default:
+		if v := strings.TrimSpace(recorded[string(comp)]); v != "" {
+			return v, true
+		}
+		return "", false
+	}
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := findInstalledBinary(binName)
+	if binPath == "" {
+		return "", false
 	}
 	if v := strings.TrimSpace(recorded[string(comp)]); v != "" {
-		return v
+		return v, true
 	}
-	return "0.0.0"
+	if probed := probeBinaryVersion(binPath); probed != "" {
+		return probed, true
+	}
+	return "0.0.0", true
+}
+
+func findInstalledBinary(name string) string {
+	candidates := []string{}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
+	}
+	candidates = append(candidates, filepath.Join(utils.PrefixBinDir(), name))
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func probeBinaryVersion(binPath string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, binPath, "--version").CombinedOutput()
+	if err != nil && len(out) == 0 {
+		return ""
+	}
+	if m := semverExtractRe.FindStringSubmatch(string(out)); len(m) == 2 {
+		return "v" + m[1]
+	}
+	return ""
 }
 
 // pickLatestMynet 按语义版本取最新的 mynet 组件。

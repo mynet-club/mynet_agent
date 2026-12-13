@@ -183,6 +183,7 @@ func runAgent(ctx context.Context) {
 	api.UpgradeStatus = upgradeMgr.Status
 	api.UpgradeCheck = upgradeMgr.CheckNow
 	api.UpgradeCheckAgent = func() (localapi.UpgradeStatusResponse, error) { return upgradeMgr.checkComponent("agent") }
+	api.UpgradeCheckComponent = upgradeMgr.checkComponent
 	api.UpgradeConfigure = upgradeMgr.Configure
 	api.UpgradeRun = upgradeMgr.RunNow
 

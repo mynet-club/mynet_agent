@@ -5,22 +5,35 @@ import (
 	"net/http"
 )
 
+// UpgradeComponentStatus 单个组件的检查/升级状态。
+type UpgradeComponentStatus struct {
+	Component        string `json:"component"`
+	Product          string `json:"product,omitempty"`
+	State            string `json:"state"`
+	CurrentVersion   string `json:"current_version,omitempty"`
+	AvailableVersion string `json:"available_version,omitempty"`
+	Message          string `json:"message,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
 // UpgradeStatusResponse /api/v1/upgrade/status 返回结构（由组合根注入，localapi 不反向 import mynet）。
 type UpgradeStatusResponse struct {
-	Enabled            bool              `json:"enabled"`
-	Channel            string            `json:"channel"`
-	Mode               string            `json:"mode"`
-	CheckIntervalHours int               `json:"check_interval_hours"`
-	MaintenanceWindow  string            `json:"maintenance_window"`
-	PinnedVersion      string            `json:"pinned_version,omitempty"`
-	RequireSignature   bool              `json:"require_signature"`
-	CurrentVersion     string            `json:"current_version"`
-	AvailableVersion   string            `json:"available_version,omitempty"`
-	LastCheckAt        int64             `json:"last_check_at"`
-	LastResult         string            `json:"last_result"`
-	LastError          string            `json:"last_error,omitempty"`
-	PendingRollback    bool              `json:"pending_rollback"`
-	Components         map[string]string `json:"components,omitempty"`
+	Enabled            bool                              `json:"enabled"`
+	Channel            string                            `json:"channel"`
+	Mode               string                            `json:"mode"`
+	CheckIntervalHours int                               `json:"check_interval_hours"`
+	MaintenanceWindow  string                            `json:"maintenance_window"`
+	PinnedVersion      string                            `json:"pinned_version,omitempty"`
+	RequireSignature   bool                              `json:"require_signature"`
+	CurrentVersion     string                            `json:"current_version"`
+	AvailableVersion   string                            `json:"available_version,omitempty"`
+	AgentProduct       string                            `json:"agent_product,omitempty"`
+	LastCheckAt        int64                             `json:"last_check_at"`
+	LastResult         string                            `json:"last_result"`
+	LastError          string                            `json:"last_error,omitempty"`
+	PendingRollback    bool                              `json:"pending_rollback"`
+	Components         map[string]string                 `json:"components,omitempty"`
+	ComponentStates    map[string]UpgradeComponentStatus `json:"component_states,omitempty"`
 }
 
 // UpgradeConfigPatch /api/v1/upgrade/config 写请求。
@@ -65,8 +78,18 @@ func (s *Server) handleUpgradeCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "method not allowed"})
 		return
 	}
+	comp := r.URL.Query().Get("component")
+	if comp != "" && s.UpgradeCheckComponent != nil {
+		res, err := s.UpgradeCheckComponent(comp)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error(), "data": res})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
+		return
+	}
 	check := s.UpgradeCheck
-	if r.URL.Query().Get("component") == "agent" {
+	if comp == "agent" {
 		check = s.UpgradeCheckAgent
 	}
 	if check == nil {

@@ -160,20 +160,63 @@ func (c *indexClient) fetchAll() ([]Artifact, error) {
 
 // FetchProducts restricts both manifest requests and failures to the requested products.
 func FetchProducts(index string, products []string) ([]Artifact, error) {
-	c, err := newIndexClient(index, nil)
+	arts, prodErrs, err := FetchProductsPartial(index, products)
 	if err != nil {
 		return nil, err
+	}
+	if len(prodErrs) > 0 {
+		keys := make([]string, 0, len(prodErrs))
+		for k := range prodErrs {
+			keys = append(keys, k)
+		}
+		sortStrings(keys)
+		errs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			errs = append(errs, fmt.Sprintf("%s: %v", k, prodErrs[k]))
+		}
+		return arts, fmt.Errorf("manifest fetch failed: %s", strings.Join(errs, "; "))
+	}
+	return arts, nil
+}
+
+// FetchProductsPartial 按产品拉取 manifest，单个产品拉取失败记入 productErrs 而不阻断其他产品。
+// 仅当 apps.json 本身不可达或解析失败时返回顶层 error。
+func FetchProductsPartial(index string, products []string) ([]Artifact, map[string]error, error) {
+	c, err := newIndexClient(index, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 	wanted := make(map[string]bool)
 	for _, product := range products {
 		wanted[product] = true
 	}
-	return c.fetchProducts(wanted)
+	return c.fetchProductsPartial(wanted)
 }
+
 func (c *indexClient) fetchProducts(wanted map[string]bool) ([]Artifact, error) {
+	arts, prodErrs, err := c.fetchProductsPartial(wanted)
+	if err != nil {
+		return nil, err
+	}
+	if len(prodErrs) > 0 {
+		keys := make([]string, 0, len(prodErrs))
+		for k := range prodErrs {
+			keys = append(keys, k)
+		}
+		sortStrings(keys)
+		errs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			errs = append(errs, fmt.Sprintf("%s: %v", k, prodErrs[k]))
+		}
+		return arts, fmt.Errorf("manifest fetch failed: %s", strings.Join(errs, "; "))
+	}
+	return arts, nil
+}
+
+func (c *indexClient) fetchProductsPartial(wanted map[string]bool) ([]Artifact, map[string]error, error) {
 	var idx appsIndex
 	if err := c.getJSON("/d/apps.json", &idx); err != nil {
-		return nil, fmt.Errorf("拉 apps.json: %w", err)
+		return nil, nil, fmt.Errorf("拉 apps.json: %w", err)
 	}
 
 	keys := make([]string, 0, len(idx.Products))
@@ -190,7 +233,7 @@ func (c *indexClient) fetchProducts(wanted map[string]bool) ([]Artifact, error) 
 	}
 
 	var out []Artifact
-	var fetchErrs []string
+	prodErrs := map[string]error{}
 	for _, key := range keys {
 		comp, mapped := productToComponent[key]
 		if !mapped {
@@ -203,7 +246,7 @@ func (c *indexClient) fetchProducts(wanted map[string]bool) ([]Artifact, error) 
 		}
 		arts, err := c.fetchManifest(comp, p.ManifestURL)
 		if err != nil {
-			fetchErrs = append(fetchErrs, fmt.Sprintf("%s: %v", key, err))
+			prodErrs[key] = err
 			continue
 		}
 		for i := range arts {
@@ -212,10 +255,7 @@ func (c *indexClient) fetchProducts(wanted map[string]bool) ([]Artifact, error) 
 		out = append(out, arts...)
 	}
 
-	if len(fetchErrs) > 0 {
-		return out, fmt.Errorf("manifest fetch failed: %s", strings.Join(fetchErrs, "; "))
-	}
-	return out, nil
+	return out, prodErrs, nil
 }
 
 // fetchManifest 拉单个产品的 manifest 并展平成 []Artifact。

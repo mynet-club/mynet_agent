@@ -36,14 +36,15 @@ type Config struct {
 }
 
 type Server struct {
-	UpgradeCheckAgent func() (UpgradeStatusResponse, error)
-	cfg               Config
-	mu                sync.Mutex
-	configMutation    sync.Mutex
-	tok               string
-	mux               *http.ServeMux
-	ln                net.Listener
-	srv               *http.Server
+	UpgradeCheckAgent     func() (UpgradeStatusResponse, error)
+	UpgradeCheckComponent func(component string) (UpgradeStatusResponse, error)
+	cfg                   Config
+	mu                    sync.Mutex
+	configMutation        sync.Mutex
+	tok                   string
+	mux                   *http.ServeMux
+	ln                    net.Listener
+	srv                   *http.Server
 	// Ops 执行器命令分派（mynet <子命令>），由 mynetd 装配注入。
 	Ops func(argv []string) (any, error)
 	// Relay 向导登录等平台调用：经 gateway 打后端。可注入便于测试。
