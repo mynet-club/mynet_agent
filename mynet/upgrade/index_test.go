@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -172,6 +173,40 @@ func TestFetchSurfacesMalformedAppsJSON(t *testing.T) {
 	}
 	if _, err := c.fetchAll(); err == nil {
 		t.Fatal("非法 JSON 应报错")
+	}
+}
+
+func TestFetchSurfacesPartialManifestFailure(t *testing.T) {
+	apps := appsIndex{
+		SchemaVersion: "2.1",
+		Products: map[string]appsProduct{
+			"gnb":        {Name: "gnb", ManifestURL: "/d/gnb/manifest.json"},
+			"mynet_lite": {Name: "lite", ManifestURL: "/d/mynet_lite/manifest.json"},
+		},
+	}
+	manifests := map[string]productManifest{
+		"/d/gnb/manifest.json": {
+			Project: "gnb",
+			Versions: map[string]manifestVersion{
+				"v1.6.9": {
+					Artifacts: []manifestArtifact{
+						{OS: "darwin", Arch: "arm64", File: "gnb.tgz", URL: "https://x/gnb.tgz", Ext: "tgz", SHA256: "aa11"},
+					},
+				},
+			},
+		},
+	}
+	srv := fakeCtl(t, apps, manifests)
+	c, err := newIndexClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := c.fetchAll()
+	if err == nil || !strings.Contains(err.Error(), "mynet_lite") {
+		t.Fatalf("expected error mentioning mynet_lite, got %v", err)
+	}
+	if len(all) != 1 || all[0].Product != "gnb" {
+		t.Fatalf("expected partial gnb artifact returned, got %+v", all)
 	}
 }
 

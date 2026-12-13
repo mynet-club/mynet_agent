@@ -172,7 +172,7 @@ func (c *indexClient) fetchAll() ([]Artifact, error) {
 	}
 
 	var out []Artifact
-	var firstErr error
+	var fetchErrs []string
 	for _, key := range keys {
 		comp, mapped := productToComponent[key]
 		if !mapped {
@@ -185,11 +185,7 @@ func (c *indexClient) fetchAll() ([]Artifact, error) {
 		}
 		arts, err := c.fetchManifest(comp, p.ManifestURL)
 		if err != nil {
-			// 单个产品拉失败不应让整体失败——其他产品仍可用。
-			// 但要把错误带出去，否则「某产品静默缺失」很难查。
-			if firstErr == nil {
-				firstErr = fmt.Errorf("产品 %s: %w", key, err)
-			}
+			fetchErrs = append(fetchErrs, fmt.Sprintf("%s: %v", key, err))
 			continue
 		}
 		for i := range arts {
@@ -198,8 +194,8 @@ func (c *indexClient) fetchAll() ([]Artifact, error) {
 		out = append(out, arts...)
 	}
 
-	if len(out) == 0 && firstErr != nil {
-		return nil, firstErr
+	if len(fetchErrs) > 0 {
+		return out, fmt.Errorf("manifest fetch failed: %s", strings.Join(fetchErrs, "; "))
 	}
 	return out, nil
 }
