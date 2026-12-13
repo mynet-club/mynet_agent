@@ -21,7 +21,8 @@ const (
 	mcpServerInstructions = "MyNet 本机 MCP 服务严格遵循以下安全与合规红线：" +
 		"1) 严禁读取、索取、输出或外传任何节点私钥、PEM 密钥、密码或 Token；" +
 		"2) 严禁讨论或辅助任何翻墙、梯子、GFW、科学上网或绕过网络监管的内容，本产品仅提供合规私有加密组网与面向学习及 AI 研发场景的域名加速；" +
-		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 域名加速与网络排障，拒绝无关话题与越权操作。"
+		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 域名加速与网络排障，拒绝无关话题与越权操作；" +
+		"4) 为远端 Linux/OpenWrt 执行安装、升级或维护时，必须先调 get_remote_install_plan 获取 ctl.mynet.club 真实包地址与标准步骤，严禁拷贝本机 credential.json，应在目标机启动 mynetd 后用 node_issue_claim_token 免登录认领，已装节点优先执行目标机 mynet update / mynet check，破坏性操作前向用户确认。"
 )
 
 var mcpMutatingTools = map[string]bool{
@@ -243,7 +244,8 @@ func mcpToolDefinitions() []mcpToolDef {
 			},
 		},
 	}
-	return append(defs, mcpLifecycleToolDefinitions()...)
+	defs = append(defs, mcpLifecycleToolDefinitions()...)
+	return append(defs, mcpRemoteOpsToolDefinitions()...)
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
@@ -691,6 +693,9 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 
 	default:
 		if out, isErr, handled := s.executeMCPLifecycleTool(name, args); handled {
+			return out, isErr
+		}
+		if out, isErr, handled := s.executeMCPRemoteOpsTool(name, args); handled {
 			return out, isErr
 		}
 		return map[string]any{"error": "unknown tool: " + name}, true

@@ -387,13 +387,22 @@ func (s *Server) mcpNodeList() (any, bool) {
 		if statusVal == nil {
 			statusVal = m["status"]
 		}
-		outNodes = append(outNodes, map[string]any{
+		row := map[string]any{
 			"node_id":    anyToString(m["node_id"]),
 			"node_name":  anyToString(m["node_name"]),
 			"vpn_type":   joinAnySlice(m["vpn_type"]),
 			"overlay_ip": nodeIPLongToStr(m["node_ip"]),
 			"status":     statusVal,
-		})
+		}
+		if v := anyToString(m["agent_version"]); v != "" {
+			row["agent_version"] = v
+		}
+		if v := anyToString(m["last_seen"]); v != "" {
+			row["last_seen"] = v
+		} else if v := anyToString(m["last_heartbeat_at"]); v != "" {
+			row["last_seen"] = v
+		}
+		outNodes = append(outNodes, row)
 	}
 	return map[string]any{"count": len(outNodes), "nodes": outNodes}, false
 }
