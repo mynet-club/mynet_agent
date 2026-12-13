@@ -105,6 +105,9 @@ func (s *Server) registerWizardRoutes() {
 	s.mux.HandleFunc("/api/v1/wizard/login", s.handleWizardLogin)
 	s.mux.HandleFunc("/api/v1/wizard/logout", s.handleWizardLogout)
 	s.mux.HandleFunc("/api/v1/wizard/state", s.handleWizardState)
+	s.mux.HandleFunc("/api/v1/wizard/resolve-machine", s.handleWizardResolveMachine)
+	s.mux.HandleFunc("/api/v1/wizard/bind-machine", s.withConfigMutation(s.handleWizardBindMachine))
+	s.mux.HandleFunc("/api/v1/wizard/auto-create", s.withConfigMutation(s.handleWizardAutoCreate))
 	// P1 状态机：六态 + 一言之 + 按钮面。与 wizard/state 分开是刻意的 ——
 	// wizard/state 回答「向导走到哪」，node-status 回答「这台机器的节点能不能用」。
 	s.mux.HandleFunc("/api/v1/node-status", s.handleNodeStatus)
@@ -263,7 +266,7 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 		AuthExpiresAt:     expiryFromSecs(env.Data.AuthTokenExpiresIn),
 		RefreshExpiresAt:  expiryFromSecs(env.Data.RefreshExpiresIn),
 		TenantID:          anyToStrSafe(env.Data.TenantID),
-		MachineID:         machineName(),
+		MachineID:         s.machineID(),
 		DeviceFingerprint: s.fingerprint(),
 		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
 	}

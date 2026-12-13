@@ -1,0 +1,99 @@
+package localapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func setupWizardMachineTestServer(t *testing.T, relay func(ctx context.Context, method, path string, body []byte) ([]byte, int, error)) *Server {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("MYNET_HOME", tmp)
+	confDir := filepath.Join(tmp, "conf")
+	if err := os.MkdirAll(confDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credJSON := `{"user_id":"1001","user_email":"dev@mynet.club","token":"1|secret-token-for-test","tenant_id":"9001"}`
+	if err := os.WriteFile(filepath.Join(confDir, "credential.json"), []byte(credJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewServer(Config{Listen: "127.0.0.1:0"})
+	s.MachineID = func() string { return "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+	s.DeviceFingerprint = func() string { return "fp-test-1234" }
+	s.Relay = relay
+	return s
+}
+
+func TestWizardResolveMachineForwardsAndEnrichesMetadata(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]any
+	s := setupWizardMachineTestServer(t, func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
+		gotPath = method + " " + path
+		_ = json.Unmarshal(body, &gotBody)
+		return []byte(`{"success":true,"data":{"resolution":"new_machine","matched":false,"candidates":{"unbound_precreated":[],"bound_devices":[]}}}`), 200, nil
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/wizard/resolve-machine", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotPath != "POST /api/v1/nodes/resolve-machine" {
+		t.Fatalf("unexpected relay path: %s", gotPath)
+	}
+	if gotBody["machine_id"] != "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("unexpected machine_id sent: %#v", gotBody["machine_id"])
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := resp["data"].(map[string]any)
+	if data["tenant_id"] != "9001" {
+		t.Fatalf("expected tenant_id=9001, got %#v", data["tenant_id"])
+	}
+	if data["machine_id"] != "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("expected machine_id echoed in data, got %#v", data["machine_id"])
+	}
+}
+
+func TestWizardBindMachineAndAutoCreate(t *testing.T) {
+	var calls []string
+	s := setupWizardMachineTestServer(t, func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
+		calls = append(calls, method+" "+path)
+		if strings.HasSuffix(path, "/bind-machine") {
+			return []byte(`{"success":true,"data":{"migrated":true,"node":{"node_id":6033913161170581}}}`), 200, nil
+		}
+		return []byte(`{"success":true,"data":{"created":true,"ip_pool_created":true,"node":{"node_id":6033913161170582,"node_ip":"10.0.0.10"}}}`), 201, nil
+	})
+
+	// 1. bind-machine
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/wizard/bind-machine", strings.NewReader(`{"node_id":"6033913161170581","force":true}`))
+	rec1 := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("bind-machine status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. auto-create
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/wizard/auto-create", strings.NewReader(`{"node_name":"Office-Mac"}`))
+	rec2 := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("auto-create status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	if len(calls) != 2 || calls[0] != "POST /api/v1/nodes/6033913161170581/bind-machine" || calls[1] != "POST /api/v1/nodes/auto-create" {
+		t.Fatalf("unexpected relay calls: %#v", calls)
+	}
+}

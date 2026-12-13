@@ -191,8 +191,9 @@ func runAgent(ctx context.Context) {
 		utcMgr.Stop()
 		_, _ = execMynet([]string{"service", "stop"})
 	})
-	// B2：会话落盘 / 设备指纹经注入，localapi 不 import mynet
+	// B2：会话落盘 / 设备指纹 / 稳定机器码经注入，localapi 不 import mynet
 	api.DeviceFingerprint = creds.DeviceFingerprint
+	api.MachineID = creds.MachineID
 	api.SaveLoginSession = func(sess localapi.LoginSession) error {
 		return creds.SaveCredential(&creds.Credential{
 			UserID:            sess.UserID,
