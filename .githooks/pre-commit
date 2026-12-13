@@ -1,4 +1,38 @@
 #!/bin/sh
-# pre-commit：轻量守护（安全红线 + 文件名），秒级
-# 理由：全量测试放 pre-push，否则拖垮提交体验
-exec sh "$(dirname "$0")/guard.sh"
+# pre-commit：轻量守护（安全红线 + 文件名 + 暂存 Go 文件自动 gofmt），秒级
+# 理由：全量测试放 pre-push，否则拖垮提交体验；gofmt 放 pre-commit 避免推仓时才撞 lint 失败
+sh "$(dirname "$0")/guard.sh" || exit 1
+
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if command -v gofmt >/dev/null 2>&1; then
+  staged_go=$(git diff --cached --name-only --diff-filter=ACMR -- '*.go')
+  if [ -n "$staged_go" ]; then
+    need_manual=""
+    auto_fixed=""
+    old_ifs=$IFS
+    IFS='
+'
+    for f in $staged_go; do
+      [ -f "$f" ] || continue
+      if [ -n "$(gofmt -l "$f")" ]; then
+        if git diff --quiet -- "$f"; then
+          gofmt -w "$f"
+          git add "$f"
+          auto_fixed="${auto_fixed}  ${f}
+"
+        else
+          need_manual="${need_manual}  ${f}
+"
+        fi
+      fi
+    done
+    IFS=$old_ifs
+    if [ -n "$auto_fixed" ]; then
+      printf '✓ pre-commit: 已自动 gofmt 并重新暂存:\n%s' "$auto_fixed"
+    fi
+    if [ -n "$need_manual" ]; then
+      printf '✗ pre-commit: 以下 Go 文件未 gofmt 且存在未暂存改动，请先运行 gofmt -w 后重新 git add:\n%s' "$need_manual" >&2
+      exit 1
+    fi
+  fi
+fi
