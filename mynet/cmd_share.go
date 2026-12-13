@@ -101,9 +101,10 @@ func printShareJSON(v any) {
 //	mynet share config [--path DIR] [--enabled true|false] [--allow-friends true|false] [--share-name NAME]
 //	mynet share serve start|stop [--vip VIP]
 //	mynet share mount --vip VIP [--share NAME] [--user USER] [--pass PASS]
+//	mynet share open
 func cmdShare(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: mynet share status|config|serve|mount ...")
+		fmt.Fprintln(os.Stderr, "用法: mynet share status|config|serve|mount|open ...")
 		return 2
 	}
 	switch args[0] {
@@ -121,6 +122,9 @@ func cmdShare(args []string) int {
 
 	case "mount":
 		return cmdShareMount(args[1:])
+
+	case "open":
+		return cmdShareOpen()
 
 	default:
 		fmt.Fprintf(os.Stderr, "未知 share 子命令: %s\n", args[0])
@@ -431,6 +435,42 @@ func stopPlatformSMB(cfg ShareConfig) {
 	default:
 		_ = exec.Command("pkill", "-f", "smb-mynet.conf").Run()
 	}
+}
+
+func cmdShareOpen() int {
+	cfg := loadShareConfig()
+	if err := os.MkdirAll(cfg.Path, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "创建共享目录失败: %v\n", err)
+		return 1
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		if os.Geteuid() == 0 {
+			if cuBytes, err := exec.Command("stat", "-f%Su", "/dev/console").Output(); err == nil {
+				cu := strings.TrimSpace(string(cuBytes))
+				if cu != "" && cu != "root" {
+					cmd = exec.Command("su", "-", cu, "-c", `open "$1"`, "--", cfg.Path)
+				}
+			}
+		}
+		if cmd == nil {
+			cmd = exec.Command("open", cfg.Path)
+		}
+	case "windows":
+		cmd = exec.Command("explorer", cfg.Path)
+	default:
+		cmd = exec.Command("xdg-open", cfg.Path)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "打开共享目录失败: %v\n", err)
+		return 1
+	}
+	printShareJSON(map[string]any{
+		"opened": true,
+		"path":   cfg.Path,
+	})
+	return 0
 }
 
 func randomShareToken() string {

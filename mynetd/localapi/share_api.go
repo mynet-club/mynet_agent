@@ -28,6 +28,27 @@ func (s *Server) registerShareRoutes() {
 	s.mux.HandleFunc("/api/v1/share/config", s.handleShareConfig)
 	s.mux.HandleFunc("/api/v1/share/serve", s.withConfigMutation(s.handleShareServe))
 	s.mux.HandleFunc("/api/v1/share/mount", s.handleShareMount)
+	s.mux.HandleFunc("/api/v1/share/open", s.handleShareOpen)
+}
+
+func unwrapShareOpsOutput(out any) any {
+	m, ok := out.(map[string]any)
+	if !ok {
+		return out
+	}
+	raw, ok := m["stdout"].(string)
+	if !ok {
+		return out
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return out
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return out
+	}
+	return parsed
 }
 
 func (s *Server) shareConfigPath() string {
@@ -75,7 +96,7 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		if s.Ops != nil {
 			if out, err := s.Ops([]string{"share", "status"}); err == nil && out != nil {
-				writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": out})
+				writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
 				return
 			}
 		}
@@ -111,11 +132,11 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 					"success": false,
 					"message": err.Error(),
-					"data":    out,
+					"data":    unwrapShareOpsOutput(out),
 				})
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": out})
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
 			return
 		}
 		// 仅用于无 Ops 的单测兜底
@@ -193,11 +214,11 @@ func (s *Server) handleShareServe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"success": false,
 			"message": err.Error(),
-			"data":    out,
+			"data":    unwrapShareOpsOutput(out),
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": out})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
 }
 
 func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
@@ -239,11 +260,32 @@ func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"success": false,
 			"message": err.Error(),
-			"data":    out,
+			"data":    unwrapShareOpsOutput(out),
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": out})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
+}
+
+func (s *Server) handleShareOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
+		return
+	}
+	if s.Ops == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "message": "executor unavailable"})
+		return
+	}
+	out, err := s.Ops([]string{"share", "open"})
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"success": false,
+			"message": err.Error(),
+			"data":    unwrapShareOpsOutput(out),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
 }
 
 // safeSharePath 严格限制相对路径落在授权共享根目录内部，阻止 ../ 与符号链接逃逸。
