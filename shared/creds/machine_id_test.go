@@ -44,3 +44,19 @@ func TestNormalizeMachineIDFormat(t *testing.T) {
 		t.Fatalf("unexpected format %q (len=%d)", a, len(a))
 	}
 }
+
+func TestSeparateMachineRetry(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	old := MachineID()
+	first, _, err := PrepareSeparateMachine()
+	if err != nil || first == old || MachineID() != old {
+		t.Fatal("premature switch", err)
+	}
+	second, commit, err := PrepareSeparateMachine()
+	if err != nil || first != second {
+		t.Fatal("retry created another identity", err)
+	}
+	if err = commit(); err != nil || MachineID() != second {
+		t.Fatal("independent identity lost", err)
+	}
+}

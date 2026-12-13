@@ -49,6 +49,12 @@ func (s *Server) handleWizardResolveMachine(w http.ResponseWriter, r *http.Reque
 		"hostname":   machineName(),
 	}
 
+	// Only send the active identity's public half when the local pair exists.
+	if keys, err := s.opsJSON([]string{"config", "keys", "show", "--json"}); err == nil && keys["has_private"] == true && keys["mode"] == "online" {
+		if pub, ok := keys["public_hex"].(string); ok && strings.TrimSpace(pub) != "" {
+			payload["public_key"] = strings.TrimSpace(pub)
+		}
+	}
 	raw, code, err := s.mcpCloudCall(r.Context(), cred, http.MethodPost, "/api/v1/nodes/resolve-machine", payload)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -132,9 +138,10 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var body struct {
-		NodeName    string `json:"node_name"`
-		VpnType     string `json:"vpn_type"`
-		Description string `json:"description"`
+		SeparateFrom string `json:"separate_from"`
+		NodeName     string `json:"node_name"`
+		VpnType      string `json:"vpn_type"`
+		Description  string `json:"description"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
@@ -151,6 +158,19 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	mid := s.machineID()
+	var commit func() error
+	if body.SeparateFrom != "" {
+		if body.SeparateFrom != mid || s.PrepareSeparateMachine == nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": "设备身份已变化，请重新检测"})
+			return
+		}
+		var prepareErr error
+		mid, commit, prepareErr = s.PrepareSeparateMachine()
+		if prepareErr != nil || mid == "" || mid == body.SeparateFrom || commit == nil {
+			writeJSON(w, 500, map[string]any{"success": false, "message": "无法保存独立设备身份"})
+			return
+		}
+	}
 	payload := map[string]any{
 		"machine_id": mid,
 		"node_name":  nodeName,
@@ -169,6 +189,25 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if commit != nil && code >= 200 && code < 300 {
+		var result struct {
+			Success bool
+			Data    struct {
+				Node struct {
+					ID      json.RawMessage `json:"node_id"`
+					Machine string          `json:"machine_id"`
+				}
+			}
+		}
+		if json.Unmarshal(raw, &result) != nil || !result.Success || result.Data.Node.Machine != mid || !reNodeIDDigits.MatchString(strings.Trim(string(result.Data.Node.ID), `"`)) {
+			writeJSON(w, 502, map[string]any{"success": false, "message": "云端未确认独立设备身份，请重试"})
+			return
+		}
+		if commit() != nil {
+			writeJSON(w, 500, map[string]any{"success": false, "message": "本机保存身份失败，请重试"})
+			return
+		}
+	}
 	s.forwardCloudWizardJSON(w, code, raw, cred.TenantID, mid)
 }
 

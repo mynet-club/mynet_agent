@@ -201,6 +201,12 @@ func TestFetchSurfacesPartialManifestFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got, e := FetchProducts(srv.URL, []string{"gnb"}); e != nil || len(got) != 1 {
+		t.Fatalf("unrelated failure blocked GNB: %v %v", got, e)
+	}
+	if _, e := FetchProducts(srv.URL, []string{"mynet_lite"}); e == nil {
+		t.Fatal("requested failure was masked")
+	}
 	all, err := c.fetchAll()
 	if err == nil || !strings.Contains(err.Error(), "mynet_lite") {
 		t.Fatalf("expected error mentioning mynet_lite, got %v", err)

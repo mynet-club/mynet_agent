@@ -23,12 +23,16 @@ type Policy struct {
 	RequireSignature   bool   `json:"require_signature"`        // 默认 true（强制 Ed25519 离线验签）
 }
 
+// Desktop beta packages override these defaults via -ldflags. Explicit policy wins.
+var DefaultChannel = "stable"
+var DefaultMode = "silent"
+
 // DefaultPolicy 返回安全的默认静默升级策略。
 func DefaultPolicy() Policy {
 	return Policy{
 		Enabled:            true,
-		Channel:            "stable",
-		Mode:               "silent",
+		Channel:            DefaultChannel,
+		Mode:               DefaultMode,
 		CheckIntervalHours: 6,
 		MaintenanceWindow:  "",
 		PinnedVersion:      "",

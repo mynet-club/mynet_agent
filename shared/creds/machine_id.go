@@ -32,6 +32,10 @@ func MachineIDPath() string {
 //  4. 仍无则生成随机 v1:<32hex> 并持久化到 $MYNET_HOME/state/machine-id。
 func MachineID() string {
 	statePath := MachineIDPath()
+	// A user-confirmed independent installation must survive hardware re-detection.
+	if id := readRawTrimmedFile(statePath + ".independent"); isNormalizedMachineID(id) {
+		return id
+	}
 
 	// 1. 硬件确定性推导优先（确保重装/清空 MYNET_HOME 后算出完全相同的机器码）
 	if raw := strings.TrimSpace(readHardwareID()); raw != "" {
@@ -114,4 +118,26 @@ func writeMachineIDCache(path, mid string) {
 		return
 	}
 	_ = os.WriteFile(path, []byte(mid+"\n"), 0o600)
+}
+
+// PrepareSeparateMachine is called under the wizard mutation lock. Reuse the
+// pending ID on a lost response, but publish it only after cloud confirmation.
+func PrepareSeparateMachine() (string, func() error, error) {
+	path := MachineIDPath() + ".independent"
+	pending := path + ".pending"
+	id := readRawTrimmedFile(pending)
+	if !isNormalizedMachineID(id) {
+		var b [16]byte
+		if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
+			return "", nil, err
+		}
+		id = MachineIDVersionPrefix + hex.EncodeToString(b[:])
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return "", nil, err
+		}
+		if err := os.WriteFile(pending, []byte(id+"\n"), 0600); err != nil {
+			return "", nil, err
+		}
+	}
+	return id, func() error { return os.Rename(pending, path) }, nil
 }

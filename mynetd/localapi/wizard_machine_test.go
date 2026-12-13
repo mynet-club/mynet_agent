@@ -40,6 +40,12 @@ func TestWizardResolveMachineForwardsAndEnrichesMetadata(t *testing.T) {
 		return []byte(`{"success":true,"data":{"resolution":"new_machine","matched":false,"candidates":{"unbound_precreated":[],"bound_devices":[]}}}`), 200, nil
 	})
 
+	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") != "config keys show --json" {
+			t.Fatal(argv)
+		}
+		return map[string]any{"stdout": `{"mode":"online","has_private":true,"public_hex":"device-public"}`}, nil
+	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/wizard/resolve-machine", strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
 	s.mux.ServeHTTP(rec, req)
@@ -49,6 +55,9 @@ func TestWizardResolveMachineForwardsAndEnrichesMetadata(t *testing.T) {
 	}
 	if gotPath != "POST /api/v1/nodes/resolve-machine" {
 		t.Fatalf("unexpected relay path: %s", gotPath)
+	}
+	if gotBody["public_key"] != "device-public" {
+		t.Fatal("missing active public key")
 	}
 	if gotBody["machine_id"] != "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("unexpected machine_id sent: %#v", gotBody["machine_id"])
@@ -95,5 +104,30 @@ func TestWizardBindMachineAndAutoCreate(t *testing.T) {
 
 	if len(calls) != 2 || calls[0] != "POST /api/v1/nodes/6033913161170581/bind-machine" || calls[1] != "POST /api/v1/nodes/auto-create" {
 		t.Fatalf("unexpected relay calls: %#v", calls)
+	}
+}
+
+func TestSeparateMachineRequiresCloudConfirmation(t *testing.T) {
+	const old = "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const next = "v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	calls, commits := 0, 0
+	s := setupWizardMachineTestServer(t, func(_ context.Context, _, _ string, b []byte) ([]byte, int, error) {
+		calls++
+		var payload map[string]any
+		if json.Unmarshal(b, &payload) != nil || payload["machine_id"] != next {
+			t.Fatal("used original identity")
+		}
+		if calls == 1 {
+			return []byte(`{"success":false}`), 409, nil
+		}
+		return []byte(`{"success":true,"data":{"node":{"node_id":123,"machine_id":"` + next + `"}}}`), 201, nil
+	})
+	s.PrepareSeparateMachine = func() (string, func() error, error) { return next, func() error { commits++; return nil }, nil }
+	for _, code := range []int{409, 201} {
+		rec := httptest.NewRecorder()
+		s.mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/wizard/auto-create", strings.NewReader(`{"node_name":"clone","separate_from":"`+old+`"}`)))
+		if rec.Code != code || commits != calls-1 {
+			t.Fatalf("code=%d commits=%d calls=%d", rec.Code, commits, calls)
+		}
 	}
 }

@@ -184,11 +184,14 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 
 // CheckNow 立即执行一次只读版本检查（不落盘替换）。
 func (m *upgradeManager) CheckNow() (localapi.UpgradeStatusResponse, error) {
+	return m.checkComponent("all")
+}
+func (m *upgradeManager) checkComponent(component string) (localapi.UpgradeStatusResponse, error) {
 	pol, _ := upgrade.LoadPolicy(m.confDir)
 	if m.ops == nil {
 		return m.Status(), fmt.Errorf("executor unavailable")
 	}
-	out, err := m.ops([]string{"update", "--check", "--channel", pol.Channel, "--component", "all"})
+	out, err := m.ops([]string{"update", "--check", "--channel", pol.Channel, "--component", component})
 	if m.recordExecResult("check", out, err) {
 		return m.Status(), nil
 	}

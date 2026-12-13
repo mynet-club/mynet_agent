@@ -168,8 +168,19 @@ func cmdUpdate(args []string) int {
 	if v := os.Getenv("MYNET_APPS_INDEX"); v != "" {
 		index = v
 	}
-	svc := upgrade.NewService(index)
-	all, err := svc.Fetch(index)
+	comps := resolveUpdateComponents(opts.component)
+	products := make([]string, len(comps))
+	for i, comp := range comps {
+		products[i] = comp.ProductName()
+		if comp == upgrade.ComponentMynet {
+			products[i], err = upgrade.InstalledAgentProduct()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "update: Agent variant:", err)
+				return 1
+			}
+		}
+	}
+	all, err := upgrade.FetchProducts(index, products)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "update: 拉索引失败: %v\n", err)
 		return 1
@@ -177,7 +188,6 @@ func cmdUpdate(args []string) int {
 
 	_, nodeID := utils.ActiveNodeInfo()
 	platform := upgrade.HostPlatform()
-	comps := resolveUpdateComponents(opts.component)
 
 	requireSig := pol.RequireSignature && !opts.allowUnsigned
 	if opts.silent {
@@ -191,16 +201,9 @@ func cmdUpdate(args []string) int {
 		statusRec.Components = map[string]string{}
 	}
 
-	for _, comp := range comps {
+	for i, comp := range comps {
 		curVer := currentComponentVersion(comp, statusRec.Components)
-		product := ""
-		if comp == upgrade.ComponentMynet {
-			product, err = upgrade.InstalledAgentProduct()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "update: Agent variant:", err)
-				return 1
-			}
-		}
+		product := products[i]
 		cand, reason := upgrade.SelectCandidate(all, upgrade.CandidateRequest{
 			Component:      comp,
 			Product:        product,

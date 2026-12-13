@@ -36,13 +36,14 @@ type Config struct {
 }
 
 type Server struct {
-	cfg            Config
-	mu             sync.Mutex
-	configMutation sync.Mutex
-	tok            string
-	mux            *http.ServeMux
-	ln             net.Listener
-	srv            *http.Server
+	UpgradeCheckAgent func() (UpgradeStatusResponse, error)
+	cfg               Config
+	mu                sync.Mutex
+	configMutation    sync.Mutex
+	tok               string
+	mux               *http.ServeMux
+	ln                net.Listener
+	srv               *http.Server
 	// Ops 执行器命令分派（mynet <子命令>），由 mynetd 装配注入。
 	Ops func(argv []string) (any, error)
 	// Relay 向导登录等平台调用：经 gateway 打后端。可注入便于测试。
@@ -68,9 +69,10 @@ type Server struct {
 	// 由组合根注入；托盘「退出应用」调用。nil 时端点回 503。
 	DaemonQuit func() error
 	// 会话落盘 / 设备指纹（组合根注入，避免 localapi import mynet —— B2）
-	SaveLoginSession  func(sess LoginSession) error
-	DeviceFingerprint func() string
-	MachineID         func() string
+	SaveLoginSession       func(sess LoginSession) error
+	DeviceFingerprint      func() string
+	MachineID              func() string
+	PrepareSeparateMachine func() (string, func() error, error)
 	// sessions R5-1 多节点并行会话
 	sessions *SessionTable
 	// OnResult E-4：执行结果回调（经 WS 上报）

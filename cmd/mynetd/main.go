@@ -182,6 +182,7 @@ func runAgent(ctx context.Context) {
 	}
 	api.UpgradeStatus = upgradeMgr.Status
 	api.UpgradeCheck = upgradeMgr.CheckNow
+	api.UpgradeCheckAgent = func() (localapi.UpgradeStatusResponse, error) { return upgradeMgr.checkComponent("agent") }
 	api.UpgradeConfigure = upgradeMgr.Configure
 	api.UpgradeRun = upgradeMgr.RunNow
 
@@ -194,6 +195,7 @@ func runAgent(ctx context.Context) {
 	// B2：会话落盘 / 设备指纹 / 稳定机器码经注入，localapi 不 import mynet
 	api.DeviceFingerprint = creds.DeviceFingerprint
 	api.MachineID = creds.MachineID
+	api.PrepareSeparateMachine = creds.PrepareSeparateMachine
 	api.SaveLoginSession = func(sess localapi.LoginSession) error {
 		return creds.SaveCredential(&creds.Credential{
 			UserID:            sess.UserID,

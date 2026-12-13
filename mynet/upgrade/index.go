@@ -155,6 +155,22 @@ func (c *indexClient) getJSON(path string, out any) error {
 
 // fetchAll 按两步协议拉取全部分发件。
 func (c *indexClient) fetchAll() ([]Artifact, error) {
+	return c.fetchProducts(nil)
+}
+
+// FetchProducts restricts both manifest requests and failures to the requested products.
+func FetchProducts(index string, products []string) ([]Artifact, error) {
+	c, err := newIndexClient(index, nil)
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[string]bool)
+	for _, product := range products {
+		wanted[product] = true
+	}
+	return c.fetchProducts(wanted)
+}
+func (c *indexClient) fetchProducts(wanted map[string]bool) ([]Artifact, error) {
 	var idx appsIndex
 	if err := c.getJSON("/d/apps.json", &idx); err != nil {
 		return nil, fmt.Errorf("拉 apps.json: %w", err)
@@ -162,7 +178,9 @@ func (c *indexClient) fetchAll() ([]Artifact, error) {
 
 	keys := make([]string, 0, len(idx.Products))
 	for k := range idx.Products {
-		keys = append(keys, k)
+		if wanted == nil || wanted[k] {
+			keys = append(keys, k)
+		}
 	}
 	// 稳定顺序，便于测试与排障
 	sortStrings(keys)

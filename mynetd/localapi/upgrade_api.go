@@ -65,11 +65,15 @@ func (s *Server) handleUpgradeCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "method not allowed"})
 		return
 	}
-	if s.UpgradeCheck == nil {
+	check := s.UpgradeCheck
+	if r.URL.Query().Get("component") == "agent" {
+		check = s.UpgradeCheckAgent
+	}
+	if check == nil {
 		writeJSON(w, http.StatusNotImplemented, map[string]any{"success": false, "error": "upgrade check not configured"})
 		return
 	}
-	res, err := s.UpgradeCheck()
+	res, err := check()
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "error": err.Error(), "data": res})
 		return
