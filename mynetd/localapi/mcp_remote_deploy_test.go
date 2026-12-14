@@ -2,6 +2,8 @@ package localapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -194,5 +196,48 @@ func TestMCPRemoteDeployNodeNeedsInputAndNodeNameValidation(t *testing.T) {
 	})
 	if !isErr {
 		t.Fatalf("expected unsafe node_name to be rejected")
+	}
+}
+
+func TestDownloadAndVerifyArtifactAndZeroCurlRemoteScript(t *testing.T) {
+	payload := []byte("fake-mynet-agent-tar-gz-content")
+	sum := sha256.Sum256(payload)
+	goodSHA := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	prevClient := mcpCTLHTTPClient
+	mcpCTLHTTPClient = srv.Client()
+	defer func() { mcpCTLHTTPClient = prevClient }()
+
+	got, err := downloadAndVerifyArtifact(context.Background(), remoteInstallArtifact{
+		URL:    srv.URL + "/pkg.tar.gz",
+		File:   "pkg.tar.gz",
+		SHA256: goodSHA,
+	})
+	if err != nil {
+		t.Fatalf("expected valid sha256 download to succeed, got %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("payload mismatch")
+	}
+
+	if _, err := downloadAndVerifyArtifact(context.Background(), remoteInstallArtifact{
+		URL:    srv.URL + "/pkg.tar.gz",
+		File:   "pkg.tar.gz",
+		SHA256: strings.Repeat("0", 64),
+	}); err == nil {
+		t.Fatalf("expected mismatched sha256 to fail")
+	}
+
+	script := buildRemoteLinuxInstallScript("pkg.tar.gz", goodSHA, "wss://gw.mynet.club/v1/node/connect")
+	if strings.Contains(script, "curl ") {
+		t.Fatalf("remote install script must not curl from external internet, got:\n%s", script)
+	}
+	if !strings.Contains(script, "sha256sum -c -") {
+		t.Fatalf("remote install script must re-verify sha256sum, got:\n%s", script)
 	}
 }

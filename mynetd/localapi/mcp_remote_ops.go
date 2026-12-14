@@ -10,12 +10,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	defaultMCPCTLBaseURL = "https://ctl.mynet.club"
-	mcpCTLTimeout        = 15 * time.Second
+	mcpCTLTimeout        = 30 * time.Second
 	mcpCTLMaxBytes       = 4 << 20
 )
 
@@ -35,8 +36,9 @@ type ctlAppsIndex struct {
 type ctlProductManifest struct {
 	LatestStable string `json:"latest_stable"`
 	Versions     map[string]struct {
-		Channel   string `json:"channel"`
-		Paused    bool   `json:"paused"`
+		Channel   string            `json:"channel"`
+		Paused    bool              `json:"paused"`
+		Checksums map[string]string `json:"checksums"`
 		Artifacts []struct {
 			OS        string `json:"os"`
 			Arch      string `json:"arch"`
@@ -211,31 +213,58 @@ func fetchRemoteArtifacts(ctx context.Context, ctlBase string, products []string
 		hc = &http.Client{Timeout: mcpCTLTimeout}
 	}
 
-	var idx ctlAppsIndex
-	if err := fetchCTLJSON(ctx, hc, ctlBase+"/d/apps.json", &idx); err != nil {
-		return nil, []string{"拉取 ctl apps.json 失败: " + err.Error()}
+	type slot struct {
+		art     remoteInstallArtifact
+		ok      bool
+		warning string
 	}
+	slots := make([]slot, len(products))
+	var wg sync.WaitGroup
+	for idx, rawProd := range products {
+		prod := strings.TrimSpace(rawProd)
+		if prod == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, p string) {
+			defer wg.Done()
+			// 直接并发拉取 /d/<prod>/manifest.json，省去 /d/apps.json 慢查询并自带一次重试。
+			manifestURL := ctlBase + "/d/" + p + "/manifest.json"
+			var m ctlProductManifest
+			var err error
+			for attempt := 0; attempt < 2; attempt++ {
+				err = fetchCTLJSON(ctx, hc, manifestURL, &m)
+				if err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(800 * time.Millisecond):
+				}
+			}
+			if err != nil {
+				slots[i].warning = fmt.Sprintf("拉取 %s manifest 失败: %v", p, err)
+				return
+			}
+			if art, ok := pickBestRemoteArtifact(p, &m, targetOS, arch, channel); ok {
+				slots[i].art = art
+				slots[i].ok = true
+			} else {
+				slots[i].warning = fmt.Sprintf("%s 在 %s 渠道下未找到 %s/%s 产物", p, channel, targetOS, arch)
+			}
+		}(idx, prod)
+	}
+	wg.Wait()
 
 	var out []remoteInstallArtifact
 	var warnings []string
-	for _, prod := range products {
-		meta, ok := idx.Products[prod]
-		if !ok || strings.TrimSpace(meta.ManifestURL) == "" {
-			continue
+	for _, s := range slots {
+		if s.ok {
+			out = append(out, s.art)
 		}
-		manifestURL := strings.TrimSpace(meta.ManifestURL)
-		if !strings.HasPrefix(manifestURL, "http://") && !strings.HasPrefix(manifestURL, "https://") {
-			manifestURL = ctlBase + manifestURL
-		}
-		var m ctlProductManifest
-		if err := fetchCTLJSON(ctx, hc, manifestURL, &m); err != nil {
-			warnings = append(warnings, fmt.Sprintf("拉取 %s manifest 失败: %v", prod, err))
-			continue
-		}
-		if art, ok := pickBestRemoteArtifact(prod, &m, targetOS, arch, channel); ok {
-			out = append(out, art)
-		} else {
-			warnings = append(warnings, fmt.Sprintf("%s 在 %s 渠道下未找到 %s/%s 产物", prod, channel, targetOS, arch))
+		if s.warning != "" {
+			warnings = append(warnings, s.warning)
 		}
 	}
 	return out, warnings
@@ -318,6 +347,10 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 				if strings.TrimSpace(a.URL) == "" {
 					continue
 				}
+				sha := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a.SHA256)), "sha256:")
+				if sha == "" && mv.Checksums != nil {
+					sha = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(mv.Checksums[a.File])), "sha256:")
+				}
 				return remoteInstallArtifact{
 					Product: prod,
 					Version: v,
@@ -325,7 +358,7 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 					Arch:    aArch,
 					File:    a.File,
 					URL:     a.URL,
-					SHA256:  strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a.SHA256)), "sha256:"),
+					SHA256:  sha,
 					Signed:  strings.TrimSpace(a.Signature) != "",
 				}, true
 			}

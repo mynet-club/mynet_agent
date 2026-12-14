@@ -81,14 +81,26 @@ func applyLocalExecUser(cmd *exec.Cmd, explicit string) (string, error) {
 			Groups: groups,
 		},
 	}
-	env := make([]string, 0, len(os.Environ())+3)
+	env := make([]string, 0, len(os.Environ())+4)
+	hasAuthSock := false
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "USER=") || strings.HasPrefix(kv, "LOGNAME=") {
 			continue
 		}
+		if strings.HasPrefix(kv, "SSH_AUTH_SOCK=") && len(kv) > len("SSH_AUTH_SOCK=") {
+			hasAuthSock = true
+		}
 		env = append(env, kv)
 	}
 	env = append(env, "HOME="+u.HomeDir, "USER="+u.Username, "LOGNAME="+u.Username)
+	// macOS LaunchDaemon 以 root 运行时没有用户态 SSH_AUTH_SOCK，从控制台用户的 launchd 会话取回以支持 Keychain/ssh-agent 密钥。
+	if !hasAuthSock && runtime.GOOS == "darwin" {
+		if out, err := exec.Command("/bin/launchctl", "asuser", u.Uid, "/bin/launchctl", "getenv", "SSH_AUTH_SOCK").Output(); err == nil {
+			if sock := strings.TrimSpace(string(out)); sock != "" {
+				env = append(env, "SSH_AUTH_SOCK="+sock)
+			}
+		}
+	}
 	cmd.Env = env
 	if u.HomeDir != "" {
 		cmd.Dir = u.HomeDir

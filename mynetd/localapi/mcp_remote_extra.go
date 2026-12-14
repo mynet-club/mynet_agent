@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path"
 	"strings"
 	"time"
 )
@@ -135,12 +136,18 @@ echo "IPTABLES=$(command -v iptables >/dev/null 2>&1 && echo yes || echo no)" # 
 echo "DNSMASQ=$(command -v dnsmasq >/dev/null 2>&1 && echo yes || echo no)"
 echo "IP_FORWARD=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)"
 echo "DEFAULT_GW=$(ip -4 route show default 2>/dev/null | head -n 1 || echo none)"
+echo "GW_REACHABLE=$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' https://gw.mynet.club/ 2>/dev/null | grep -qv '^000$' && echo ok || echo unreachable)"
+echo "GWMN_REACHABLE=$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' https://gwmn.dsplat.com/ 2>/dev/null | grep -qv '^000$' && echo ok || echo unreachable)"
 echo "EXISTING_MYNET=$([ -x /opt/mynet/bin/mynet ] && /opt/mynet/bin/mynet version 2>/dev/null | head -n 1 || echo none)"
 `
 	ctx, cancel := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
 	defer cancel()
 	out, err := execFn(ctx, transport, target, port, localUser, "", script)
 	if err != nil {
+		detail := strings.TrimSpace(truncateOutput(out, 400))
+		if detail != "" {
+			return nil, fmt.Errorf("%w（%s）", err, detail)
+		}
 		return nil, err
 	}
 	return parseKeyValueLines(out), nil
@@ -222,6 +229,21 @@ func (s *Server) mcpRemoteSetGatewayDNS(args map[string]any) (any, bool) {
 	if !reSafeRemoteTarget.MatchString(target) {
 		return map[string]any{"error": "target 格式非法"}, true
 	}
+	if transport == "ssh" && validateSSHTarget(target) != nil {
+		return map[string]any{
+			"needs_input": true,
+			"message":     "SSH 连接必须明确登录账号与 IP/主机名（例如 arthur@192.168.0.16），请先补充完整后再探测登录。",
+			"questions": []remoteDeployQuestion{
+				{
+					Field:          "target",
+					Prompt:         "请输入完整的 SSH 登录账号与 IP/主机名（例如 arthur@192.168.0.16）",
+					InputType:      "text",
+					Required:       true,
+					ValidationHint: "格式：账号@IP 或 账号@主机名（严禁空格、注入字符或密码/私钥）",
+				},
+			},
+		}, false
+	}
 	if targetOS == "" {
 		targetOS = "auto"
 	}
@@ -272,7 +294,6 @@ func (s *Server) mcpRemoteSetGatewayDNS(args map[string]any) (any, bool) {
 		}
 		resp := map[string]any{
 			"dry_run":    true,
-			"message":    "只读检查已完成，请核对目标主机现状后点击「确认执行」以修改默认网关与 DNS（修改前会自动备份原配置）。",
 			"transport":  transport,
 			"target":     target,
 			"local_user": localUser,
@@ -280,11 +301,19 @@ func (s *Server) mcpRemoteSetGatewayDNS(args map[string]any) (any, bool) {
 			"gateway_ip": gatewayIP,
 			"dns_ip":     dnsIP,
 		}
-		if len(preflight) > 0 {
-			resp["preflight"] = preflight
-		}
 		if probeWarn != "" {
+			resp["preflight_ok"] = false
 			resp["preflight_warning"] = probeWarn
+			resp["message"] = "只读机器检查未通过，请先按快捷命令在终端配置 SSH 密钥免密登录，配置完成后再重试（当前不可确认执行）。"
+			if transport == "ssh" {
+				resp["ssh_setup_guide"] = buildSSHKeySetupGuide(target, port, false, fmt.Errorf("%s", probeWarn))
+			}
+		} else {
+			resp["preflight_ok"] = true
+			if len(preflight) > 0 {
+				resp["preflight"] = preflight
+			}
+			resp["message"] = "只读检查已完成，请核对目标主机现状后点击「确认执行」以修改默认网关与 DNS（修改前会自动备份原配置）。"
 		}
 		return resp, false
 	}
@@ -486,6 +515,21 @@ func (s *Server) mcpRemoteDeployOpenWrt(args map[string]any) (any, bool) {
 	if !reSafeRemoteTarget.MatchString(target) {
 		return map[string]any{"error": "target 格式非法"}, true
 	}
+	if validateSSHTarget(target) != nil {
+		return map[string]any{
+			"needs_input": true,
+			"message":     "OpenWrt SSH 连接必须明确登录账号与 IP（例如 root@192.168.0.1），请先补充完整后再探测登录。",
+			"questions": []remoteDeployQuestion{
+				{
+					Field:          "target",
+					Prompt:         "请输入 OpenWrt 路由器的 SSH 登录账号与 IP（例如 root@192.168.0.1）",
+					InputType:      "text",
+					Required:       true,
+					ValidationHint: "格式：账号@IP，通常为 root@路由器IP（严禁密码/私钥）",
+				},
+			},
+		}, false
+	}
 	if channel == "" {
 		channel = "beta"
 	}
@@ -535,7 +579,6 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 		cancel()
 		resp := map[string]any{
 			"dry_run":    true,
-			"message":    "OpenWrt 只读检查已完成，请核对设备信息后点击「确认执行」开始安装与认领。",
 			"transport":  "ssh",
 			"target":     target,
 			"local_user": localUser,
@@ -545,8 +588,18 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 			"node_name":  nodeName,
 		}
 		if perr != nil {
-			resp["preflight_warning"] = "只读探测失败: " + perr.Error()
+			detail := strings.TrimSpace(truncateOutput(pfOut, 400))
+			if detail != "" {
+				resp["preflight_warning"] = fmt.Sprintf("只读探测失败: %v（%s）", perr, detail)
+			} else {
+				resp["preflight_warning"] = "只读探测失败: " + perr.Error()
+			}
+			resp["preflight_ok"] = false
+			resp["message"] = "OpenWrt 只读机器检查未通过，请先按快捷命令在终端配置 SSH 密钥免密登录，配置完成后再重试（当前不可确认执行）。"
+			resp["ssh_setup_guide"] = buildSSHKeySetupGuide(target, port, true, perr)
 		} else {
+			resp["preflight_ok"] = true
+			resp["message"] = "OpenWrt 只读检查已完成，请核对设备信息后点击「确认执行」开始安装与认领。"
 			pf := parseKeyValueLines(pfOut)
 			resp["preflight"] = pf
 			if arch := normalizeRemoteArch(pf["arch"]); arch != "" {
@@ -578,18 +631,36 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 		return map[string]any{"error": fmt.Sprintf("未找到 openwrt/%s (%s) 安装包", arch, channel), "warnings": warnings}, true
 	}
 
+	pushFn := pushRemoteFile
+	if mcpRemotePushOverride != nil {
+		pushFn = mcpRemotePushOverride
+	}
+
 	var b strings.Builder
 	b.WriteString("set -eu\nmkdir -p /tmp/mynet-owrt-install\ncd /tmp/mynet-owrt-install\n")
 	for _, a := range arts {
 		if !reSafeHex64.MatchString(a.SHA256) {
 			return map[string]any{"error": "产物缺少合法 SHA256: " + a.File}, true
 		}
-		fmt.Fprintf(&b, "curl -fsSL %s -o %s\n", shellSingleQuote(a.URL), shellSingleQuote(a.File))
-		fmt.Fprintf(&b, "echo '%s  %s' | sha256sum -c -\n", a.SHA256, a.File)
+		dlCtx, cancelDL := context.WithTimeout(context.Background(), remoteDeployDownloadTimeout)
+		pkgBytes, dlErr := downloadAndVerifyArtifact(dlCtx, a)
+		cancelDL()
+		if dlErr != nil {
+			return map[string]any{"error": fmt.Sprintf("本机下载或校验 OpenWrt 产物 %s 失败: %v", a.File, dlErr)}, true
+		}
+		baseFile := path.Base(a.File)
+		remotePath := path.Join("/tmp/mynet-owrt-install", baseFile)
+		pushCtx, cancelPush := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
+		pushOut, pushErr := pushFn(pushCtx, "ssh", target, port, localUser, pkgBytes, remotePath)
+		cancelPush()
+		if pushErr != nil {
+			return map[string]any{"error": fmt.Sprintf("推送 OpenWrt 产物 %s 到路由器失败: %v", baseFile, pushErr), "output": truncateOutput(pushOut, 1024)}, true
+		}
+		fmt.Fprintf(&b, "echo '%s  %s' | sha256sum -c -\n", a.SHA256, baseFile)
 		if pkgMgr == "apk" {
-			fmt.Fprintf(&b, "apk add --allow-untrusted %s\n", shellSingleQuote(a.File))
+			fmt.Fprintf(&b, "apk add --allow-untrusted %s\n", shellSingleQuote(baseFile))
 		} else {
-			fmt.Fprintf(&b, "opkg install %s\n", shellSingleQuote(a.File))
+			fmt.Fprintf(&b, "opkg install %s\n", shellSingleQuote(baseFile))
 		}
 	}
 	b.WriteString("/etc/init.d/mynetd enable && /etc/init.d/mynetd start\n")
