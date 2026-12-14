@@ -50,7 +50,7 @@ func signUsage() {
   mynet-sign keygen          --out-dir <dir> [--force]
   mynet-sign pubkey          --key <keyfile>
   mynet-sign sign-artifact   --key <keyfile> --product <p> --version <v> --platform <os> --arch <a> --file <path>
-  mynet-sign verify-artifact --pub <pub_or_file> --sig <v1:...> --product <p> --version <v> --platform <os> --arch <a> --file <path>
+  mynet-sign verify-artifact --pub <pub_or_file|@embedded> --sig <v1:...> --product <p> --version <v> --platform <os> --arch <a> --file <path>
   mynet-sign sign-file       --key <keyfile> --file <path>
   mynet-sign verify-file     --pub <pub_or_file> --sig <v1:...> --file <path>`)
 }
@@ -145,7 +145,7 @@ func cliSignArtifact(args []string) error {
 
 func cliVerifyArtifact(args []string) error {
 	fs := flag.NewFlagSet("verify-artifact", flag.ContinueOnError)
-	pubArg := fs.String("pub", "", "公钥 Base64 或公钥文件路径")
+	pubArg := fs.String("pub", "", "公钥 Base64、公钥文件路径或 @embedded（客户端内置受信任公钥）")
 	sig := fs.String("sig", "", "待验签名")
 	product := fs.String("product", "", "产品名")
 	version := fs.String("version", "", "版本号")
@@ -158,15 +158,22 @@ func cliVerifyArtifact(args []string) error {
 	if *pubArg == "" || *sig == "" || *filePath == "" {
 		return fmt.Errorf("需要 --pub、--sig 与 --file")
 	}
-	pubRaw, err := resolvePubKeyArg(*pubArg)
-	if err != nil {
-		return err
+	pubs := TrustedReleasePublicKeys
+	if *pubArg != "@embedded" {
+		pubRaw, err := resolvePubKeyArg(*pubArg)
+		if err != nil {
+			return err
+		}
+		pubs = []string{pubRaw}
+	}
+	if len(pubs) == 0 {
+		return fmt.Errorf("缺少受信任发布公钥")
 	}
 	meta, err := buildSignMetaFromFile(*product, *version, *platform, *arch, *filePath)
 	if err != nil {
 		return err
 	}
-	if err := VerifyArtifactSignature(*sig, meta, []string{pubRaw}); err != nil {
+	if err := VerifyArtifactSignature(*sig, meta, pubs); err != nil {
 		return err
 	}
 	fmt.Println("OK")

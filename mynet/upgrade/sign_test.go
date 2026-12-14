@@ -3,6 +3,8 @@ package upgrade
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -100,5 +102,49 @@ func TestSignAndVerifyFileBytes(t *testing.T) {
 	}
 	if err := VerifyFileBytesSignature(sig, append(data, ' '), []string{pub}); err == nil {
 		t.Fatal("expected error for tampered file bytes")
+	}
+}
+
+func TestVerifyArtifactEmbeddedTrustIsExplicit(t *testing.T) {
+	original := TrustedReleasePublicKeys
+	t.Cleanup(func() { TrustedReleasePublicKeys = original })
+	pub, priv, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), testMeta().Filename)
+	if err := os.WriteFile(file, []byte("test release"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := testMeta()
+	meta, err := buildSignMetaFromFile(m.Product, m.Version, m.Platform, m.Arch, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := SignArtifact(priv, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--file", file, "--product", m.Product, "--version", m.Version, "--platform", m.Platform, "--arch", m.Arch, "--sig", sig}
+	verify := func() error { return cliVerifyArtifact(append(args, "--pub", "@embedded")) }
+	if verify() == nil {
+		t.Fatal("untrusted test signer accepted")
+	}
+	TrustedReleasePublicKeys = nil
+	if verify() == nil {
+		t.Fatal("empty key list accepted")
+	}
+	TrustedReleasePublicKeys = []string{pub}
+	if cliVerifyArtifact(args) == nil {
+		t.Fatal("missing --pub accepted")
+	}
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if verify() == nil {
+		t.Fatal("changed artifact accepted")
 	}
 }
