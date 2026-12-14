@@ -64,7 +64,7 @@ func mcpRemoteOpsToolDefinitions() []mcpToolDef {
 	defs := []mcpToolDef{
 		{
 			Name:        "get_remote_install_plan",
-			Description: "为远端 Linux 或 OpenWrt 节点生成安装、升级或维护方案（只读，不连接 SSH）：实时查询 ctl.mynet.club 返回精确包地址与 SHA256，以及结合本机网关与 node_issue_claim_token 的标准执行步骤。",
+			Description: "为远端 Linux 或 OpenWrt 节点生成安装、升级或维护方案（只读，不连接 SSH）：实时查询官方仓库返回精确包地址与 SHA256，以及结合网关与「签发一次性认领凭证」的标准执行步骤。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

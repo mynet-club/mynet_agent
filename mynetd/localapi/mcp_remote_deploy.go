@@ -3,6 +3,7 @@ package localapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 const (
@@ -19,18 +21,183 @@ const (
 )
 
 // remoteExecFunc 执行远端命令的钩子，单测可注入替身而不调用真实 ssh/orb。
-type remoteExecFunc func(ctx context.Context, transport, target string, port int, stdin string, script string) (string, error)
+type remoteExecFunc func(ctx context.Context, transport, target string, port int, localUser string, stdin string, script string) (string, error)
 
 var mcpRemoteExecOverride remoteExecFunc
 
 var (
 	reSafeRemoteTarget = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$`)
+	reSafeLocalUser    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,31}$`)
+	reSafeNodeName     = regexp.MustCompile(`^[\p{Han}A-Za-z0-9][\p{Han}A-Za-z0-9._-]{2,63}$`)
 	reSafeNodeID       = regexp.MustCompile(`^[0-9]{1,32}$`)
 	reSafeHex64        = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
+type remoteDeployOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+type remoteDeployQuestion struct {
+	Field          string               `json:"field"`
+	Prompt         string               `json:"prompt"`
+	InputType      string               `json:"input_type"` // "select" | "text"
+	Required       bool                 `json:"required"`
+	Default        string               `json:"default,omitempty"`
+	Options        []remoteDeployOption `json:"options,omitempty"`
+	ValidationHint string               `json:"validation_hint,omitempty"`
+}
+
+func validateNodeName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if len([]rune(trimmed)) < 3 || len([]rune(trimmed)) > 64 {
+		return fmt.Errorf("node_name 长度须在 3..64 个字符之间")
+	}
+	if !reSafeNodeName.MatchString(trimmed) {
+		return fmt.Errorf("node_name 含非法字符（仅允许中文、字母、数字及 ._-，且须以中文/字母/数字开头）")
+	}
+	return nil
+}
+
+func buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName string, hasChannel, hasEnableGW bool, existingNodes []remoteDeployOption) []remoteDeployQuestion {
+	var qs []remoteDeployQuestion
+	if transport == "" {
+		qs = append(qs, remoteDeployQuestion{
+			Field:     "transport",
+			Prompt:    "请选择连接目标机的方式",
+			InputType: "select",
+			Required:  true,
+			Default:   "ssh",
+			Options: []remoteDeployOption{
+				{Value: "ssh", Label: "SSH 远程主机（如 arthur@192.168.0.16）"},
+				{Value: "orb", Label: "本机 OrbStack Linux 虚拟机"},
+			},
+		})
+	}
+	if target == "" {
+		hint := "仅允许字母、数字及 ._@:-（严禁空格、分号、引号、管道符或密码/私钥）"
+		if transport == "orb" {
+			hint = "OrbStack 虚拟机名称（仅允许字母、数字及 ._-）"
+		}
+		qs = append(qs, remoteDeployQuestion{
+			Field:          "target",
+			Prompt:         "请输入目标地址（SSH 格式 user@host 或 OrbStack 虚拟机名）",
+			InputType:      "text",
+			Required:       true,
+			ValidationHint: hint,
+		})
+	}
+	if !hasChannel {
+		qs = append(qs, remoteDeployQuestion{
+			Field:     "channel",
+			Prompt:    "请选择安装包渠道",
+			InputType: "select",
+			Required:  false,
+			Default:   "beta",
+			Options: []remoteDeployOption{
+				{Value: "beta", Label: "Beta（推荐，含最新修复）"},
+				{Value: "stable", Label: "Stable（稳定版）"},
+				{Value: "dev", Label: "Dev（开发测试版）"},
+			},
+		})
+	}
+	if nodeID == "" && nodeName == "" {
+		if len(existingNodes) > 0 {
+			opts := append([]remoteDeployOption{{Value: "", Label: "新建节点（自动创建并认领）"}}, existingNodes...)
+			qs = append(qs, remoteDeployQuestion{
+				Field:     "node_id",
+				Prompt:    "请选择要认领的已有节点（或选「新建节点」）",
+				InputType: "select",
+				Required:  false,
+				Default:   "",
+				Options:   opts,
+			})
+		}
+		qs = append(qs, remoteDeployQuestion{
+			Field:          "node_name",
+			Prompt:         "新建节点名称（若上方已选已有节点可留空）",
+			InputType:      "text",
+			Required:       len(existingNodes) == 0,
+			ValidationHint: "3..64 位，仅允许中文、字母、数字及 ._-",
+		})
+	}
+	if !hasEnableGW {
+		qs = append(qs, remoteDeployQuestion{
+			Field:     "enable_gateway",
+			Prompt:    "是否顺带开启旁路网关模式（安装 nftables、防火墙持久化与转发）？",
+			InputType: "select",
+			Required:  false,
+			Default:   "false",
+			Options: []remoteDeployOption{
+				{Value: "false", Label: "否，仅安装并加入组网"},
+				{Value: "true", Label: "是，同时开启旁路网关模式"},
+			},
+		})
+	}
+	return qs
+}
+
+func (s *Server) listExistingNodeOptions() []remoteDeployOption {
+	raw, isErr := s.mcpNodeList()
+	if isErr {
+		return nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	nodes, ok := m["nodes"].([]map[string]any)
+	if !ok {
+		if anyNodes, ok2 := m["nodes"].([]any); ok2 {
+			var opts []remoteDeployOption
+			for _, item := range anyNodes {
+				nm, ok3 := item.(map[string]any)
+				if !ok3 {
+					continue
+				}
+				id := strings.TrimSpace(anyToString(nm["node_id"]))
+				name := strings.TrimSpace(anyToString(nm["node_name"]))
+				if id == "" {
+					continue
+				}
+				label := name
+				if label == "" {
+					label = id
+				} else {
+					label = fmt.Sprintf("%s (%s)", name, id)
+				}
+				opts = append(opts, remoteDeployOption{Value: id, Label: label})
+				if len(opts) >= 20 {
+					break
+				}
+			}
+			return opts
+		}
+		return nil
+	}
+	var opts []remoteDeployOption
+	for _, nm := range nodes {
+		id := strings.TrimSpace(anyToString(nm["node_id"]))
+		name := strings.TrimSpace(anyToString(nm["node_name"]))
+		if id == "" {
+			continue
+		}
+		label := name
+		if label == "" {
+			label = id
+		} else {
+			label = fmt.Sprintf("%s (%s)", name, id)
+		}
+		opts = append(opts, remoteDeployOption{Value: id, Label: label})
+		if len(opts) >= 20 {
+			break
+		}
+	}
+	return opts
+}
+
 func mcpRemoteDeployToolDefinitions() []mcpToolDef {
-	return []mcpToolDef{
+	defs := []mcpToolDef{
 		{
 			Name:        "get_gateway_proxy",
 			Description: "读取本机旁路网关代理分流策略（role / region / policy / exits / dirty 状态，只读）。",
@@ -87,6 +254,10 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 						"type":        "integer",
 						"description": "可选：SSH 端口（默认 22）",
 					},
+					"local_user": map[string]any{
+						"type":        "string",
+						"description": "可选：在本机执行 ssh/orb 的非特权用户名（默认读取 MYNET_MCP_USER / SUDO_USER / macOS 当前桌面用户，确保读取该用户的 ~/.ssh 私钥与 ~/.orbstack 配置而非 root）",
+					},
 					"channel": map[string]any{
 						"type":        "string",
 						"enum":        []string{"stable", "beta", "dev"},
@@ -127,6 +298,7 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 			},
 		},
 	}
+	return append(defs, mcpRemoteExtraToolDefinitions()...)
 }
 
 func (s *Server) executeMCPRemoteDeployTool(name string, args map[string]any) (any, bool, bool) {
@@ -141,7 +313,7 @@ func (s *Server) executeMCPRemoteDeployTool(name string, args map[string]any) (a
 		out, isErr := s.mcpRemoteDeployNode(args)
 		return out, isErr, true
 	default:
-		return nil, false, false
+		return s.executeMCPRemoteExtraTool(name, args)
 	}
 }
 
@@ -228,12 +400,31 @@ func (s *Server) mcpSetGatewayProxy(args map[string]any) (any, bool) {
 
 func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	transport := strings.ToLower(strings.TrimSpace(anyToString(args["transport"])))
+	target := strings.TrimSpace(anyToString(args["target"]))
+	nodeID := strings.TrimSpace(anyToString(args["node_id"]))
+	nodeName := strings.TrimSpace(anyToString(args["node_name"]))
+	_, hasChannel := args["channel"]
+	_, hasEnableGW := args["enable_gateway"]
+
+	// 信息不足时返回结构化交互式选项（优先选择项，文本项带安全校验提示），不直接报错或盲猜。
+	if transport == "" || target == "" || (nodeID == "" && nodeName == "") {
+		var existingNodes []remoteDeployOption
+		if nodeID == "" && nodeName == "" {
+			existingNodes = s.listExistingNodeOptions()
+		}
+		qs := buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName, hasChannel, hasEnableGW, existingNodes)
+		return map[string]any{
+			"needs_input": true,
+			"message":     "远程安装参数不完整，请按下方选项补充信息（严禁提供 SSH 密码或私钥）。",
+			"questions":   qs,
+		}, false
+	}
+
 	if transport != "ssh" && transport != "orb" {
 		return map[string]any{"error": "transport 仅支持 ssh 或 orb"}, true
 	}
-	target := strings.TrimSpace(anyToString(args["target"]))
 	if !reSafeRemoteTarget.MatchString(target) {
-		return map[string]any{"error": "target 格式非法（仅允许字母、数字及 ._@:-）"}, true
+		return map[string]any{"error": "target 格式非法（仅允许字母、数字及 ._@:-，严禁空格或命令注入字符）"}, true
 	}
 	port := 22
 	if rawPort, ok := args["port"]; ok {
@@ -247,6 +438,10 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	if port < 1 || port > 65535 {
 		return map[string]any{"error": "port 必须在 1..65535 之间"}, true
 	}
+	localUser, err := resolveLocalExecUser(anyToString(args["local_user"]))
+	if err != nil {
+		return map[string]any{"error": err.Error()}, true
+	}
 	channel := strings.ToLower(strings.TrimSpace(anyToString(args["channel"])))
 	if channel == "" {
 		channel = "stable"
@@ -255,16 +450,13 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 		return map[string]any{"error": "channel 仅支持 stable、beta 或 dev"}, true
 	}
 
-	nodeID := strings.TrimSpace(anyToString(args["node_id"]))
-	nodeName := strings.TrimSpace(anyToString(args["node_name"]))
-	if nodeID == "" && nodeName == "" {
-		return map[string]any{"error": "node_id 与 node_name 至少填写一项"}, true
-	}
 	if nodeID != "" && !reSafeNodeID.MatchString(nodeID) {
 		return map[string]any{"error": "node_id 必须为纯数字"}, true
 	}
-	if nodeID == "" && len([]rune(nodeName)) < 3 {
-		return map[string]any{"error": "node_name 至少 3 个字符"}, true
+	if nodeID == "" {
+		if nerr := validateNodeName(nodeName); nerr != nil {
+			return map[string]any{"error": nerr.Error()}, true
+		}
 	}
 
 	enableGateway, _ := args["enable_gateway"].(bool)
@@ -292,13 +484,20 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 		gw = "wss://gw.mynet.club/v1/node/connect"
 	}
 
+	execFn := runRemoteShell
+	if mcpRemoteExecOverride != nil {
+		execFn = mcpRemoteExecOverride
+	}
+
 	confirm, _ := args["confirm"].(bool)
 	if !confirm {
-		return map[string]any{
+		// 开始动手前先做只读机器检查，把真实检查结果放进确认预览，避免盲装。
+		resp := map[string]any{
 			"dry_run":        true,
-			"message":        "预览模式：请传入 confirm=true 以通过 MCP 在目标机执行下载、安装、免登录认领与旁路网关配置",
+			"message":        "只读检查已完成，请核对目标机现状后点击「确认执行」以开始远程安装与配置。",
 			"transport":      transport,
 			"target":         target,
+			"local_user":     localUser,
 			"channel":        channel,
 			"gateway":        gw,
 			"node_id":        nodeID,
@@ -307,19 +506,20 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 			"exit_node_id":   exitNodeID,
 			"region":         region,
 			"policy":         policyMode,
-		}, false
-	}
-
-	execFn := runRemoteShell
-	if mcpRemoteExecOverride != nil {
-		execFn = mcpRemoteExecOverride
+		}
+		if pf, perr := s.probeLinuxPreflight(execFn, transport, target, port, localUser); perr != nil {
+			resp["preflight_warning"] = "只读探测未完成: " + perr.Error()
+		} else {
+			resp["preflight"] = pf
+		}
+		return resp, false
 	}
 
 	steps := make([]map[string]any, 0, 7)
 
 	// 1. 探测目标机系统与架构
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
-	probeOut, err := execFn(probeCtx, transport, target, port, "", "uname -s && uname -m && command -v systemctl >/dev/null 2>&1 && echo systemd || echo non-systemd")
+	probeOut, err := execFn(probeCtx, transport, target, port, localUser, "", "uname -s && uname -m && command -v systemctl >/dev/null 2>&1 && echo systemd || echo non-systemd")
 	cancelProbe()
 	if err != nil {
 		return map[string]any{"error": "远端前置探测失败: " + err.Error(), "output": truncateOutput(probeOut, 1024)}, true
@@ -365,7 +565,7 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	// 3. 在目标机下载、核验 SHA256、解压并执行 install.sh
 	installScript := buildRemoteLinuxInstallScript(agentArt.URL, agentArt.File, agentArt.SHA256, gw)
 	instCtx, cancelInst := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-	instOut, err := execFn(instCtx, transport, target, port, "", installScript)
+	instOut, err := execFn(instCtx, transport, target, port, localUser, "", installScript)
 	cancelInst()
 	if err != nil {
 		return map[string]any{
@@ -413,7 +613,7 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	}
 
 	// 5. 通过 stdin 将一次性 token 安全传入目标机执行免登录认领、重启 mynetd、启动隧道与应用路由
-	claimScript := `set -euo pipefail
+	claimScript := `set -eu
 IFS= read -r CLAIM_TOK
 test -n "$CLAIM_TOK"
 MYNET_HOME=/opt/mynet /opt/mynet/bin/mynet node claim --token "$CLAIM_TOK"
@@ -425,7 +625,7 @@ sleep 2
 MYNET_HOME=/opt/mynet /opt/mynet/bin/mynet apply --active --auto || true
 `
 	claimCtx, cancelClaim := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-	claimOut, err := execFn(claimCtx, transport, target, port, claimToken+"\n", claimScript)
+	claimOut, err := execFn(claimCtx, transport, target, port, localUser, claimToken+"\n", claimScript)
 	cancelClaim()
 	if err != nil {
 		return map[string]any{
@@ -440,7 +640,7 @@ MYNET_HOME=/opt/mynet /opt/mynet/bin/mynet apply --active --auto || true
 	if enableGateway {
 		gwScript := buildRemoteGatewaySetupScript(exitNodeID, region, policyMode)
 		gwCtx, cancelGW := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-		gwOut, err := execFn(gwCtx, transport, target, port, "", gwScript)
+		gwOut, err := execFn(gwCtx, transport, target, port, localUser, "", gwScript)
 		cancelGW()
 		if err != nil {
 			return map[string]any{
@@ -471,7 +671,7 @@ echo "TABLE_200=$(ip route show table 200 2>/dev/null | head -n 1)"
 echo "FW_RULE=$(ip rule show 2>/dev/null | grep '0xc8' | head -n 1)"
 `
 	verCtx, cancelVer := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
-	verOut, _ := execFn(verCtx, transport, target, port, "", verifyScript)
+	verOut, _ := execFn(verCtx, transport, target, port, localUser, "", verifyScript)
 	cancelVer()
 	verifyMap := parseKeyValueLines(verOut)
 	steps = append(steps, map[string]any{"step": "verify", "status": verifyMap})
@@ -494,7 +694,7 @@ echo "FW_RULE=$(ip rule show 2>/dev/null | grep '0xc8' | head -n 1)"
 }
 
 func buildRemoteLinuxInstallScript(url, file, sha256Hex, gw string) string {
-	return fmt.Sprintf(`set -euo pipefail
+	return fmt.Sprintf(`set -eu
 mkdir -p /tmp/mynet-mcp-install
 cd /tmp/mynet-mcp-install
 rm -rf pkg && mkdir -p pkg
@@ -518,7 +718,7 @@ fi
 
 func buildRemoteGatewaySetupScript(exitNodeID, region, policyMode string) string {
 	var b strings.Builder
-	b.WriteString(`set -euo pipefail
+	b.WriteString(`set -eu
 if ! command -v nft >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -560,22 +760,38 @@ MYNET_HOME=/opt/mynet /opt/mynet/bin/mynet firewall sync
 	return b.String()
 }
 
-func runRemoteShell(ctx context.Context, transport, target string, port int, stdin string, script string) (string, error) {
+func runRemoteShell(ctx context.Context, transport, target string, port int, localUser string, stdin string, script string) (string, error) {
 	var cmd *exec.Cmd
 	switch transport {
 	case "orb":
 		cmd = exec.CommandContext(ctx, "orb", "-m", target, "-u", "root", "bash", "-c", script)
 	case "ssh":
+		quotedScript := shellSingleQuote(script)
+		wrapped := `if [ "$(id -u)" -eq 0 ]; then exec sh -c ` + quotedScript + `; else exec sudo -n sh -c ` + quotedScript + `; fi`
 		args := []string{
 			"-o", "BatchMode=yes",
 			"-o", "ConnectTimeout=15",
 			"-p", strconv.Itoa(port),
 			target,
-			"bash", "-c", shellSingleQuote(script),
+			wrapped,
+		}
+		cmd = exec.CommandContext(ctx, "ssh", args...)
+	case "ssh-win":
+		// Windows OpenSSH 直接调用 PowerShell -EncodedCommand，不经 Linux sh/sudo 包装，且免疫引号注入。
+		encoded := encodePowerShellUTF16LE(script)
+		args := []string{
+			"-o", "BatchMode=yes",
+			"-o", "ConnectTimeout=15",
+			"-p", strconv.Itoa(port),
+			target,
+			"powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
 		}
 		cmd = exec.CommandContext(ctx, "ssh", args...)
 	default:
 		return "", fmt.Errorf("unsupported transport: %s", transport)
+	}
+	if _, err := applyLocalExecUser(cmd, localUser); err != nil {
+		return "", fmt.Errorf("切换本机执行账户失败: %w", err)
 	}
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -589,6 +805,16 @@ func runRemoteShell(ctx context.Context, transport, target string, port int, std
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func encodePowerShellUTF16LE(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	buf := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		buf[2*i] = byte(v)
+		buf[2*i+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(buf)
 }
 
 func nonEmptyLines(s string) []string {

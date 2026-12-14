@@ -99,7 +99,7 @@ func TestMCPRemoteDeployNodeEndToEndMock(t *testing.T) {
 
 	var calls []string
 	var sawTokenInStdin bool
-	mcpRemoteExecOverride = func(ctx context.Context, transport, target string, port int, stdin string, script string) (string, error) {
+	mcpRemoteExecOverride = func(ctx context.Context, transport, target string, port int, localUser string, stdin string, script string) (string, error) {
 		calls = append(calls, transport+":"+target)
 		if strings.Contains(script, "uname -s") {
 			return "Linux\naarch64\nsystemd\n", nil
@@ -149,4 +149,50 @@ func TestMCPRemoteDeployNodeEndToEndMock(t *testing.T) {
 	}
 	_ = calls
 	_ = sawTokenInStdin
+}
+
+func TestResolveLocalExecUser(t *testing.T) {
+	u, err := resolveLocalExecUser("arthur")
+	if err != nil || u != "arthur" {
+		t.Fatalf("expected explicit user arthur, got %q err=%v", u, err)
+	}
+	if _, err := resolveLocalExecUser("arthur;id"); err == nil {
+		t.Fatalf("expected injection local_user to be rejected")
+	}
+	u, err = resolveLocalExecUser("root")
+	if err != nil || u != "" {
+		t.Fatalf("expected root to skip privilege drop (empty), got %q err=%v", u, err)
+	}
+	t.Setenv("MYNET_MCP_USER", "bob")
+	u, err = resolveLocalExecUser("")
+	if err != nil || u != "bob" {
+		t.Fatalf("expected MYNET_MCP_USER bob, got %q err=%v", u, err)
+	}
+}
+
+func TestMCPRemoteDeployNodeNeedsInputAndNodeNameValidation(t *testing.T) {
+	srv := NewServer(Config{})
+
+	out, isErr := srv.mcpRemoteDeployNode(map[string]any{})
+	if isErr {
+		t.Fatalf("expected needs_input response, got error: %v", out)
+	}
+	m, _ := out.(map[string]any)
+	if m["needs_input"] != true {
+		t.Fatalf("expected needs_input=true, got %v", m)
+	}
+	qs, ok := m["questions"].([]remoteDeployQuestion)
+	if !ok || len(qs) < 3 {
+		t.Fatalf("expected interactive questions, got %#v", m["questions"])
+	}
+
+	_, isErr = srv.mcpRemoteDeployNode(map[string]any{
+		"transport": "ssh",
+		"target":    "arthur@192.168.0.16",
+		"node_name": "bad;name",
+		"confirm":   false,
+	})
+	if !isErr {
+		t.Fatalf("expected unsafe node_name to be rejected")
+	}
 }

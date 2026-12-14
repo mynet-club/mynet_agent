@@ -18,11 +18,12 @@ const (
 	mcpMaxBodyBytes       = 1 << 20 // 1 MiB
 	mcpRateLimitPerMin    = 60
 	mcpMutatePerMin       = 20
-	mcpServerInstructions = "MyNet 本机 MCP 服务严格遵循以下安全与合规红线：" +
+	mcpServerInstructions = "MyNet 本机服务严格遵循以下安全与合规红线：" +
 		"1) 严禁读取、索取、输出或外传任何节点私钥、PEM 密钥、密码或 Token；" +
 		"2) 严禁讨论或辅助任何翻墙、梯子、GFW、科学上网或绕过网络监管的内容，本产品仅提供合规私有加密组网与面向学习及 AI 研发场景的域名加速；" +
 		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 域名加速与网络排障，拒绝无关话题与越权操作；" +
-		"4) 为远端 Linux/OpenWrt 执行安装、升级或维护时，必须先调 get_remote_install_plan 获取 ctl.mynet.club 真实包地址与标准步骤，严禁拷贝本机 credential.json，应在目标机启动 mynetd 后用 node_issue_claim_token 免登录认领，已装节点优先执行目标机 mynet update / mynet check，破坏性操作前向用户确认。"
+		"4) 向用户回复时一律使用工具的短中文名（title），不要暴露底层英文函数名；" +
+		"5) 远程安装、设置网关或破坏性变更前必须先收集完整信息并完成只读机器检查，由用户确认后再执行，严禁拷贝本机 credential.json。"
 )
 
 var mcpMutatingTools = map[string]bool{
@@ -39,6 +40,8 @@ var mcpMutatingTools = map[string]bool{
 	"config_use":                true,
 	"set_gateway_proxy":         true,
 	"remote_deploy_node":        true,
+	"remote_set_gateway_dns":    true,
+	"remote_deploy_openwrt":     true,
 }
 
 type mcpRPCRequest struct {
@@ -62,8 +65,44 @@ type mcpRPCError struct {
 
 type mcpToolDef struct {
 	Name        string         `json:"name"`
+	Title       string         `json:"title,omitempty"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// mcpToolShortTitles 为全部工具定义统一短中文名（对外展示与描述组织均使用短中文名，不向用户暴露英文函数名）。
+var mcpToolShortTitles = map[string]string{
+	"get_local_status":                "查看本机状态",
+	"get_local_acceleration_status":   "查看域名加速状态",
+	"set_local_acceleration":          "开关本机域名加速",
+	"get_local_utc_relay_status":      "查看个人加密中转状态",
+	"set_local_utc_relay":             "启停个人加密中转",
+	"get_local_remote_monitor_policy": "查看远程指令策略",
+	"get_local_logs":                  "查看本机运行日志",
+	"run_local_check":                 "运行本机健康检查",
+	"run_local_parity":                "检查对端配置一致性",
+	"run_local_repair":                "执行本机网络修复",
+	"mynet_list_devices":              "查看组网设备列表",
+	"mynet_manage_exit_domains":       "管理自定义分流域名",
+	"mynet_list_share_files":          "浏览共享目录文件",
+	"mynet_read_share_file":           "读取共享目录文件",
+	"mynet_write_share_file":          "写入共享目录文件",
+	"get_upgrade_status":              "查看版本与更新状态",
+	"check_upgrade":                   "检查可用更新",
+	"set_upgrade_config":              "修改自动更新策略",
+	"run_upgrade":                     "执行版本升级",
+	"auth_status":                     "检查云端登录状态",
+	"node_list":                       "查看云端节点列表",
+	"node_create":                     "新建云端节点",
+	"node_issue_claim_token":          "签发一次性认领凭证",
+	"node_claim":                      "认领并绑定节点",
+	"config_use":                      "切换节点配置上下文",
+	"get_remote_install_plan":         "查询远端安装方案",
+	"get_gateway_proxy":               "查看旁路网关分流策略",
+	"set_gateway_proxy":               "配置旁路网关分流策略",
+	"remote_deploy_node":              "远程安装 Linux 节点",
+	"remote_set_gateway_dns":          "远程设置网关与 DNS",
+	"remote_deploy_openwrt":           "远程安装 OpenWrt 路由器",
 }
 
 var mcpRepairActionArgv = map[string][]string{
@@ -252,7 +291,15 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 	}
 	defs = append(defs, mcpLifecycleToolDefinitions()...)
-	return append(defs, mcpRemoteOpsToolDefinitions()...)
+	defs = append(defs, mcpRemoteOpsToolDefinitions()...)
+	for i := range defs {
+		if defs[i].Title == "" {
+			if title, ok := mcpToolShortTitles[defs[i].Name]; ok {
+				defs[i].Title = title
+			}
+		}
+	}
+	return defs
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
