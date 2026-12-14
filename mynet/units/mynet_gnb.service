@@ -40,6 +40,9 @@
 Description=MyNet gnb tunnel (data plane)
 After=network-online.target
 Wants=network-online.target
+# 反复崩溃时别无限快速重启打满日志，但仍要保持最终会重试
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -57,9 +60,6 @@ ExecStart=__MYNET_BIN__ utc driver-run --binary /usr/local/bin/gnb -c __GNB_CONF
 # 数据面不能有单点：gnb 挂了必须自动拉起，否则节点「进程都在、网络没了」
 Restart=always
 RestartSec=3
-# 反复崩溃时别无限快速重启打满日志，但仍要保持最终会重试
-StartLimitIntervalSec=60
-StartLimitBurst=10
 
 KillSignal=SIGTERM
 # gnb 装了 SIGTERM handler（gnb.c:395），会清理 tun 后退出

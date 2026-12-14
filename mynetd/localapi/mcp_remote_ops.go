@@ -61,7 +61,7 @@ type remoteInstallArtifact struct {
 }
 
 func mcpRemoteOpsToolDefinitions() []mcpToolDef {
-	return []mcpToolDef{
+	defs := []mcpToolDef{
 		{
 			Name:        "get_remote_install_plan",
 			Description: "为远端 Linux 或 OpenWrt 节点生成安装、升级或维护方案（只读，不连接 SSH）：实时查询 ctl.mynet.club 返回精确包地址与 SHA256，以及结合本机网关与 node_issue_claim_token 的标准执行步骤。",
@@ -97,14 +97,15 @@ func mcpRemoteOpsToolDefinitions() []mcpToolDef {
 			},
 		},
 	}
+	return append(defs, mcpRemoteDeployToolDefinitions()...)
 }
 
 func (s *Server) executeMCPRemoteOpsTool(name string, args map[string]any) (any, bool, bool) {
-	if name != "get_remote_install_plan" {
-		return nil, false, false
+	if name == "get_remote_install_plan" {
+		out, isErr := s.mcpGetRemoteInstallPlan(args)
+		return out, isErr, true
 	}
-	out, isErr := s.mcpGetRemoteInstallPlan(args)
-	return out, isErr, true
+	return s.executeMCPRemoteDeployTool(name, args)
 }
 
 func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {

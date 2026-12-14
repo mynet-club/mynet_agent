@@ -102,7 +102,9 @@ func cmdCheck(_ []string) int {
 	} else {
 		fmt.Println("· wg 缺失（wireguard 驱动不可用）")
 	}
-	if cmdExists("gnb_ctl") {
+	if cmdExists("gnb_ctl") ||
+		fileExecutable(filepath.Join(home, "bin", "gnb_ctl")) ||
+		fileExecutable(filepath.Join(utils.PlatformDefaultPrefix(), "bin", "gnb_ctl")) {
 		fmt.Println("✓ gnb_ctl")
 	} else {
 		fmt.Println("· gnb_ctl 缺失（gnb 驱动不可用）")

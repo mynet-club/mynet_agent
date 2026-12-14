@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -556,13 +557,18 @@ func rewriteGnbUnitConfRelFiles(home string, unitPaths []string) int {
 	want := gnbConfPath(home)
 	// 覆盖旧形态（${MYNET_HOME}/…）与新形态（绝对路径）
 	re := regexp.MustCompile(`-c (?:\$\{MYNET_HOME\}/[^ \t\n]+|/var/run/mynet/[^ \t\n]+|/[^ \t\n]+/conf/(?:local|online)/[^ \t\n]+|/[^ \t\n]*mynet[^ \t\n]*)`)
+	rePre := regexp.MustCompile(`(ExecStartPre=/bin/sh -c "test -f )(?:\$\{MYNET_HOME\}/[^ \t\n"]+|/var/run/mynet/[^ \t\n"]+|/[^ \t\n"]+/conf/(?:local|online)/[^ \t\n"]+|/[^ \t\n"]*mynet[^ \t\n"]*)(/node\.conf")`)
 	n := 0
+	touchedSystemd := false
 	for _, unitPath := range unitPaths {
 		body, err := os.ReadFile(unitPath)
 		if err != nil {
 			continue
 		}
 		updated := re.ReplaceAllLiteralString(string(body), "-c "+want)
+		updated = rePre.ReplaceAllStringFunc(updated, func(match string) string {
+			return `ExecStartPre=/bin/sh -c "test -f ` + want + `/node.conf"`
+		})
 		if updated == string(body) {
 			continue
 		}
@@ -571,7 +577,13 @@ func rewriteGnbUnitConfRelFiles(home string, unitPaths []string) int {
 			continue
 		}
 		fmt.Println("已归位服务单元 -c 目标:", unitPath, "→", want)
+		if strings.HasPrefix(unitPath, "/etc/systemd/system/") || strings.HasPrefix(unitPath, "/lib/systemd/system/") {
+			touchedSystemd = true
+		}
 		n++
+	}
+	if touchedSystemd && cmdExists("systemctl") {
+		_ = exec.Command("systemctl", "daemon-reload").Run()
 	}
 	return n
 }

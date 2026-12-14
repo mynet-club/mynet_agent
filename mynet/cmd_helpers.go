@@ -29,6 +29,41 @@ func readSystemSnapshot() (*shared.SystemSnapshot, error) {
 	return shared.ReadSnapshot(shared.DefaultSnapshotPath())
 }
 
+// refreshSnapshotIfCapabilitiesChanged 在 Linux 上检测到后装防火墙/解析器（nft/iptables/dnsmasq/smartdns）
+// 但缓存的 system.json 仍记为 false 时，自动重跑一次 detector --force 刷新能力快照。
+func refreshSnapshotIfCapabilitiesChanged(snap *shared.SystemSnapshot) *shared.SystemSnapshot {
+	if snap == nil || snap.OS != "linux" {
+		return snap
+	}
+	stale := (!snap.Capabilities["nft"] && cmdExists("nft")) ||
+		(!snap.Capabilities["iptables"] && cmdExists("iptables")) ||
+		(!snap.Capabilities["dnsmasq"] && cmdExists("dnsmasq")) ||
+		(!snap.Capabilities["smartdns"] && cmdExists("smartdns"))
+	if !stale {
+		return snap
+	}
+	if rc := cmdDetector([]string{"--force"}); rc == 0 {
+		if fresh, err := shared.ReadSnapshot(shared.DefaultSnapshotPath()); err == nil {
+			return fresh
+		}
+	}
+	return snap
+}
+
+func fileExecutable(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode()&0o111 != 0
+}
+
 func collectMetricsBrief() map[string]any {
 	m := &Metrics{CollectedAt: time.Now().UTC()}
 	collectSystemMetrics(m)

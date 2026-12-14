@@ -69,6 +69,7 @@ func proxyApply(dry bool) int {
 		fmt.Fprintf(os.Stderr, "proxy apply: 读 system.json 失败（先跑 mynet detector）: %v\n", err)
 		return 1
 	}
+	snap = refreshSnapshotIfCapabilitiesChanged(snap)
 	env, err := loadBundleEnvelope()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "proxy apply: 读 bundle 失败（先让 mynetd 拉一版）: %v\n", err)

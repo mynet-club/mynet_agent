@@ -37,6 +37,8 @@ var mcpMutatingTools = map[string]bool{
 	"node_issue_claim_token":    true,
 	"node_claim":                true,
 	"config_use":                true,
+	"set_gateway_proxy":         true,
+	"remote_deploy_node":        true,
 }
 
 type mcpRPCRequest struct {

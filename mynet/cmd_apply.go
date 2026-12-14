@@ -99,6 +99,7 @@ func cmdApply(args []string) int {
 			return 1
 		}
 	}
+	snap = refreshSnapshotIfCapabilitiesChanged(snap)
 
 	// --clear：只清**自己装的**隧道路由（dev = 隧道口上的），与 --auto 对称。
 	// 绝不按目的地盲删 —— 见 apply_plan.go 的所有权闸。
