@@ -327,9 +327,10 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 		}
 	}
 
-	// OpenWrt 的 luci/agent 匹配 openwrt；若 gnb/utc 未单独标 openwrt 则允许回退 linux
+	// OpenWrt 的 mynet_agent / gnb / luci 必须严格匹配 openwrt（OpenWrt SDK musl 产物），
+	// 严禁把 Linux glibc 通用包回退塞进 OpenWrt 路由器；仅纯静态 Go 产物 utc 允许回退 linux。
 	tryOS := []string{targetOS}
-	if targetOS == "openwrt" && (prod == "gnb" || prod == "utc") {
+	if targetOS == "openwrt" && prod == "utc" {
 		tryOS = append(tryOS, "linux")
 	}
 

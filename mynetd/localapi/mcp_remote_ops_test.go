@@ -59,6 +59,7 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 					"artifacts": []map[string]any{
 						{"os": "linux", "arch": "amd64", "file": "gnb_linux_amd64_v1.4.6.tar.gz", "url": "https://example.invalid/files/gnb_linux_amd64_v1.4.6.tar.gz"},
 						{"os": "linux", "arch": "arm64", "file": "gnb_linux_arm64_v1.4.6.tar.gz", "url": "https://example.invalid/files/gnb_linux_arm64_v1.4.6.tar.gz"},
+						{"os": "openwrt", "arch": "arm64", "file": "gnb_openwrt_arm64_v1.4.6.tgz", "url": "https://example.invalid/files/gnb_openwrt_arm64_v1.4.6.tgz"},
 					},
 				},
 			},
@@ -135,7 +136,8 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 	})
 	owBody := owRec.Body.String()
 	if !strings.Contains(owBody, "mynet_agent_openwrt_arm64_v0.5.0.ipk") ||
-		!strings.Contains(owBody, "gnb_linux_arm64_v1.4.6.tar.gz") ||
+		!strings.Contains(owBody, "gnb_openwrt_arm64_v1.4.6.tgz") ||
+		strings.Contains(owBody, "gnb_linux_arm64_v1.4.6.tar.gz") ||
 		!strings.Contains(owBody, "luci-app-mynet_0.5.0_all.ipk") ||
 		!strings.Contains(owBody, "apk add") || !strings.Contains(owBody, "/overlay") {
 		t.Fatalf("unexpected openwrt plan: %s", owBody)
