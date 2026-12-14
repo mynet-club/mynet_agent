@@ -34,13 +34,13 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  SDK_VERSION: "24.10.0"
+  SDK_VERSION: "24.10.8"
   SDK_GCC: "13.3.0"
 
 jobs:
   # 腿选择：tag 或 legs=all → 三腿；否则只 amd64（手动验证单腿够，省 2/3 分钟）。
   plan:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, mynet-build]
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
     steps:
@@ -63,7 +63,7 @@ jobs:
 
   ipk:
     needs: plan
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, mynet-build]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -105,17 +105,16 @@ jobs:
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
-      - name: Install deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y build-essential wget zstd file
-
-      - name: Cache OpenWrt SDK
+      - name: Check preinstalled OpenWrt SDK
         id: sdk_cache
-        uses: actions/cache@v4
-        with:
-          path: /opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}
-          key: openwrt-sdk-${{ env.SDK_VERSION }}-${{ matrix.sdk_name }}-gcc${{ env.SDK_GCC }}-v1
+        run: |
+          SDK_DIR="/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}"
+          if [ -d "$SDK_DIR/staging_dir" ]; then
+            echo "Reusing preinstalled SDK at $SDK_DIR"
+            echo "cache-hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Download OpenWrt SDK
         if: steps.sdk_cache.outputs.cache-hit != 'true'
