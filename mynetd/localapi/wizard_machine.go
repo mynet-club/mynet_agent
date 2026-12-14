@@ -87,8 +87,8 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 	}
 
 	var body struct {
-		NodeID any  `json:"node_id"`
-		Force  bool `json:"force"`
+		NodeID       any    `json:"node_id"`
+		SeparateFrom string `json:"separate_from"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
@@ -100,22 +100,25 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	mid := s.machineID()
+	mid, commit, ok := s.prepareDeployment(w, body.SeparateFrom)
+	if !ok {
+		return
+	}
 	payload := map[string]any{
 		"machine_id": mid,
-		"force":      body.Force,
+		"force":      false, // Legacy clients cannot override the online check.
 	}
 
 	raw, code, err := s.mcpCloudCall(r.Context(), cred, http.MethodPost, "/api/v1/nodes/"+nodeID+"/bind-machine", payload)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"success": false,
-			"message": "绑定节点失败: " + redactSecretsString(err.Error()),
+			"message": "部署节点失败: " + redactSecretsString(err.Error()),
 		})
 		return
 	}
 
-	s.forwardCloudWizardJSON(w, code, raw, cred.TenantID, mid)
+	s.finishDeployment(w, code, raw, cred.TenantID, mid, nodeID, commit)
 }
 
 // handleWizardAutoCreate 零干预为本机自动创建节点并绑定机器码（自动分配连续 IP / 自动建连续池）。
@@ -157,19 +160,9 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 		vpnType = "gnb"
 	}
 
-	mid := s.machineID()
-	var commit func() error
-	if body.SeparateFrom != "" {
-		if body.SeparateFrom != mid || s.PrepareSeparateMachine == nil {
-			writeJSON(w, 409, map[string]any{"success": false, "message": "设备身份已变化，请重新检测"})
-			return
-		}
-		var prepareErr error
-		mid, commit, prepareErr = s.PrepareSeparateMachine()
-		if prepareErr != nil || mid == "" || mid == body.SeparateFrom || commit == nil {
-			writeJSON(w, 500, map[string]any{"success": false, "message": "无法保存独立设备身份"})
-			return
-		}
+	mid, commit, ok := s.prepareDeployment(w, body.SeparateFrom)
+	if !ok {
+		return
 	}
 	payload := map[string]any{
 		"machine_id": mid,
@@ -189,6 +182,28 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.finishDeployment(w, code, raw, cred.TenantID, mid, "", commit)
+}
+
+func (s *Server) prepareDeployment(w http.ResponseWriter, separateFrom string) (string, func() error, bool) {
+	mid := s.machineID()
+	var commit func() error
+	if separateFrom != "" {
+		if separateFrom != mid || s.PrepareSeparateMachine == nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": "设备身份已变化，请重新检测"})
+			return "", nil, false
+		}
+		var prepareErr error
+		mid, commit, prepareErr = s.PrepareSeparateMachine()
+		if prepareErr != nil || mid == "" || mid == separateFrom || commit == nil {
+			writeJSON(w, 500, map[string]any{"success": false, "message": "无法保存独立设备身份"})
+			return "", nil, false
+		}
+	}
+	return mid, commit, true
+}
+
+func (s *Server) finishDeployment(w http.ResponseWriter, code int, raw []byte, tenantID, mid, expectedID string, commit func() error) {
 	if commit != nil && code >= 200 && code < 300 {
 		var result struct {
 			Success bool
@@ -199,7 +214,7 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		}
-		if json.Unmarshal(raw, &result) != nil || !result.Success || result.Data.Node.Machine != mid || !reNodeIDDigits.MatchString(strings.Trim(string(result.Data.Node.ID), `"`)) {
+		if json.Unmarshal(raw, &result) != nil || (expectedID != "" && strings.Trim(string(result.Data.Node.ID), `"`) != expectedID) || !result.Success || result.Data.Node.Machine != mid || !reNodeIDDigits.MatchString(strings.Trim(string(result.Data.Node.ID), `"`)) {
 			writeJSON(w, 502, map[string]any{"success": false, "message": "云端未确认独立设备身份，请重试"})
 			return
 		}
@@ -208,7 +223,7 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	s.forwardCloudWizardJSON(w, code, raw, cred.TenantID, mid)
+	s.forwardCloudWizardJSON(w, code, raw, tenantID, mid)
 }
 
 func (s *Server) forwardCloudWizardJSON(w http.ResponseWriter, code int, raw []byte, tenantID, machineID string) {

@@ -131,3 +131,32 @@ func TestSeparateMachineRequiresCloudConfirmation(t *testing.T) {
 		}
 	}
 }
+
+func TestWizardDeploymentConflictCannotBeForced(t *testing.T) {
+	const old = "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const next = "v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	commits := 0
+	status := 409
+	s := setupWizardMachineTestServer(t, func(_ context.Context, _, _ string, body []byte) ([]byte, int, error) {
+		var payload map[string]any
+		if json.Unmarshal(body, &payload) != nil || payload["force"] != false || payload["machine_id"] != next {
+			t.Fatal("unsafe deployment payload")
+		}
+		if status == 409 {
+			return []byte(`{"success":false,"error_code":"NODE_ONLINE_DEPLOYMENT_BLOCKED"}`), 409, nil
+		}
+		return []byte(`{"success":true,"data":{"node":{"node_id":123,"machine_id":"` + next + `"}}}`), 200, nil
+	})
+	s.PrepareSeparateMachine = func() (string, func() error, error) { return next, func() error { commits++; return nil }, nil }
+	for _, tc := range []struct {
+		id            string
+		want, commits int
+	}{{"123", 409, 0}, {"456", 502, 0}, {"123", 200, 1}} {
+		rec := httptest.NewRecorder()
+		s.mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/wizard/bind-machine", strings.NewReader(`{"node_id":"`+tc.id+`","force":true,"separate_from":"`+old+`"}`)))
+		if rec.Code != tc.want || commits != tc.commits {
+			t.Fatalf("unexpected status %d commits %d", rec.Code, commits)
+		}
+		status = 200
+	}
+}
