@@ -12,7 +12,27 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/domain"
 )
 
+// Projection tests must not depend on or change the host firewall.
+func stubProjectionUCI(t *testing.T) {
+	t.Helper()
+	if !builtForOpenWrt {
+		return
+	}
+	dir := t.TempDir()
+	const script = `#!/bin/sh
+case "$*" in
+  "-q delete firewall.mynet_2hop_include"|"commit firewall") exit 0 ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "uci"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func TestApplyFromActiveLocalProjectsGnb(t *testing.T) {
+	stubProjectionUCI(t)
 	root := t.TempDir()
 	t.Setenv("MYNET_HOME", root)
 	t.Setenv("MYNET_RUN_ROOT", t.TempDir()) // 测试无 root，不写 /var/run

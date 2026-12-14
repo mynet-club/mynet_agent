@@ -110,20 +110,45 @@ func syncGnbProxyConfAndReload(env *domain.BundleEnvelope) error {
 	if err != nil {
 		return err
 	}
-	changed, err := syncGnbProxyConfIfChanged(dir, env)
-	if err != nil || !changed {
-		return err
-	}
-	d, err := buildLifecycleDriver(domain.DriverTypeGNB)
+	_, err = syncGnbProxyConfIfChanged(dir, env)
 	if err != nil {
 		return err
 	}
-	st, err := d.Status()
-	if err != nil || !st.Running {
+	return finishProxyReload(dir, func() (bool, error) {
+		d, err := buildLifecycleDriver(domain.DriverTypeGNB)
+		if err != nil {
+			return false, err
+		}
+		st, err := d.Status()
+		return st.Running, err
+	}, func() error {
+		if code := cmdService([]string{"reload", "gnb"}); code != 0 {
+			return fmt.Errorf("gnb reload 失败（exit %d）", code)
+		}
 		return nil
+	})
+}
+
+// The CLI exits between attempts. Keep pending work on disk until reload
+// succeeds or a stopped GNB will pick up the file on its next start.
+func finishProxyReload(dir string, running func() (bool, error), reload func() error) error {
+	pending := filepath.Join(dir, ".proxy-reload-pending")
+	if _, err := os.Stat(pending); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
 	}
-	if code := cmdService([]string{"reload", "gnb"}); code != 0 {
-		return fmt.Errorf("gnb reload 失败（exit %d）", code)
+	on, err := running()
+	if err != nil {
+		return fmt.Errorf("查询 gnb 状态失败: %w", err)
+	}
+	if on {
+		if err := reload(); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(pending); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }
@@ -145,6 +170,12 @@ func syncGnbProxyConfIfChanged(confDir string, env *domain.BundleEnvelope) (bool
 	curPath := filepath.Join(confDir, "proxy.conf")
 	if cur, err := os.ReadFile(curPath); err == nil && string(cur) == want {
 		return false, nil
+	}
+	if err := utils.SafeCreateDir(confDir, 0700); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(filepath.Join(confDir, ".proxy-reload-pending"), nil, 0600); err != nil {
+		return false, err
 	}
 	written, warn, err := ApplyProxyToGnb(confDir, pp, false)
 	if err != nil {

@@ -133,7 +133,7 @@ func TestUTCEnrollGenerateCSRAndInstallBundle(t *testing.T) {
 	hexC := strings.Repeat("c", 64)
 	hexD := strings.Repeat("d", 64)
 
-	st, err := mgr.InstallEnrollBundle(localapi.UTCEnrollInstallRequest{
+	req := localapi.UTCEnrollInstallRequest{
 		CertificatePEM: clientPEM,
 		CAPEM:          caPEM,
 		Trust:          localapi.UTCEnrollTrust{CorePublicKey: hexA},
@@ -147,7 +147,8 @@ func TestUTCEnrollGenerateCSRAndInstallBundle(t *testing.T) {
 			RelayPin:         hexC,
 			RelayPublic:      hexD,
 		},
-	})
+	}
+	st, err := mgr.InstallEnrollBundle(req)
 	if err != nil {
 		t.Fatalf("InstallEnrollBundle failed: %v", err)
 	}
@@ -167,5 +168,40 @@ func TestUTCEnrollGenerateCSRAndInstallBundle(t *testing.T) {
 	}
 	if !st2.Configured || len(st2.Peers) != 1 {
 		t.Fatalf("unexpected status after Sync: %+v", st2)
+	}
+
+	refsPath := utcRefsPath()
+	old, err := os.ReadFile(refsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("failed generation preserves active refs", func(t *testing.T) {
+		t.Setenv("MYNET_UTC_REFS", refsPath)
+		t.Setenv("MYNET_HOME", filepath.Join(home, strings.Repeat("a", 90)))
+		if _, err := mgr.InstallEnrollBundle(req); err == nil || !strings.Contains(err.Error(), "state_dir") {
+			t.Fatalf("expected invalid state_dir: %v", err)
+		}
+		got, err := os.ReadFile(refsPath)
+		if err != nil || string(got) != string(old) {
+			t.Fatal("failed install replaced active manifest")
+		}
+		dirs, err := filepath.Glob(filepath.Join(filepath.Dir(refsPath), "bundle-*"))
+		if err != nil || len(dirs) != 1 {
+			t.Fatalf("unexpected generations: %v", dirs)
+		}
+	})
+	if err := os.WriteFile(refsPath, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st := mgr.Status(); st.RefsReady || st.Configured {
+		t.Fatal("broken refs bypass registration")
+	}
+	st, err = mgr.InstallEnrollBundle(req)
+	if err != nil || !st.RefsReady || st.Configured {
+		t.Fatalf("new generation must require sync: %+v %v", st, err)
+	}
+	st, err = mgr.Sync(localapi.UTCSyncRequest{EdgeCandidates: []string{"47.96.120.251:19447"}, Peers: []localapi.UTCSyncPeer{{Name: "peer_1", TransportID: 1234567890}}})
+	if err != nil || !st.Configured || !st.RefsReady {
+		t.Fatalf("recovery failed: %+v %v", st, err)
 	}
 }

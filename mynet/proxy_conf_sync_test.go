@@ -82,4 +82,40 @@ func TestSyncGnbProxyConfIfChanged(t *testing.T) {
 	if changed {
 		t.Fatal("expected changed=false when proxy.conf is already up to date")
 	}
+
+	calls := 0
+	reload := func() error {
+		calls++
+		if calls == 1 {
+			return os.ErrInvalid
+		}
+		return nil
+	}
+	if finishProxyReload(confDir, func() (bool, error) { return false, os.ErrInvalid }, reload) == nil {
+		t.Fatal("status failure ignored")
+	}
+	running := func() (bool, error) { return true, nil }
+	if finishProxyReload(confDir, running, reload) == nil {
+		t.Fatal("reload failure ignored")
+	}
+	for i := 0; i < 2; i++ {
+		if err := finishProxyReload(confDir, running, reload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("expected failed reload and one retry, got %d", calls)
+	}
+	if err := os.WriteFile(proxyPath, []byte(oldBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncGnbProxyConfIfChanged(confDir, env); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishProxyReload(confDir, func() (bool, error) { return false, nil }, reload); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishProxyReload(confDir, running, reload); err != nil || calls != 2 {
+		t.Fatal("stopped service should not reload")
+	}
 }

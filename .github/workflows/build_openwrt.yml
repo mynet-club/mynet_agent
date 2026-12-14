@@ -145,7 +145,7 @@ jobs:
           go build -tags openwrt -ldflags "$LDFLAGS" -o "$PKG/files/mynet" ./cmd/mynet
           go build -tags openwrt -ldflags "$LDFLAGS" -o "$PKG/files/mynetd" ./cmd/mynetd
           file "$PKG/files/mynet" "$PKG/files/mynetd"
-          strings "$PKG/files/mynet" | grep -q 'mynet.ApplyProxy' \
+          strings "$PKG/files/mynet" | grep -F 'mynet.ApplyProxy' >/dev/null \
             || { echo "ERROR: 缺 proxy 能力"; exit 1; }
 
       # OpenWrt 后端（linux && openwrt）只能在 linux 上跑测；本机 darwin 只能编译。
@@ -153,7 +153,12 @@ jobs:
       - name: Unit tests (openwrt backend)
         run: go test -count=1 -tags openwrt ./mynet/ ./mynet/driver/
 
+      - name: Test ipk collection
+        run: bash scripts/tests/stage-openwrt-ipks.sh
+
       - name: Package via OpenWrt SDK (ipk)
+        env:
+          VER: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
           SDK=/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}
@@ -164,7 +169,12 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+          # Shared SDK may retain selections from a full four-package build.
+          touch .config
+          sed -i -E '/^(# )?CONFIG_PACKAGE_(mynet|mynet-agent|mynet-gnb|luci-app-mynet)(=| )/d' .config
           printf '%s\n' \
+            '# CONFIG_PACKAGE_mynet is not set' \
+            '# CONFIG_PACKAGE_mynet-gnb is not set' \
             'CONFIG_PACKAGE_mynet-agent=y' \
             'CONFIG_PACKAGE_luci-app-mynet=y' >> .config
           make defconfig
@@ -174,33 +184,21 @@ jobs:
           # 升级只能靠 --force-reinstall（2026-10-11 升 .182 实测）。
           REL=$(git -C "$GITHUB_WORKSPACE" rev-list --count HEAD)
           echo "PKG_RELEASE=$REL (mynet_agent 提交数)"
-          MYNET_PKG_RELEASE="$REL" make package/mynet_openwrt/compile V=s
+          # Feed 和普通包的输出都放到本次构建的独立目录，避开 SDK 缓存里的旧 ipk。
+          output=$(mktemp -d "${RUNNER_TEMP}/mynet-ipk.XXXXXX")
+          trap 'rm -rf "$output"' EXIT
+          # 直接组装本仓包，避免将 SDK 依赖也重建到临时输出目录。
+          MYNET_PKG_RELEASE="$REL" make -C package/mynet_openwrt compile TOPDIR="$SDK" V=s \
+            OUTPUT_DIR="$output" PACKAGE_DIR="$output/targets"
 
-          mkdir -p "$GITHUB_WORKSPACE/dist-ipk"
-          # 只收我们自己的包，不带 feeds 全量（firmware/luci-base 等）
-          find bin/packages \( -name 'mynet-agent_*.ipk' -o -name 'luci-app-mynet_*.ipk' \) \
-            -exec cp -v {} "$GITHUB_WORKSPACE/dist-ipk/" \;
-          echo "=== dist-ipk ==="
-          ls -la "$GITHUB_WORKSPACE/dist-ipk/"
-          # 空目录即失败
-          [ "$(find "$GITHUB_WORKSPACE/dist-ipk" -name '*.ipk' | wc -l)" -ge 2 ]
-
-      # O6 冻结：ctl 的 parseFilename 只认 {product}_{platform}_{arch}_{ver}.{ext}
-      # （见 mynet_ctl ReleaseDomainService + tests/Unit/ReleaseFilenameTest）。
-      # SDK 原生名 mynet-agent_*.ipk / luci-app-mynet_*.ipk 不在其枚举里 → 改名。
-      - name: Freeze ipk names (ctl SSOT)
-        env:
-          VER: ${{ steps.ver.outputs.version }}
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/dist-ipk"
-          rt=$(ls mynet-agent_*.ipk 2>/dev/null | head -1 || true)
-          [ -n "$rt" ] || { echo "ERROR: 未产出 mynet-agent ipk"; exit 1; }
-          mv -f "$rt" "mynet_agent_openwrt_${{ matrix.arch }}_${VER}.ipk"
-          lu=$(ls luci-app-mynet_*.ipk 2>/dev/null | head -1 || true)
-          [ -n "$lu" ] || { echo "ERROR: 未产出 luci-app-mynet ipk"; exit 1; }
-          mv -f "$lu" "lua_openwrt_all_${VER}.ipk"
-          sha256sum ./*.ipk | tee SHA256SUMS
+          dist="$GITHUB_WORKSPACE/dist-ipk"
+          mkdir -p "$dist"
+          # ctl 的 parseFilename 识别 {product}_{platform}_{arch}_{ver}.{ext}。
+          bash "$GITHUB_WORKSPACE/scripts/stage-openwrt-ipks.sh" \
+            "$output" "$dist" "${{ matrix.arch }}" "$VER"
+          cd "$dist"
+          sha256sum "mynet_agent_openwrt_${{ matrix.arch }}_${VER}.ipk" \
+            "lua_openwrt_all_${VER}.ipk" | tee SHA256SUMS
           ls -la
 
       # 分发=ctl（不再用 upload-artifact：GitHub artifact 配额已耗尽）。

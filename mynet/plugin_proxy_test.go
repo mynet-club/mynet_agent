@@ -115,6 +115,7 @@ func TestApplyProxyToGnbRespectsCapability(t *testing.T) {
 }
 
 func TestApplyActiveWritesProxyConfWhenPluginEnabled(t *testing.T) {
+	stubProjectionUCI(t)
 	root := t.TempDir()
 	t.Setenv("MYNET_HOME", root)
 	t.Setenv("MYNET_RUN_ROOT", t.TempDir()) // 测试无 root，不写 /var/run

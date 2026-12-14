@@ -91,6 +91,8 @@ func loadOrCreateClientKey(keyPath string) (*ecdsa.PrivateKey, error) {
 // <MYNET_HOME>/conf/utc/client.key (0600) and returns a PKCS#10 CSR PEM.
 // The private key never leaves the local machine.
 func (m *utcManager) GenerateEnrollCSR(nodeID string) (string, error) {
+	m.bundleMu.Lock()
+	defer m.bundleMu.Unlock()
 	keyPath := filepath.Join(utcDirPath(), "client.key")
 	priv, err := loadOrCreateClientKey(keyPath)
 	if err != nil {
@@ -128,6 +130,8 @@ func validateHex64(name, val string) (string, error) {
 // CA cert, identity.ref, trust.ref, material.ref, and utcd.refs with strict
 // utcd v3 file permissions (0600 for private/ref files, 0644 for certs, 0700 for state_dir).
 func (m *utcManager) InstallEnrollBundle(req localapi.UTCEnrollInstallRequest) (localapi.UTCLocalStatus, error) {
+	m.bundleMu.Lock()
+	defer m.bundleMu.Unlock()
 	dir := utcDirPath()
 	keyPath := filepath.Join(dir, "client.key")
 	if !utcFileExists(keyPath) {
@@ -185,6 +189,18 @@ func (m *utcManager) InstallEnrollBundle(req localapi.UTCEnrollInstallRequest) (
 		return m.Status(), errors.New("material.issuer 与 material.key_id 不能为空")
 	}
 
+	// A single rename of utcd.refs publishes the complete generation.
+	// Keep older generations intact: a running utcd.conf can still name them.
+	dir, err = os.MkdirTemp(dir, "bundle-")
+	if err != nil {
+		return m.Status(), err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	certPath := filepath.Join(dir, "client.pem")
 	caPath := filepath.Join(dir, "ca.pem")
 	identityPath := filepath.Join(dir, "identity.ref")
@@ -223,13 +239,18 @@ func (m *utcManager) InstallEnrollBundle(req localapi.UTCEnrollInstallRequest) (
 	refsPath := utcRefsPath()
 	refsContent := fmt.Sprintf("identity_ref=%s\ntrust_ref=%s\nmaterial_ref=%s\nstate_dir=%s\n",
 		identityPath, trustPath, materialPath, stateDir)
-	if err := writeFileAtomicPerm(refsPath, []byte(refsContent), 0o600); err != nil {
+	candidate := filepath.Join(dir, "utcd.refs")
+	if err := writeFileAtomicPerm(candidate, []byte(refsContent), 0o600); err != nil {
 		return m.Status(), fmt.Errorf("写入 utcd.refs 失败: %w", err)
 	}
 
-	if _, err := endpoint.LoadRefs(refsPath); err != nil {
+	if _, err := endpoint.LoadRefs(candidate); err != nil {
 		return m.Status(), fmt.Errorf("校验 utcd.refs 失败: %w", err)
 	}
 
+	if err := os.Rename(candidate, refsPath); err != nil {
+		return m.Status(), fmt.Errorf("发布 utcd.refs 失败: %w", err)
+	}
+	published = true
 	return m.Status(), nil
 }

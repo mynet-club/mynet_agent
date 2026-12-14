@@ -24,10 +24,11 @@ type PeerSummary struct {
 
 // ConfigSummary is a read-only, non-secret summary of utcd.conf for status reporting.
 type ConfigSummary struct {
-	ConfigVersion  uint32
-	StateDir       string
-	EdgeCandidates []string
-	Peers          []PeerSummary
+	IdentityRef, TrustRef, MaterialRef string `json:"-"`
+	ConfigVersion                      uint32
+	StateDir                           string
+	EdgeCandidates                     []string
+	Peers                              []PeerSummary
 }
 
 // ParseConfig reads the non-secret topology fields from utcd.conf without
@@ -68,6 +69,12 @@ func ParseConfig(path string) (ConfigSummary, error) {
 			if v, err := strconv.ParseUint(val, 10, 32); err == nil {
 				summary.ConfigVersion = uint32(v)
 			}
+		case "identity_ref":
+			summary.IdentityRef = val
+		case "trust_ref":
+			summary.TrustRef = val
+		case "material_ref":
+			summary.MaterialRef = val
 		case "state_dir":
 			summary.StateDir = val
 		case "edge_candidates":

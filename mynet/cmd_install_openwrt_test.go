@@ -272,21 +272,30 @@ func TestOpenWrtUciZoneStepCapturesSectionID(t *testing.T) {
 	}
 }
 
-// G-9 回归：gnb_es 清理必须按**可验证归属**（exe 是本部署的 gnb_es + 父进程是本实例 gnb），
-// 不得再用 PPID=1 —— 孤儿只说明「没有父进程」，**不证明属于本节点**，
-// 据此清理会误杀同机上别的实例留下的 gnb_es。
+// A detached gnb_es needs both the deployment binary and independent
+// node-specific command-line evidence. PPID=1 alone is never sufficient.
 func TestOpenWrtInitGnbEsCleanupUsesVerifiableOwnership(t *testing.T) {
 	body, ok := openWrtInit("mynet")
 	if !ok {
 		t.Fatal("mynet init 未嵌入")
 	}
-	if strings.Contains(body, `"$ppid" = "1"`) {
-		t.Fatal("stop_gnb_instance 不得用 PPID=1 判归属（孤儿 ≠ 本实例）")
-	}
-	for _, want := range []string{"/cmdline", "skip gnb_es"} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("gnb_es 清理缺可验证归属判据 %q（应为 exe + 父进程本实例 gnb）", want)
+	for _, want := range []string{
+		`[ "$exe" = "$es_bin" ] || continue`,
+		`case " $owned " in`,
+		`[ "$ppid" = "1" ] ||`,
+		`"/proc/${pid}/cmdline"`,
+		`match=""`,
+		`*"$confdir"*) match=1`,
+		`*"$nativedir"*) match=1`,
+		`[ -n "$match" ] || { log "skip gnb_es`,
+		`continue; }`,
+		`kill `,
+	} {
+		_, rest, found := strings.Cut(body, want)
+		if !found {
+			t.Fatalf("gnb_es 归属校验缺失或顺序错误: %s", want)
 		}
+		body = rest
 	}
 }
 

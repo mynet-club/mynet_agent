@@ -141,7 +141,7 @@ func TestUTCUntouchedNativeLaunchDoesNotProbeCapability(t *testing.T) {
 		return nil, nil
 	}
 	args, err := d.utcStartArgs()
-	if err != nil || !reflect.DeepEqual(args, []string{"-c", d.ConfDir}) {
+	if err != nil || !reflect.DeepEqual(args, append([]string{"-c", d.ConfDir}, d.gnbExplicitPathArgs()...)) {
 		t.Fatalf("args=%v err=%v", args, err)
 	}
 }
@@ -154,7 +154,7 @@ func TestUTCManagedDirectSpawnCarriesHistoryAssertion(t *testing.T) {
 	called := false
 	d.Spawn = func(bin string, args ...string) error {
 		called = true
-		if bin != "test-gnb" || !reflect.DeepEqual(args, []string{"-c", d.ConfDir, "--utc-managed"}) {
+		if bin != "test-gnb" || !reflect.DeepEqual(args, append(append([]string{"-c", d.ConfDir}, d.gnbExplicitPathArgs()...), "--utc-managed")) {
 			t.Fatalf("unsafe spawn %s %v", bin, args)
 		}
 		return nil

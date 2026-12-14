@@ -80,7 +80,7 @@ func ensureUTCRefs(refsPath string) (endpoint.Refs, error) {
 	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 		return refs, fmt.Errorf("创建 UTC 配置目录失败: %w", mkErr)
 	}
-	if wErr := os.WriteFile(refsPath, []byte(content), 0o600); wErr != nil {
+	if wErr := writeFileAtomicPerm(refsPath, []byte(content), 0o600); wErr != nil {
 		return refs, fmt.Errorf("自动写入 utcd.refs 失败: %w", wErr)
 	}
 	return endpoint.LoadRefs(refsPath)
@@ -139,6 +139,7 @@ type PairSyncer func(ctx context.Context, peerID uint64, on bool) (result, reaso
 // utcManager owns the local UTC acceleration toggle and supervises the single
 // utcd child process configured by utcd.conf (ADR-0037 一端一配).
 type utcManager struct {
+	bundleMu     sync.Mutex // serialize registration and configuration snapshots
 	mu           sync.Mutex
 	parent       context.Context
 	statePath    string
@@ -353,6 +354,8 @@ func utcRefsPath() string {
 }
 
 func (m *utcManager) Sync(req localapi.UTCSyncRequest) (localapi.UTCLocalStatus, error) {
+	m.bundleMu.Lock()
+	defer m.bundleMu.Unlock()
 	refsPath := utcRefsPath()
 	refs, err := ensureUTCRefs(refsPath)
 	if err != nil {
@@ -398,10 +401,12 @@ func (m *utcManager) Status() localapi.UTCLocalStatus {
 
 	path := utcConfigPath()
 	configured := utcFileExists(path)
+	refs, refsErr := endpoint.LoadRefs(utcRefsPath())
+	ready := refsErr == nil && utcFileExists(refs.IdentityRef) && utcFileExists(refs.TrustRef) && utcFileExists(refs.MaterialRef)
 	status := localapi.UTCLocalStatus{
 		Enabled:        enabled,
 		Configured:     configured,
-		RefsReady:      utcFileExists(utcRefsPath()),
+		RefsReady:      ready,
 		Running:        running,
 		EdgeCandidates: []string{},
 		Peers:          []localapi.UTCPeerState{},
@@ -413,7 +418,13 @@ func (m *utcManager) Status() localapi.UTCLocalStatus {
 	summary, err := endpoint.ParseConfig(path)
 	if err != nil {
 		status.LastError = err.Error()
+		status.Configured = false
 		return status
+	}
+	// Standalone configurations can run without an enrollment manifest.
+	// Managed configurations need a fresh Sync after a generation switch.
+	if !os.IsNotExist(refsErr) && (!ready || summary.IdentityRef != refs.IdentityRef || summary.MaterialRef != refs.MaterialRef || summary.TrustRef != refs.TrustRef) {
+		status.Configured = false
 	}
 	status.ConfigVersion = summary.ConfigVersion
 	status.StateDir = summary.StateDir

@@ -55,6 +55,9 @@ func TestUTCServiceLauncherReplacesProcess(t *testing.T) {
 			}
 			lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 			want := []string{strconv.Itoa(command.Process.Pid), "-c", conf}
+			if builtForOpenWrt {
+				want = append(want, "--pid-file", filepath.Join(conf, "gnb.pid"), "--ctl-block", filepath.Join(conf, "gnb.map"))
+			}
 			if managed {
 				want = append(want, "--utc-managed")
 			}
