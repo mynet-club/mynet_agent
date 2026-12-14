@@ -1,6 +1,7 @@
 package localapi
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/url"
@@ -50,35 +51,77 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 重建请求：body 要能重读，方法与头（含 Authorization）原样
+	// 重建请求：当本机 credential.json 持有有效会话时，由 mynetd 统一作为唯一权威会话
+	// 注入/覆盖 Authorization 与主机稳定指纹（防止浏览器残留旧 JWT 覆盖导致刚登录就 401）。
+	isStream := strings.HasPrefix(rawPath, "/ai-stream/")
+	var injectedCred *mcpCredential
+	if !isPublicRelayAuthPath(rawPath) {
+		if st := readMCPCredential(); st.Cred != nil && st.Cred.Token != "" {
+			injectedCred = st.Cred
+		}
+	}
+	var bodyBytes []byte
 	var body io.Reader
 	if r.Body != nil {
-		body = r.Body
+		if !isStream && injectedCred != nil {
+			if b, readErr := io.ReadAll(io.LimitReader(r.Body, 4<<20)); readErr == nil {
+				bodyBytes = b
+				body = bytes.NewReader(bodyBytes)
+			}
+		} else {
+			body = r.Body
+		}
 	}
-	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), body)
+	buildProxyReq := func(authToken, tenantID string) (*http.Request, error) {
+		var rd io.Reader = body
+		if bodyBytes != nil {
+			rd = bytes.NewReader(bodyBytes)
+		}
+		req, rErr := http.NewRequestWithContext(r.Context(), r.Method, target.String(), rd)
+		if rErr != nil {
+			return nil, rErr
+		}
+		// 透传会话头；不透传 Host/Content-Length（由 client 重算）
+		for k, vs := range r.Header {
+			lk := strings.ToLower(k)
+			if lk == "host" || lk == "content-length" || lk == "connection" {
+				continue
+			}
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+		if authToken != "" {
+			req.Header.Set("Authorization", "Bearer "+authToken)
+			if fp := s.fingerprint(); fp != "" {
+				req.Header.Set("X-Device-Fingerprint", fp)
+			}
+			if tenantID != "" && req.Header.Get("X-Tenant-ID") == "" {
+				req.Header.Set("X-Tenant-ID", tenantID)
+			}
+		}
+		if req.Header.Get("Accept") == "" {
+			req.Header.Set("Accept", "application/json")
+		}
+		if req.Header.Get("X-Original-Host") == "" && target.Host != "" {
+			req.Header.Set("X-Original-Host", target.Host)
+		}
+		return req, nil
+	}
+
+	authTok, tenantID := "", ""
+	if injectedCred != nil {
+		authTok = injectedCred.Token
+		tenantID = injectedCred.TenantID
+	}
+	proxyReq, err := buildProxyReq(authTok, tenantID)
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
-	// 透传会话头；不透传 Host/Content-Length（由 client 重算）
-	for k, vs := range r.Header {
-		lk := strings.ToLower(k)
-		if lk == "host" || lk == "content-length" || lk == "connection" {
-			continue
-		}
-		for _, v := range vs {
-			proxyReq.Header.Add(k, v)
-		}
-	}
-	if proxyReq.Header.Get("Accept") == "" {
-		proxyReq.Header.Set("Accept", "application/json")
-	}
-	if proxyReq.Header.Get("X-Original-Host") == "" && target.Host != "" {
-		proxyReq.Header.Set("X-Original-Host", target.Host)
-	}
 
 	timeout := relayTimeout
-	if strings.HasPrefix(rawPath, "/ai-stream/") {
+	if isStream {
 		timeout = aiStreamRelayTimeout
 	}
 	client := &http.Client{Timeout: timeout}
@@ -86,6 +129,16 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"success": false, "message": "gateway relay 失败: " + err.Error()})
 		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized && injectedCred != nil && injectedCred.RefreshToken != "" && !isStream {
+		if refreshed, ok := s.refreshLocalCredential(r.Context(), injectedCred.Token); ok && refreshed != nil && refreshed.Token != "" {
+			if retryReq, rErr := buildProxyReq(refreshed.Token, refreshed.TenantID); rErr == nil {
+				if retryResp, dErr := client.Do(retryReq); dErr == nil {
+					resp.Body.Close()
+					resp = retryResp
+				}
+			}
+		}
 	}
 	defer resp.Body.Close()
 
@@ -129,6 +182,25 @@ const (
 	relayTimeout         = 30 * time.Second // 与 gateway 侧一致
 	aiStreamRelayTimeout = 3 * time.Minute  // AI 流式对话（含多轮 Tool Calling）
 )
+
+func isPublicRelayAuthPath(rawPath string) bool {
+	p := rawPath
+	if idx := strings.IndexByte(p, '?'); idx >= 0 {
+		p = p[:idx]
+	}
+	switch p {
+	case "/api/v1/auth/login",
+		"/api/v1/auth/register",
+		"/api/v1/auth/refresh-token",
+		"/api/v1/auth/forgot-password",
+		"/api/v1/auth/reset-password",
+		"/api/v1/auth/activate",
+		"/api/v1/auth/resend-activation":
+		return true
+	default:
+		return false
+	}
+}
 
 // firstGateway 返回 gateway **relay 基址**（形如 https://gw.mynet.club，无尾斜杠、无路径）。
 //

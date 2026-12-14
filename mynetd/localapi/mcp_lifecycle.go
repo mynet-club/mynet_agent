@@ -328,8 +328,6 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 	}
 	if fp := s.fingerprint(); fp != "" {
 		req.Header.Set("X-Device-Fingerprint", fp)
-	} else if cred != nil && cred.DeviceFingerprint != "" {
-		req.Header.Set("X-Device-Fingerprint", cred.DeviceFingerprint)
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
@@ -338,7 +336,141 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && cred != nil && cred.Token != "" && cred.RefreshToken != "" && !strings.Contains(backPath, "/auth/refresh-token") {
+		if refreshed, ok := s.refreshLocalCredential(ctx, cred.Token); ok && refreshed != nil && refreshed.Token != "" {
+			var retryReader io.Reader
+			if bodyBytes != nil {
+				retryReader = bytes.NewReader(bodyBytes)
+			}
+			retryReq, rErr := http.NewRequestWithContext(ctx, method, target, retryReader)
+			if rErr == nil {
+				retryReq.Header.Set("Accept", "application/json")
+				if bodyBytes != nil {
+					retryReq.Header.Set("Content-Type", "application/json")
+				}
+				retryReq.Header.Set("Authorization", "Bearer "+refreshed.Token)
+				if refreshed.TenantID != "" {
+					retryReq.Header.Set("X-Tenant-ID", refreshed.TenantID)
+				}
+				if fp := s.fingerprint(); fp != "" {
+					retryReq.Header.Set("X-Device-Fingerprint", fp)
+				}
+				if retryResp, dErr := client.Do(retryReq); dErr == nil {
+					defer retryResp.Body.Close()
+					retryRaw, readErr := io.ReadAll(io.LimitReader(retryResp.Body, 4<<20))
+					return retryRaw, retryResp.StatusCode, readErr
+				}
+			}
+		}
+	}
 	return raw, resp.StatusCode, err
+}
+
+// refreshLocalCredential 单飞刷新本机 credential.json 中的 access/refresh token，
+// 防止并发 401 同时消费同一个一次性 refresh_token 导致会话被踢。
+func (s *Server) refreshLocalCredential(ctx context.Context, failedToken string) (*mcpCredential, bool) {
+	s.credRefreshMu.Lock()
+	defer s.credRefreshMu.Unlock()
+
+	st := readMCPCredential()
+	if st.Cred == nil {
+		return nil, false
+	}
+	// 其他并发请求已经完成刷新并落盘新 token，直接复用即可。
+	if st.Cred.Token != "" && st.Cred.Token != failedToken {
+		return st.Cred, true
+	}
+	if st.Cred.RefreshToken == "" {
+		return nil, false
+	}
+
+	payload, _ := json.Marshal(map[string]string{
+		"refresh_token": st.Cred.RefreshToken,
+	})
+	var raw []byte
+	var code int
+	var err error
+	if s.Relay != nil {
+		raw, code, err = s.Relay(ctx, http.MethodPost, "/api/v1/auth/refresh-token", payload)
+	} else {
+		gw := firstGateway()
+		if gw == "" {
+			return nil, false
+		}
+		target := strings.TrimRight(gw, "/") + "/v1/relay?path=" + url.QueryEscape("/api/v1/auth/refresh-token")
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
+		if rErr != nil {
+			return nil, false
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/json")
+		if fp := s.fingerprint(); fp != "" {
+			req.Header.Set("X-Device-Fingerprint", fp)
+		}
+		if st.Cred.TenantID != "" {
+			req.Header.Set("X-Tenant-ID", st.Cred.TenantID)
+		}
+		resp, dErr := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+		if dErr != nil {
+			return nil, false
+		}
+		defer resp.Body.Close()
+		code = resp.StatusCode
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	}
+	if err != nil || code < 200 || code >= 300 {
+		return nil, false
+	}
+	var env struct {
+		Success bool `json:"success"`
+		Data    struct {
+			AuthToken          string `json:"auth_token"`
+			RefreshToken       string `json:"refresh_token"`
+			AuthTokenExpiresIn int    `json:"auth_token_expires_in"`
+			RefreshExpiresIn   int    `json:"refresh_token_expires_in"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &env) != nil || !env.Success || env.Data.AuthToken == "" {
+		return nil, false
+	}
+
+	nextRefresh := env.Data.RefreshToken
+	if nextRefresh == "" {
+		nextRefresh = st.Cred.RefreshToken
+	}
+	nextAuthExp := st.Cred.AuthExpiresAt
+	if env.Data.AuthTokenExpiresIn > 0 {
+		nextAuthExp = expiryFromSecs(env.Data.AuthTokenExpiresIn)
+	}
+	nextRefExp := st.Cred.RefreshExpiresAt
+	if env.Data.RefreshExpiresIn > 0 {
+		nextRefExp = expiryFromSecs(env.Data.RefreshExpiresIn)
+	}
+	updated := &mcpCredential{
+		UserID:            st.Cred.UserID,
+		UserEmail:         st.Cred.UserEmail,
+		Token:             env.Data.AuthToken,
+		RefreshToken:      nextRefresh,
+		TenantID:          st.Cred.TenantID,
+		DeviceFingerprint: s.fingerprint(),
+		AuthExpiresAt:     nextAuthExp,
+		RefreshExpiresAt:  nextRefExp,
+	}
+	if s.SaveLoginSession != nil {
+		_ = s.SaveLoginSession(LoginSession{
+			UserID:            updated.UserID,
+			UserEmail:         updated.UserEmail,
+			Token:             updated.Token,
+			RefreshToken:      updated.RefreshToken,
+			TenantID:          updated.TenantID,
+			MachineID:         s.machineID(),
+			DeviceFingerprint: updated.DeviceFingerprint,
+			AuthExpiresAt:     updated.AuthExpiresAt,
+			RefreshExpiresAt:  updated.RefreshExpiresAt,
+			CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	return updated, true
 }
 
 func (s *Server) mcpNodeList() (any, bool) {

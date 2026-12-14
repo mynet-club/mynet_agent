@@ -41,6 +41,7 @@ type Server struct {
 	cfg                   Config
 	mu                    sync.Mutex
 	configMutation        sync.Mutex
+	credRefreshMu         sync.Mutex
 	tok                   string
 	mux                   *http.ServeMux
 	ln                    net.Listener
