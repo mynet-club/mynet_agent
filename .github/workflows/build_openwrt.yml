@@ -55,7 +55,7 @@ jobs:
           ARM='{"arch":"arm64","goarch":"arm64","sdk_target":"armsr/armv8","sdk_name":"armsr-armv8","sdk_libc":"musl"}'
           MIP='{"arch":"mipsel","goarch":"mipsle","sdk_target":"ramips/mt7621","sdk_name":"ramips-mt7621","sdk_libc":"musl","gomips":"softfloat"}'
           if [ "$REF_TYPE" = "tag" ] || [ "${LEGS:-single}" = "all" ]; then
-            printf 'matrix={"include":[%s,%s,%s]}\n' "$AMD" "$ARM" "$MIP" >> "$GITHUB_OUTPUT"
+            printf 'matrix={"include":[%s,%s]}\n' "$AMD" "$ARM" >> "$GITHUB_OUTPUT"
           else
             printf 'matrix={"include":[%s]}\n' "$AMD" >> "$GITHUB_OUTPUT"
           fi
