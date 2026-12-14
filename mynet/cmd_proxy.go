@@ -13,10 +13,12 @@ package mynet
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/mynet-club/mynet_agent/shared"
 	"github.com/mynet-club/mynet_agent/shared/domain"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 func cmdProxy(args []string) int {
@@ -83,12 +85,77 @@ func proxyApply(dry bool) int {
 	plan.ProxyOnly = true
 	rc := executeApply(snap, &plan, dry)
 	if rc == 0 && !dry {
+		if err := syncGnbProxyConfAndReload(env); err != nil {
+			fmt.Fprintf(os.Stderr, "proxy apply: 同步 proxy.conf 失败: %v\n", err)
+			return 1
+		}
 		syncFirewallAfterTunnelUp()
 		if isPCDNSPlatform() {
 			return applyPCAcceleration()
 		}
 	}
 	return rc
+}
+
+// syncGnbProxyConfAndReload 在 proxy apply 后同步刷新 gnb 的 proxy.conf 投影。
+// 仅当渲染内容与磁盘字节不一致时才落盘；且仅在 gnb 当前运行时触发重载，
+// 避免改配置导致无意义的隧道抖动，也避免把原本未启动的隧道意外拉起。
+func syncGnbProxyConfAndReload(env *domain.BundleEnvelope) error {
+	if env == nil || env.Driver != "gnb" || env.Node.ID == "" {
+		return nil
+	}
+	form, _ := utils.ActiveNodeInfo()
+	dir, err := utils.NodeRuntimePath(form, env.Node.ID)
+	if err != nil {
+		return err
+	}
+	changed, err := syncGnbProxyConfIfChanged(dir, env)
+	if err != nil || !changed {
+		return err
+	}
+	d, err := buildLifecycleDriver(domain.DriverTypeGNB)
+	if err != nil {
+		return err
+	}
+	st, err := d.Status()
+	if err != nil || !st.Running {
+		return nil
+	}
+	if code := cmdService([]string{"reload", "gnb"}); code != 0 {
+		return fmt.Errorf("gnb reload 失败（exit %d）", code)
+	}
+	return nil
+}
+
+func syncGnbProxyConfIfChanged(confDir string, env *domain.BundleEnvelope) (bool, error) {
+	if env == nil || env.Driver != "gnb" {
+		return false, nil
+	}
+	var cloudPerm *domain.ProxyPermission
+	if env.Network.Proxy != nil {
+		cloudPerm = env.Network.Proxy
+	}
+	explicitOff := proxyExitExplicitOffFromState() || isLocalProxyPluginExplicitlyDisabled()
+	pp := mergeCloudExitPermissionWithOff(loadPluginProxyConfig(), cloudPerm, explicitOff)
+	if ok, _ := GNBProxySupported(); !ok {
+		return false, nil
+	}
+	want := RenderGnbProxyConf(pp)
+	curPath := filepath.Join(confDir, "proxy.conf")
+	if cur, err := os.ReadFile(curPath); err == nil && string(cur) == want {
+		return false, nil
+	}
+	written, warn, err := ApplyProxyToGnb(confDir, pp, false)
+	if err != nil {
+		return false, err
+	}
+	if warn != "" {
+		fmt.Println(warn)
+	}
+	if written {
+		fmt.Printf("✓ proxy.conf（%d 出口）\n", proxyExitCount(pp))
+	}
+	return written, nil
 }
 
 // applyPCAcceleration 将已保存的客户端策略同步到 PC DNS 会话。
