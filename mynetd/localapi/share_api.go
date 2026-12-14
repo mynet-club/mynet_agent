@@ -31,24 +31,150 @@ func (s *Server) registerShareRoutes() {
 	s.mux.HandleFunc("/api/v1/share/open", s.handleShareOpen)
 }
 
-func unwrapShareOpsOutput(out any) any {
+func unwrapShareOpsOutput(out any) (map[string]any, error) {
+	if out == nil {
+		return nil, fmt.Errorf("empty executor output")
+	}
 	m, ok := out.(map[string]any)
 	if !ok {
-		return out
+		return nil, fmt.Errorf("unexpected executor output shape")
 	}
-	raw, ok := m["stdout"].(string)
-	if !ok {
-		return out
+	if raw, hasStdout := m["stdout"]; hasStdout {
+		s, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid executor stdout")
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, fmt.Errorf("empty executor stdout")
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+			return nil, fmt.Errorf("invalid json from executor")
+		}
+		return parsed, nil
 	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return out
+	// 直接 DTO：拒绝泄漏执行器内部信封字段
+	sanitized := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "argv" || k == "bin" || k == "stderr" || k == "stdout" {
+			continue
+		}
+		sanitized[k] = v
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return out
+	return sanitized, nil
+}
+
+func validateShareDTO(kind string, m map[string]any) (map[string]any, error) {
+	switch kind {
+	case "config", "serve":
+		pathVal, ok := m["path"].(string)
+		if !ok || strings.TrimSpace(pathVal) == "" {
+			return nil, fmt.Errorf("missing share path")
+		}
+		if _, ok := m["running"].(bool); !ok {
+			return nil, fmt.Errorf("missing share running flag")
+		}
+		out := map[string]any{
+			"enabled":       boolField(m, "enabled"),
+			"allow_friends": boolFieldDefault(m, "allow_friends", true),
+			"path":          pathVal,
+			"share_name":    strField(m, "share_name"),
+			"username":      strField(m, "username"),
+			"running":       boolField(m, "running"),
+		}
+		for _, opt := range []string{"bind_vip", "error_code", "guidance", "updated_at"} {
+			if s := strField(m, opt); s != "" {
+				out[opt] = s
+			}
+		}
+		return out, nil
+
+	case "mount":
+		if _, ok := m["mounted"].(bool); !ok {
+			return nil, fmt.Errorf("missing mounted flag")
+		}
+		out := map[string]any{"mounted": boolField(m, "mounted")}
+		for _, opt := range []string{"vip", "share_name", "url", "error_code", "guidance"} {
+			if s := strField(m, opt); s != "" {
+				out[opt] = s
+			}
+		}
+		return out, nil
+
+	case "open":
+		opened, ok := m["opened"].(bool)
+		if !ok {
+			return nil, fmt.Errorf("missing opened flag")
+		}
+		out := map[string]any{"opened": opened}
+		if lr, ok := m["launch_requested"].(bool); ok && lr {
+			out["launch_requested"] = true
+		}
+		if p := strField(m, "path"); p != "" {
+			out["path"] = p
+		}
+		return out, nil
 	}
-	return parsed
+	return nil, fmt.Errorf("unknown share payload kind")
+}
+
+func boolField(m map[string]any, key string) bool {
+	v, _ := m[key].(bool)
+	return v
+}
+
+func boolFieldDefault(m map[string]any, key string, def bool) bool {
+	if v, ok := m[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
+func strField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func writeShareOpsError(w http.ResponseWriter, kind string, out any, fallbackCode, fallbackMsg string) {
+	reason := fallbackCode
+	msg := fallbackMsg
+	guidance := ""
+	retryable := false
+	var safeData map[string]any
+	if parsed, err := unwrapShareOpsOutput(out); err == nil {
+		if c := strField(parsed, "error_code"); c != "" {
+			reason = c
+		}
+		if m := strField(parsed, "message"); m != "" {
+			msg = m
+		}
+		if g := strField(parsed, "guidance"); g != "" {
+			guidance = g
+		}
+		if r, ok := parsed["retryable"].(bool); ok {
+			retryable = r
+		}
+		if kind == "config" || kind == "serve" {
+			if validated, verr := validateShareDTO(kind, parsed); verr == nil {
+				safeData = validated
+			}
+		}
+	}
+	resp := map[string]any{
+		"success":     false,
+		"reason_code": reason,
+		"error_code":  reason,
+		"message":     msg,
+		"retryable":   retryable,
+	}
+	if guidance != "" {
+		resp["guidance"] = guidance
+	}
+	if safeData != nil {
+		resp["data"] = safeData
+	}
+	writeJSON(w, http.StatusUnprocessableEntity, resp)
 }
 
 func (s *Server) shareConfigPath() string {
@@ -95,10 +221,23 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if s.Ops != nil {
-			if out, err := s.Ops([]string{"share", "status"}); err == nil && out != nil {
-				writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
+			out, err := s.Ops([]string{"share", "status"})
+			if err != nil {
+				writeShareOpsError(w, "config", out, "SHARE_STATUS_FAILED", "获取共享目录状态失败")
 				return
 			}
+			parsed, perr := unwrapShareOpsOutput(out)
+			if perr != nil {
+				writeShareOpsError(w, "config", nil, "SHARE_INVALID_OUTPUT", "共享目录状态返回格式异常")
+				return
+			}
+			validated, verr := validateShareDTO("config", parsed)
+			if verr != nil {
+				writeShareOpsError(w, "config", nil, "SHARE_INVALID_OUTPUT", "共享目录状态缺少必要字段")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": s.readLocalShareConfig()})
 
@@ -129,14 +268,20 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 		if s.Ops != nil {
 			out, err := s.Ops(argv)
 			if err != nil {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-					"success": false,
-					"message": err.Error(),
-					"data":    unwrapShareOpsOutput(out),
-				})
+				writeShareOpsError(w, "config", out, "SHARE_CONFIG_FAILED", "保存共享目录配置失败")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
+			parsed, perr := unwrapShareOpsOutput(out)
+			if perr != nil {
+				writeShareOpsError(w, "config", nil, "SHARE_INVALID_OUTPUT", "共享目录配置返回格式异常")
+				return
+			}
+			validated, verr := validateShareDTO("config", parsed)
+			if verr != nil {
+				writeShareOpsError(w, "config", nil, "SHARE_INVALID_OUTPUT", "共享目录配置缺少必要字段")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 			return
 		}
 		// 仅用于无 Ops 的单测兜底
@@ -211,14 +356,20 @@ func (s *Server) handleShareServe(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.Ops(argv)
 	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"success": false,
-			"message": err.Error(),
-			"data":    unwrapShareOpsOutput(out),
-		})
+		writeShareOpsError(w, "serve", out, "SHARE_SERVE_FAILED", "操作共享服务失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
+	parsed, perr := unwrapShareOpsOutput(out)
+	if perr != nil {
+		writeShareOpsError(w, "serve", nil, "SHARE_INVALID_OUTPUT", "共享服务返回格式异常")
+		return
+	}
+	validated, verr := validateShareDTO("serve", parsed)
+	if verr != nil {
+		writeShareOpsError(w, "serve", nil, "SHARE_INVALID_OUTPUT", "共享服务返回缺少必要字段")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 }
 
 func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
@@ -257,14 +408,20 @@ func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.Ops(argv)
 	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"success": false,
-			"message": err.Error(),
-			"data":    unwrapShareOpsOutput(out),
-		})
+		writeShareOpsError(w, "mount", out, "SHARE_MOUNT_FAILED", "挂载共享目录失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
+	parsed, perr := unwrapShareOpsOutput(out)
+	if perr != nil {
+		writeShareOpsError(w, "mount", nil, "SHARE_INVALID_OUTPUT", "挂载结果返回格式异常")
+		return
+	}
+	validated, verr := validateShareDTO("mount", parsed)
+	if verr != nil {
+		writeShareOpsError(w, "mount", nil, "SHARE_INVALID_OUTPUT", "挂载结果缺少必要字段")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 }
 
 func (s *Server) handleShareOpen(w http.ResponseWriter, r *http.Request) {
@@ -278,14 +435,20 @@ func (s *Server) handleShareOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.Ops([]string{"share", "open"})
 	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"success": false,
-			"message": err.Error(),
-			"data":    unwrapShareOpsOutput(out),
-		})
+		writeShareOpsError(w, "open", out, "SHARE_OPEN_FAILED", "打开共享目录失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": unwrapShareOpsOutput(out)})
+	parsed, perr := unwrapShareOpsOutput(out)
+	if perr != nil {
+		writeShareOpsError(w, "open", nil, "SHARE_INVALID_OUTPUT", "打开目录返回格式异常")
+		return
+	}
+	validated, verr := validateShareDTO("open", parsed)
+	if verr != nil {
+		writeShareOpsError(w, "open", nil, "SHARE_INVALID_OUTPUT", "打开目录返回缺少必要字段")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 }
 
 // safeSharePath 严格限制相对路径落在授权共享根目录内部，阻止 ../ 与符号链接逃逸。

@@ -1,0 +1,96 @@
+{
+  "schema_version": "share-contract-v1",
+  "config_dto_success": {
+    "success": true,
+    "data": {
+      "enabled": true,
+      "allow_friends": true,
+      "path": "/Users/alice/MyNet 共享",
+      "share_name": "MyNetShare",
+      "username": "mynetshare",
+      "bind_vip": "10.244.0.10",
+      "running": true
+    }
+  },
+  "config_legacy_stdout_success": {
+    "success": true,
+    "data": {
+      "argv": ["share", "status"],
+      "bin": "/usr/local/bin/mynet",
+      "stdout": "{\"enabled\":true,\"allow_friends\":true,\"path\":\"/Users/alice/MyNet 共享\",\"share_name\":\"MyNetShare\",\"username\":\"mynetshare\",\"running\":true}"
+    }
+  },
+  "serve_dto_error_with_guidance": {
+    "success": false,
+    "reason_code": "MACOS_SHARING_PERMISSION_REQUIRED",
+    "error_code": "MACOS_SHARING_PERMISSION_REQUIRED",
+    "guidance": "请在系统设置中开启文件共享",
+    "message": "操作共享服务失败",
+    "retryable": false,
+    "data": {
+      "enabled": true,
+      "allow_friends": true,
+      "path": "/Users/alice/MyNet 共享",
+      "share_name": "MyNetShare",
+      "username": "mynetshare",
+      "running": false,
+      "error_code": "MACOS_SHARING_PERMISSION_REQUIRED",
+      "guidance": "请在系统设置中开启文件共享"
+    }
+  },
+  "serve_legacy_stdout_error": {
+    "success": false,
+    "message": "command failed",
+    "data": {
+      "stdout": "{\"enabled\":false,\"allow_friends\":true,\"path\":\"/Users/alice/MyNet 共享\",\"share_name\":\"MyNetShare\",\"username\":\"mynetshare\",\"running\":false,\"error_code\":\"SHARE_OVERLAY_VIP_REQUIRED\",\"guidance\":\"未检测到本机有效组网虚拟 IP\"}"
+    }
+  },
+  "mount_dto_success": {
+    "success": true,
+    "data": {
+      "mounted": true,
+      "vip": "10.244.0.22",
+      "share_name": "MyNetShare",
+      "url": "smb://10.244.0.22/MyNetShare"
+    }
+  },
+  "mount_dto_not_mounted": {
+    "success": true,
+    "data": {
+      "mounted": false,
+      "vip": "10.244.0.22",
+      "share_name": "MyNetShare",
+      "error_code": "SHARE_MOUNT_FAILED",
+      "guidance": "无法拉起系统文件管理器"
+    }
+  },
+  "open_dto_opened": {
+    "success": true,
+    "data": {
+      "opened": true,
+      "path": "/Users/alice/MyNet 共享"
+    }
+  },
+  "open_dto_launch_requested": {
+    "success": true,
+    "data": {
+      "opened": false,
+      "launch_requested": true,
+      "path": "/Users/alice/MyNet 共享"
+    }
+  },
+  "open_dto_error": {
+    "success": false,
+    "reason_code": "SHARE_NO_DESKTOP_SESSION",
+    "error_code": "SHARE_NO_DESKTOP_SESSION",
+    "message": "未检测到可用的桌面会话，无法打开共享目录",
+    "retryable": false
+  },
+  "invalid_payloads": [
+    { "success": true, "data": null },
+    { "success": true, "data": "scalar-string" },
+    { "success": true, "data": { "stdout": "" } },
+    { "success": true, "data": { "stdout": "{invalid-json" } },
+    { "success": true, "data": { "enabled": true } }
+  ]
+}

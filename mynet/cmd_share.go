@@ -1,9 +1,11 @@
 package mynet
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -38,6 +40,13 @@ func shareConfigFilePath() string {
 }
 
 func defaultShareDir() string {
+	if u, err := shareDesktopUserFn(); err == nil && strings.TrimSpace(u.HomeDir) != "" &&
+		!(runtime.GOOS == "windows" && strings.Contains(strings.ToLower(u.HomeDir), "systemprofile")) {
+		return filepath.Join(u.HomeDir, "MyNet 共享")
+	}
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		return "~/MyNet 共享"
+	}
 	home, err := os.UserHomeDir()
 	if runtime.GOOS == "windows" && (err != nil || strings.TrimSpace(home) == "" || strings.Contains(strings.ToLower(home), "systemprofile")) {
 		pub := strings.TrimSpace(os.Getenv("PUBLIC"))
@@ -133,18 +142,25 @@ func cmdShare(args []string) int {
 }
 
 func cmdShareConfig(args []string) int {
+	user, userErr := shareDesktopUserFn()
+	if userErr != nil {
+		printShareJSON(shareOpenResult{ErrorCode: "SHARE_NO_DESKTOP_SESSION"})
+		return 1
+	}
 	cfg := loadShareConfig()
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--path":
 			if i+1 < len(args) {
 				p := strings.TrimSpace(args[i+1])
-				if strings.HasPrefix(p, "~/") {
-					if home, err := os.UserHomeDir(); err == nil && home != "" {
-						p = filepath.Join(home, p[2:])
-					}
-				}
 				if p != "" {
+					if user.HomeDir != "" {
+						p = expandSharePathForUser(p, user)
+					} else if strings.HasPrefix(p, "~/") {
+						if home, err := os.UserHomeDir(); err == nil && home != "" {
+							p = filepath.Join(home, p[2:])
+						}
+					}
 					cfg.Path = filepath.Clean(p)
 				}
 				i++
@@ -168,7 +184,7 @@ func cmdShareConfig(args []string) int {
 			}
 		}
 	}
-	if err := os.MkdirAll(cfg.Path, 0o755); err != nil {
+	if err := shareEnsureDirFn(cfg.Path, user); err != nil {
 		fmt.Fprintf(os.Stderr, "创建共享目录失败: %v\n", err)
 		return 1
 	}
@@ -194,7 +210,11 @@ func cmdShareServe(args []string) int {
 		}
 	}
 
+	user, userErr := shareDesktopUserFn()
 	cfg := loadShareConfig()
+	if user.HomeDir != "" {
+		cfg.Path = expandSharePathForUser(cfg.Path, user)
+	}
 	switch action {
 	case "stop":
 		cfg.Enabled = false
@@ -207,6 +227,10 @@ func cmdShareServe(args []string) int {
 		return 0
 
 	case "start":
+		if userErr != nil {
+			printShareJSON(shareOpenResult{ErrorCode: "SHARE_NO_DESKTOP_SESSION"})
+			return 1
+		}
 		// 安全红线（fail-closed）：必须提供合法的组网虚拟 IP，严禁无约束暴露到局域网/公网。
 		if vip == "" {
 			vip = cfg.BindVIP
@@ -220,7 +244,7 @@ func cmdShareServe(args []string) int {
 			printShareJSON(cfg)
 			return 1
 		}
-		if err := os.MkdirAll(cfg.Path, 0o755); err != nil {
+		if err := shareEnsureDirFn(cfg.Path, user); err != nil {
 			fmt.Fprintf(os.Stderr, "创建共享目录失败: %v\n", err)
 			return 1
 		}
@@ -437,38 +461,247 @@ func stopPlatformSMB(cfg ShareConfig) {
 	}
 }
 
-func cmdShareOpen() int {
-	cfg := loadShareConfig()
-	if err := os.MkdirAll(cfg.Path, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "创建共享目录失败: %v\n", err)
-		return 1
-	}
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		if os.Geteuid() == 0 {
-			if cuBytes, err := exec.Command("stat", "-f%Su", "/dev/console").Output(); err == nil {
-				cu := strings.TrimSpace(string(cuBytes))
-				if cu != "" && cu != "root" {
-					cmd = exec.Command("su", "-", cu, "-c", `open "$1"`, "--", cfg.Path)
-				}
+type shareDesktopUser struct {
+	Username string
+	HomeDir  string
+}
+
+type shareOpenResult struct {
+	Opened          bool   `json:"opened"`
+	LaunchRequested bool   `json:"launch_requested,omitempty"`
+	Path            string `json:"path,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Retryable       bool   `json:"retryable,omitempty"`
+}
+
+var (
+	shareOpenTimeout      = 5 * time.Second
+	shareDesktopUserFn    = resolveShareDesktopUser
+	shareOpenExecRunnerFn = runShareOpenCommand
+	shareEnsureDirFn      = ensureShareDirForUser
+)
+
+// parseDSCLHomeDir 解析 macOS `dscl . -read /Users/<u?> NFSHomeDirectory` 输出，
+// 完整保留包含空格的 Home 目录路径。
+func parseDSCLHomeDir(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "NFSHomeDirectory:") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "NFSHomeDirectory:"))
+			if val != "" {
+				return val
 			}
 		}
-		if cmd == nil {
-			cmd = exec.Command("open", cfg.Path)
+	}
+	return ""
+}
+
+func resolveShareDesktopUser() (shareDesktopUser, error) {
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		cuBytes, err := exec.Command("stat", "-f%Su", "/dev/console").Output()
+		if err != nil {
+			return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
 		}
-	case "windows":
-		cmd = exec.Command("explorer", cfg.Path)
-	default:
-		cmd = exec.Command("xdg-open", cfg.Path)
+		cu := strings.TrimSpace(string(cuBytes))
+		if cu == "" || cu == "root" || cu == "_windowserver" || cu == "loginwindow" {
+			return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
+		}
+		home := ""
+		if out, err := exec.Command("dscl", ".", "-read", "/Users/"+cu, "NFSHomeDirectory").Output(); err == nil {
+			home = parseDSCLHomeDir(string(out))
+		}
+		if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
+			return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
+		}
+		return shareDesktopUser{Username: cu, HomeDir: home}, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
+	}
+	return shareDesktopUser{Username: os.Getenv("USER"), HomeDir: home}, nil
+}
+
+// Existing directories must retain their owner and mode. Never create as root
+// and then transfer ownership of a path supplied by the client.
+func ensureShareDirForUser(dir string, user shareDesktopUser) error {
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir {
+		return os.ErrPermission
+	}
+	if info, err := os.Lstat(dir); err == nil {
+		if !info.IsDir() {
+			return os.ErrPermission
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		if user.Username == "" || user.Username == "root" || user.HomeDir == "" {
+			return os.ErrPermission
+		}
+		if !strings.HasPrefix(dir, filepath.Clean(user.HomeDir)+"/") && !strings.HasPrefix(dir, "/Volumes/") {
+			return os.ErrPermission
+		}
+		for parent := dir; parent != "/"; parent = filepath.Dir(parent) {
+			if st, err := os.Lstat(parent); err == nil && st.Mode()&os.ModeSymlink != 0 {
+				return os.ErrPermission
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shareOpenTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-u", user.Username, "--", "/bin/sh", "-c",
+			`umask 077; /bin/mkdir -p "$1" && test ! -L "$1" && test -r "$1" && test -w "$1" && test -x "$1"`, "share", dir)
+		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return os.ErrPermission
+		}
+		return nil
+	}
+	return os.MkdirAll(dir, 0755)
+}
+
+// Observe immediate errors without tying a long-lived file manager to the CLI context.
+func observeShareLauncher(ctx context.Context, cmd *exec.Cmd) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
 	}
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "打开共享目录失败: %v\n", err)
+		return false, false, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(350 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return false, err == nil, err
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		<-done
+		return false, false, ctx.Err()
+	case <-timer.C:
+		return false, true, nil
+	}
+}
+
+func runShareOpenCommand(ctx context.Context, user shareDesktopUser, dir string) (opened bool, launchRequested bool, err error) {
+	switch runtime.GOOS {
+	case "darwin":
+		var cmd *exec.Cmd
+		if os.Geteuid() == 0 {
+			if strings.TrimSpace(user.Username) == "" || user.Username == "root" {
+				return false, false, errors.New("SHARE_NO_DESKTOP_SESSION")
+			}
+			cmd = exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-u", user.Username, "--", "/usr/bin/open", "--", dir)
+		} else {
+			cmd = exec.CommandContext(ctx, "open", "--", dir)
+		}
+		if err := cmd.Run(); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return false, false, context.DeadlineExceeded
+			}
+			return false, false, err
+		}
+		return true, false, nil
+
+	case "windows":
+		return observeShareLauncher(ctx, exec.Command("explorer", dir))
+	default:
+		if os.Geteuid() == 0 || (os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") {
+			return false, false, errors.New("SHARE_NO_DESKTOP_SESSION")
+		}
+		return observeShareLauncher(ctx, exec.Command("xdg-open", dir))
+	}
+}
+
+func expandSharePathForUser(raw string, user shareDesktopUser) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if p == "~" && user.HomeDir != "" {
+		return filepath.Clean(user.HomeDir)
+	}
+	if (strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)) && user.HomeDir != "" {
+		return filepath.Clean(filepath.Join(user.HomeDir, p[2:]))
+	}
+	return filepath.Clean(p)
+}
+
+func cmdShareOpen() int {
+	user, err := shareDesktopUserFn()
+	if err != nil {
+		printShareJSON(shareOpenResult{
+			Opened:    false,
+			ErrorCode: "SHARE_NO_DESKTOP_SESSION",
+			Message:   "未检测到可用的桌面会话，无法打开共享目录",
+			Retryable: false,
+		})
 		return 1
 	}
-	printShareJSON(map[string]any{
-		"opened": true,
-		"path":   cfg.Path,
+
+	cfg := loadShareConfig()
+	target := expandSharePathForUser(cfg.Path, user)
+	if target == "" {
+		target = filepath.Join(user.HomeDir, "MyNet 共享")
+	}
+
+	if err := shareEnsureDirFn(target, user); err != nil {
+		code := "SHARE_OPEN_FAILED"
+		msg := "创建共享目录失败"
+		if os.IsPermission(err) {
+			code = "SHARE_PERMISSION_DENIED"
+			msg = "没有权限访问或创建共享目录"
+		}
+		printShareJSON(shareOpenResult{
+			Opened:    false,
+			Path:      target,
+			ErrorCode: code,
+			Message:   msg,
+			Retryable: false,
+		})
+		return 1
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shareOpenTimeout)
+	defer cancel()
+
+	opened, launchRequested, err := shareOpenExecRunnerFn(ctx, user, target)
+	if err != nil {
+		code := "SHARE_OPEN_FAILED"
+		msg := "打开共享目录失败"
+		retryable := true
+		switch {
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			code = "SHARE_OPEN_TIMEOUT"
+			msg = "打开共享目录超时，请稍后重试"
+		case err.Error() == "SHARE_NO_DESKTOP_SESSION":
+			code = "SHARE_NO_DESKTOP_SESSION"
+			msg = "未检测到可用的桌面会话，无法打开共享目录"
+			retryable = false
+		case os.IsPermission(err) || err.Error() == "SHARE_PERMISSION_DENIED":
+			code = "SHARE_PERMISSION_DENIED"
+			msg = "没有权限打开共享目录"
+			retryable = false
+		}
+		printShareJSON(shareOpenResult{
+			Opened:    false,
+			Path:      target,
+			ErrorCode: code,
+			Message:   msg,
+			Retryable: retryable,
+		})
+		return 1
+	}
+
+	printShareJSON(shareOpenResult{
+		Opened:          opened,
+		LaunchRequested: launchRequested,
+		Path:            target,
 	})
 	return 0
 }
