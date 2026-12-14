@@ -42,6 +42,7 @@ type UTCPairState struct {
 type UTCLocalStatus struct {
 	Enabled        bool           `json:"enabled"`
 	Configured     bool           `json:"configured"`
+	RefsReady      bool           `json:"refs_ready"`
 	Running        bool           `json:"running"`
 	ConfigPath     string         `json:"config_path,omitempty"`
 	ConfigVersion  uint32         `json:"config_version,omitempty"`
@@ -75,12 +76,39 @@ type UTCSyncRequest struct {
 	Peers          []UTCSyncPeer `json:"peers"`
 }
 
+// UTCEnrollTrust carries the UTC Core public trust fields returned by cloud enroll.
+type UTCEnrollTrust struct {
+	CorePublicKey string `json:"core_public_key"`
+}
+
+// UTCEnrollMaterial carries the UTC material service endpoint and pins returned by cloud enroll.
+type UTCEnrollMaterial struct {
+	URL              string `json:"url"`
+	ServerPin        string `json:"server_pin"`
+	EdgePin          string `json:"edge_pin"`
+	CoreTicketPublic string `json:"core_ticket_public"`
+	Issuer           string `json:"issuer"`
+	KeyID            string `json:"key_id"`
+	RelayPin         string `json:"relay_pin"`
+	RelayPublic      string `json:"relay_public"`
+}
+
+// UTCEnrollInstallRequest is the JSON payload accepted by POST /api/v1/utc/enroll/install.
+type UTCEnrollInstallRequest struct {
+	CertificatePEM string            `json:"certificate_pem"`
+	CAPEM          string            `json:"ca_pem"`
+	Trust          UTCEnrollTrust    `json:"trust"`
+	Material       UTCEnrollMaterial `json:"material"`
+}
+
 func (s *Server) registerUTCRoutes() {
 	s.mux.HandleFunc("/api/v1/utc/status", getOnly(s.handleUTCStatus))
 	s.mux.HandleFunc("/api/v1/utc/pairs", getOnly(s.handleUTCPairs))
 	s.mux.HandleFunc("/api/v1/utc/pairs/", s.handleUTCPairIntent)
 	s.mux.HandleFunc("/api/v1/utc/acceleration", s.handleUTCAcceleration)
 	s.mux.HandleFunc("/api/v1/utc/sync", s.handleUTCSync)
+	s.mux.HandleFunc("/api/v1/utc/enroll/csr", s.handleUTCEnrollCSR)
+	s.mux.HandleFunc("/api/v1/utc/enroll/install", s.handleUTCEnrollInstall)
 }
 
 func (s *Server) handleUTCStatus(w http.ResponseWriter, r *http.Request) {
@@ -441,6 +469,94 @@ func (s *Server) handleUTCSyncPost(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"success":     false,
 			"reason_code": "UTC_SYNC_FAILED",
+			"message":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data":    normalizeUTCStatus(status),
+	})
+}
+
+func (s *Server) handleUTCEnrollCSR(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+			"success": false,
+			"message": "POST only",
+		})
+		return
+	}
+	s.withConfigMutation(s.handleUTCEnrollCSRPost)(w, r)
+}
+
+func (s *Server) handleUTCEnrollCSRPost(w http.ResponseWriter, r *http.Request) {
+	if s.UTCEnrollCSR == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"success":     false,
+			"reason_code": "UTC_UNAVAILABLE",
+			"message":     "本机 UTC 证书引导未装配",
+		})
+		return
+	}
+	var body struct {
+		NodeID string `json:"node_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body)
+	}
+	csrPEM, err := s.UTCEnrollCSR(strings.TrimSpace(body.NodeID))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success":     false,
+			"reason_code": "UTC_ENROLL_CSR_FAILED",
+			"message":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"csr_pem": csrPEM,
+		},
+	})
+}
+
+func (s *Server) handleUTCEnrollInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+			"success": false,
+			"message": "POST only",
+		})
+		return
+	}
+	s.withConfigMutation(s.handleUTCEnrollInstallPost)(w, r)
+}
+
+func (s *Server) handleUTCEnrollInstallPost(w http.ResponseWriter, r *http.Request) {
+	if s.UTCEnrollInstall == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"success":     false,
+			"reason_code": "UTC_UNAVAILABLE",
+			"message":     "本机 UTC 证书安装未装配",
+		})
+		return
+	}
+	var req UTCEnrollInstallRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success":     false,
+			"reason_code": "INVALID_BODY",
+			"message":     "invalid json: " + err.Error(),
+		})
+		return
+	}
+	status, err := s.UTCEnrollInstall(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success":     false,
+			"reason_code": "UTC_ENROLL_INSTALL_FAILED",
 			"message":     err.Error(),
 		})
 		return

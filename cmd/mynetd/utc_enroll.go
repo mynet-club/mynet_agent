@@ -1,0 +1,235 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/mynet-club/mynet_agent/mynet/utc/endpoint"
+	"github.com/mynet-club/mynet_agent/mynetd/localapi"
+	"github.com/mynet-club/mynet_agent/shared/utils"
+)
+
+func utcDirPath() string {
+	return filepath.Dir(utcRefsPath())
+}
+
+func writeFileAtomicPerm(path string, content []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func loadOrCreateClientKey(keyPath string) (*ecdsa.PrivateKey, error) {
+	if utcFileExists(keyPath) {
+		raw, err := os.ReadFile(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("读取本机 UTC 私钥失败: %w", err)
+		}
+		block, _ := pem.Decode(raw)
+		if block != nil {
+			if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+				if ec, ok := k.(*ecdsa.PrivateKey); ok {
+					return ec, nil
+				}
+			}
+			if ec, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+				return ec, nil
+			}
+		}
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("生成本机 UTC 私钥失败: %w", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("编码本机 UTC 私钥失败: %w", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if err := writeFileAtomicPerm(keyPath, pemBytes, 0o600); err != nil {
+		return nil, fmt.Errorf("写入本机 UTC 私钥失败: %w", err)
+	}
+	return priv, nil
+}
+
+// GenerateEnrollCSR generates (or reuses) a local ECDSA P-256 private key at
+// <MYNET_HOME>/conf/utc/client.key (0600) and returns a PKCS#10 CSR PEM.
+// The private key never leaves the local machine.
+func (m *utcManager) GenerateEnrollCSR(nodeID string) (string, error) {
+	keyPath := filepath.Join(utcDirPath(), "client.key")
+	priv, err := loadOrCreateClientKey(keyPath)
+	if err != nil {
+		return "", err
+	}
+	cn := "utc-node"
+	if s := strings.TrimSpace(nodeID); s != "" {
+		cn = "utc-node-" + s
+	}
+	tmpl := &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: cn},
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, tmpl, priv)
+	if err != nil {
+		return "", fmt.Errorf("生成 UTC CSR 失败: %w", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE REQUEST",
+		Bytes: csrDER,
+	})), nil
+}
+
+func validateHex64(name, val string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(val))
+	if len(s) != 64 {
+		return "", fmt.Errorf("%s 必须是 64 位十六进制", name)
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", fmt.Errorf("%s 必须是合法十六进制", name)
+	}
+	return s, nil
+}
+
+// InstallEnrollBundle validates and atomically installs the signed client cert,
+// CA cert, identity.ref, trust.ref, material.ref, and utcd.refs with strict
+// utcd v3 file permissions (0600 for private/ref files, 0644 for certs, 0700 for state_dir).
+func (m *utcManager) InstallEnrollBundle(req localapi.UTCEnrollInstallRequest) (localapi.UTCLocalStatus, error) {
+	dir := utcDirPath()
+	keyPath := filepath.Join(dir, "client.key")
+	if !utcFileExists(keyPath) {
+		return m.Status(), errors.New("缺少本机 UTC 私钥 client.key，请先生成 CSR")
+	}
+
+	certBlock, _ := pem.Decode([]byte(req.CertificatePEM))
+	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
+		return m.Status(), errors.New("certificate_pem 不是有效的 PEM 证书")
+	}
+	if _, err := x509.ParseCertificate(certBlock.Bytes); err != nil {
+		return m.Status(), fmt.Errorf("解析客户端证书失败: %w", err)
+	}
+
+	caBlock, _ := pem.Decode([]byte(req.CAPEM))
+	if caBlock == nil || caBlock.Type != "CERTIFICATE" {
+		return m.Status(), errors.New("ca_pem 不是有效的 PEM 证书")
+	}
+	if _, err := x509.ParseCertificate(caBlock.Bytes); err != nil {
+		return m.Status(), fmt.Errorf("解析 CA 证书失败: %w", err)
+	}
+
+	corePub, err := validateHex64("trust.core_public_key", req.Trust.CorePublicKey)
+	if err != nil {
+		return m.Status(), err
+	}
+	serverPin, err := validateHex64("material.server_pin", req.Material.ServerPin)
+	if err != nil {
+		return m.Status(), err
+	}
+	edgePin, err := validateHex64("material.edge_pin", req.Material.EdgePin)
+	if err != nil {
+		return m.Status(), err
+	}
+	ticketPub, err := validateHex64("material.core_ticket_public", req.Material.CoreTicketPublic)
+	if err != nil {
+		return m.Status(), err
+	}
+	relayPin, err := validateHex64("material.relay_pin", req.Material.RelayPin)
+	if err != nil {
+		return m.Status(), err
+	}
+	relayPub, err := validateHex64("material.relay_public", req.Material.RelayPublic)
+	if err != nil {
+		return m.Status(), err
+	}
+
+	matURL := strings.TrimSpace(req.Material.URL)
+	issuer := strings.TrimSpace(req.Material.Issuer)
+	keyID := strings.TrimSpace(req.Material.KeyID)
+	if matURL == "" || !strings.Contains(matURL, ":") {
+		return m.Status(), errors.New("material.url 必须为 host:port")
+	}
+	if issuer == "" || keyID == "" {
+		return m.Status(), errors.New("material.issuer 与 material.key_id 不能为空")
+	}
+
+	certPath := filepath.Join(dir, "client.pem")
+	caPath := filepath.Join(dir, "ca.pem")
+	identityPath := filepath.Join(dir, "identity.ref")
+	trustPath := filepath.Join(dir, "trust.ref")
+	materialPath := filepath.Join(dir, "material.ref")
+	stateDir := filepath.Join(utils.GetMyNetHome(), "state", "utc")
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return m.Status(), fmt.Errorf("创建 UTC 状态目录失败: %w", err)
+	}
+	if err := writeFileAtomicPerm(certPath, []byte(strings.TrimSpace(req.CertificatePEM)+"\n"), 0o644); err != nil {
+		return m.Status(), fmt.Errorf("写入客户端证书失败: %w", err)
+	}
+	if err := writeFileAtomicPerm(caPath, []byte(strings.TrimSpace(req.CAPEM)+"\n"), 0o644); err != nil {
+		return m.Status(), fmt.Errorf("写入 CA 证书失败: %w", err)
+	}
+
+	identityContent := fmt.Sprintf("certificate=%s\nprivate_key=%s\n", certPath, keyPath)
+	if err := writeFileAtomicPerm(identityPath, []byte(identityContent), 0o600); err != nil {
+		return m.Status(), fmt.Errorf("写入 identity.ref 失败: %w", err)
+	}
+
+	trustContent := fmt.Sprintf("core_public_key=%s\nca=%s\n", corePub, caPath)
+	if err := writeFileAtomicPerm(trustPath, []byte(trustContent), 0o600); err != nil {
+		return m.Status(), fmt.Errorf("写入 trust.ref 失败: %w", err)
+	}
+
+	materialContent := fmt.Sprintf(
+		"url=%s\nca=%s\ncertificate=%s\nprivate_key=%s\nserver_pin=%s\nedge_pin=%s\ncore_ticket_public=%s\nissuer=%s\nkey_id=%s\nrelay_pin=%s\nrelay_public=%s\n",
+		matURL, caPath, certPath, keyPath, serverPin, edgePin, ticketPub, issuer, keyID, relayPin, relayPub,
+	)
+	if err := writeFileAtomicPerm(materialPath, []byte(materialContent), 0o600); err != nil {
+		return m.Status(), fmt.Errorf("写入 material.ref 失败: %w", err)
+	}
+
+	refsPath := utcRefsPath()
+	refsContent := fmt.Sprintf("identity_ref=%s\ntrust_ref=%s\nmaterial_ref=%s\nstate_dir=%s\n",
+		identityPath, trustPath, materialPath, stateDir)
+	if err := writeFileAtomicPerm(refsPath, []byte(refsContent), 0o600); err != nil {
+		return m.Status(), fmt.Errorf("写入 utcd.refs 失败: %w", err)
+	}
+
+	if _, err := endpoint.LoadRefs(refsPath); err != nil {
+		return m.Status(), fmt.Errorf("校验 utcd.refs 失败: %w", err)
+	}
+
+	return m.Status(), nil
+}

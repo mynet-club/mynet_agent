@@ -164,6 +164,8 @@ func runAgent(ctx context.Context) {
 	api.UTCStatus = utcMgr.Status
 	api.UTCSetEnabled = utcMgr.SetEnabled
 	api.UTCSync = utcMgr.Sync
+	api.UTCEnrollCSR = utcMgr.GenerateEnrollCSR
+	api.UTCEnrollInstall = utcMgr.InstallEnrollBundle
 	api.UTCPairs = utcMgr.Pairs
 	api.UTCPairIntent = utcMgr.SetPairIntent
 	api.UTCPairResult = utcMgr.SetPairIntentResult

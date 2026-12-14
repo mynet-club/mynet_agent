@@ -3,7 +3,6 @@ package mynet
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,11 +10,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -259,7 +258,8 @@ func (c *backClient) raw(method, path string, body any) ([]byte, int, error) {
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/json")
-	// Token Binding：指纹随请求带上；与登录时绑定值不一致则后端应拒绝
+	// Token Binding：始终使用当前主机稳定指纹（creds.DeviceFingerprint），
+	// 与 mynetd 统一口径且严禁信任磁盘 credential.json 中可能来自异机的旧指纹。
 	req.Header.Set("X-Device-Fingerprint", DeviceFingerprint())
 	if c.tenant != "" {
 		// S2 显式租户上下文（未传时后端按网关二级域名自动识别，例如 gw.mynet.club）
@@ -372,20 +372,7 @@ func machineID() string {
 //
 // ⚠️ 不要掺 USER/用户名：sudo 与非 sudo 会得到不同指纹，同一台机被误判为换机。
 func DeviceFingerprint() string {
-	mid := readMachineID()
-	unique := runtime.GOOS + "|" + runtime.GOARCH + "|" + mid
-	// DNS namespace UUID（RFC4122）后 16 字节 + SHA1 → 取前 16 字节作 UUID v5
-	var ns [16]byte
-	copy(ns[:], []byte{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8})
-	h := sha1.New()
-	h.Write(ns[:])
-	h.Write([]byte(unique))
-	sum := h.Sum(nil)
-	var u [16]byte
-	copy(u[:], sum[:16])
-	u[6] = (u[6] & 0x0f) | 0x50 // version 5
-	u[8] = (u[8] & 0x3f) | 0x80 // variant
-	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+	return creds.DeviceFingerprint()
 }
 
 // readMachineID 取稳定机器标识：Linux 用 /etc/machine-id；

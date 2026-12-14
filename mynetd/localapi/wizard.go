@@ -140,10 +140,11 @@ func experienceState(wizard, node any) (string, string) {
 		return "NEEDS_LOGIN", "login"
 	}
 	nodeState := fmt.Sprint(n["state"])
-	// 节点事实优先于向导产物：隧道已在跑就不能再说「未配置」。
-	// （D4-E 后 conf/mynet.conf 不再存在，旧判据会恒报 NEEDS_CONFIGURATION。）
+	// 节点事实优先于向导产物：隧道已在跑或已配置就不能再说「未配置」。
+	// ⚠️ INSTALLED 仅表示二进制已安装、尚未配置节点（configured=false），不得划入 running，
+	// 否则全新安装登录后会误报 READY_OFFLINE 导致初始化向导完全不出现。
 	running := nodeState == "RUNNING" || nodeState == "DEGRADED" ||
-		nodeState == "STOPPED" || nodeState == "CONFIGURED" || nodeState == "INSTALLED"
+		nodeState == "STOPPED" || nodeState == "CONFIGURED"
 	if !running {
 		if configured, _ := w["node_configured"].(bool); !configured {
 			return "NEEDS_CONFIGURATION", "configure"
@@ -283,10 +284,12 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"logged_in":  true,
-			"user_email": sess.UserEmail,
-			"user_id":    sess.UserID,
-			"tenant_id":  sess.TenantID,
+			"logged_in":             true,
+			"user_email":            sess.UserEmail,
+			"user_name":             env.Data.User.Name,
+			"user_id":               sess.UserID,
+			"tenant_id":             sess.TenantID,
+			"auth_token_expires_at": sess.AuthExpiresAt,
 		},
 	})
 }
@@ -350,6 +353,8 @@ func (s *Server) wizardStateData() map[string]any {
 		var c map[string]any
 		if json.Unmarshal(b, &c) == nil {
 			st["user_email"] = c["user_email"]
+			st["user_id"] = c["user_id"]
+			st["tenant_id"] = c["tenant_id"]
 			st["auth_token_expires_at"] = c["auth_token_expires_at"]
 			st["refresh_token_expires_at"] = c["refresh_token_expires_at"]
 		}

@@ -30,6 +30,62 @@ func utcFileExists(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+func utcBinaryPath() string {
+	name := "utcd"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(utils.PrefixBinDir(), name)
+}
+
+func firstExistingRegularFile(candidates ...string) string {
+	for _, p := range candidates {
+		if utcFileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func ensureUTCRefs(refsPath string) (endpoint.Refs, error) {
+	refs, err := endpoint.LoadRefs(refsPath)
+	if err == nil {
+		return refs, nil
+	}
+	if !os.IsNotExist(err) {
+		return refs, fmt.Errorf("读取 utcd.refs 失败: %w", err)
+	}
+	dir := filepath.Dir(refsPath)
+	identityRef := firstExistingRegularFile(
+		filepath.Join(dir, "identity.ref"),
+		filepath.Join(dir, "client.identity"),
+	)
+	trustRef := firstExistingRegularFile(
+		filepath.Join(dir, "trust.ref"),
+		filepath.Join(dir, "client.trust"),
+	)
+	materialRef := firstExistingRegularFile(
+		filepath.Join(dir, "material.ref"),
+		filepath.Join(dir, "material.conf"),
+	)
+	if identityRef == "" || trustRef == "" || materialRef == "" {
+		return refs, fmt.Errorf("缺少本机 UTC 根引用文件 %s（需先下发 identity.ref / trust.ref / material.ref 到 %s）", refsPath, dir)
+	}
+	stateDir := filepath.Join(utils.GetMyNetHome(), "state", "utc")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		return refs, fmt.Errorf("创建 UTC 状态目录失败: %w", mkErr)
+	}
+	content := fmt.Sprintf("identity_ref=%s\ntrust_ref=%s\nmaterial_ref=%s\nstate_dir=%s\n",
+		identityRef, trustRef, materialRef, stateDir)
+	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+		return refs, fmt.Errorf("创建 UTC 配置目录失败: %w", mkErr)
+	}
+	if wErr := os.WriteFile(refsPath, []byte(content), 0o600); wErr != nil {
+		return refs, fmt.Errorf("自动写入 utcd.refs 失败: %w", wErr)
+	}
+	return endpoint.LoadRefs(refsPath)
+}
+
 func startUTCEndpoint(ctx context.Context) func() {
 	noop := func() {}
 	explicit := os.Getenv("MYNET_UTC_CONFIG") != ""
@@ -54,11 +110,7 @@ func startUTCEndpoint(ctx context.Context) func() {
 		logger.Error("UTC endpoint 配置关闭失败，未启动", "path", path, "err", err)
 		return noop
 	}
-	name := "utcd"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	binary := filepath.Join(utils.PrefixBinDir(), name)
+	binary := utcBinaryPath()
 	childCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -256,6 +308,9 @@ func (m *utcManager) SetEnabled(enabled bool) (localapi.UTCLocalStatus, error) {
 	if enabled && !utcFileExists(utcConfigPath()) {
 		return m.Status(), errors.New("UTC 未配置：未找到 utcd.conf")
 	}
+	if enabled && !utcFileExists(utcBinaryPath()) {
+		return m.Status(), fmt.Errorf("未找到 utcd 程序：%s（请重新安装包含 UTC 组件的新版）", utcBinaryPath())
+	}
 	if err := m.saveIntent(enabled); err != nil {
 		return m.Status(), fmt.Errorf("保存 UTC 开关状态失败: %w", err)
 	}
@@ -299,12 +354,9 @@ func utcRefsPath() string {
 
 func (m *utcManager) Sync(req localapi.UTCSyncRequest) (localapi.UTCLocalStatus, error) {
 	refsPath := utcRefsPath()
-	refs, err := endpoint.LoadRefs(refsPath)
+	refs, err := ensureUTCRefs(refsPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return m.Status(), fmt.Errorf("缺少本机根引用文件 %s（需包含 identity_ref/trust_ref/material_ref/state_dir）", refsPath)
-		}
-		return m.Status(), fmt.Errorf("读取 utcd.refs 失败: %w", err)
+		return m.Status(), err
 	}
 	defaultTarget := endpoint.ResolveLocalGNBUDPTarget(utils.GetMyNetHome())
 	peers := make([]endpoint.PeerSummary, 0, len(req.Peers))
@@ -349,6 +401,7 @@ func (m *utcManager) Status() localapi.UTCLocalStatus {
 	status := localapi.UTCLocalStatus{
 		Enabled:        enabled,
 		Configured:     configured,
+		RefsReady:      utcFileExists(utcRefsPath()),
 		Running:        running,
 		EdgeCandidates: []string{},
 		Peers:          []localapi.UTCPeerState{},

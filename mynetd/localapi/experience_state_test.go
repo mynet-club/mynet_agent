@@ -61,6 +61,12 @@ func TestExperienceStatePrefersRunningNodeOverStaleWizardFlag(t *testing.T) {
 	if state != "NEEDS_CONFIGURATION" || action != "configure" {
 		t.Fatalf("state=%s action=%s want NEEDS_CONFIGURATION", state, action)
 	}
+
+	// 全新安装（gnb 已安装但未配置任何节点）：INSTALLED + node_configured=false 必须报 NEEDS_CONFIGURATION
+	state, action = experienceState(wizard, map[string]any{"state": "INSTALLED", "configured": false})
+	if state != "NEEDS_CONFIGURATION" || action != "configure" {
+		t.Fatalf("fresh install INSTALLED+unconfigured: state=%s action=%s want NEEDS_CONFIGURATION", state, action)
+	}
 }
 
 func TestNodeConfiguredSeesD4ELayout(t *testing.T) {
