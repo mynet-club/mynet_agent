@@ -328,3 +328,33 @@ func TestMCPUpgradeTools(t *testing.T) {
 		t.Fatalf("run_upgrade failed: ch=%q comp=%q body=%s", ranChannel, ranComponent, runRec.Body.String())
 	}
 }
+
+func TestMCPUpgradeScopeAndReceipt(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	s := NewServer(Config{})
+	checked := ""
+	s.UpgradeCheckComponent = func(c string) (UpgradeStatusResponse, error) { checked = c; return UpgradeStatusResponse{}, nil }
+	runs := 0
+	s.UpgradeRun = func(ch, c string) (UpgradeStatusResponse, error) {
+		runs++
+		return UpgradeStatusResponse{LastResult: "agent_queued"}, nil
+	}
+	for _, arg := range []any{"desktop", "", false, "utc&component=all"} {
+		for _, name := range []string{"check_upgrade", "run_upgrade"} {
+			if _, bad := s.executeMCPTool(name, map[string]any{"component": arg, "confirm": true}); !bad {
+				t.Fatalf("accepted %v", arg)
+			}
+		}
+	}
+	if runs != 0 || checked != "" {
+		t.Fatal("unexpected call")
+	}
+	if _, bad := s.executeMCPTool("check_upgrade", map[string]any{"component": "utc"}); bad || checked != "utc" {
+		t.Fatal(checked)
+	}
+	result, bad := s.executeMCPTool("run_upgrade", map[string]any{"component": "agent", "confirm": true})
+	r := result.(map[string]any)
+	if bad || runs != 1 || r["completed"] != false || r["queued"] != true || r["next_tool"] != "get_upgrade_status" {
+		t.Fatal(result)
+	}
+}

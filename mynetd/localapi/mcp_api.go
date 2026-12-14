@@ -433,6 +433,30 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 	}
 }
 
+// Reject malformed scopes before they can silently become an all-component run.
+func upgradeToolArgs(args map[string]any) (string, string, error) {
+	var component, channel string
+	if raw, ok := args["component"]; ok {
+		component, _ = raw.(string)
+		component = strings.ToLower(strings.TrimSpace(component))
+		switch component {
+		case "agent", "mynet", "all", "gnb", "utc":
+		default:
+			return "", "", fmt.Errorf("component 仅支持 all、agent、mynet、gnb、utc；Lite 和 Desktop 安装包不属于本机组件")
+		}
+	}
+	if raw, ok := args["channel"]; ok {
+		channel, _ = raw.(string)
+		channel = strings.ToLower(strings.TrimSpace(channel))
+		switch channel {
+		case "stable", "beta", "dev":
+		default:
+			return "", "", fmt.Errorf("channel 仅支持 stable、beta、dev")
+		}
+	}
+	return component, channel, nil
+}
+
 func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 	if args == nil {
 		args = map[string]any{}
@@ -702,8 +726,15 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 
 	case "check_upgrade":
 		path := "/api/v1/upgrade/check"
-		if comp, ok := args["component"].(string); ok && strings.TrimSpace(comp) != "" {
-			path += "?component=" + strings.TrimSpace(comp)
+		comp, ch, err := upgradeToolArgs(args)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if ch != "" {
+			return map[string]any{"error": "check_upgrade 使用已配置渠道，请先调用 get_upgrade_status 查看渠道"}, true
+		}
+		if comp != "" {
+			path += "?component=" + comp
 		}
 		data, err := s.callLocalJSON(http.MethodPost, path, map[string]any{})
 		if err != nil {
@@ -736,16 +767,23 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 				"current": cur,
 			}, true
 		}
-		body := map[string]any{}
-		if ch, ok := args["channel"].(string); ok && strings.TrimSpace(ch) != "" {
-			body["channel"] = strings.TrimSpace(ch)
+		comp, ch, err := upgradeToolArgs(args)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
 		}
-		if comp, ok := args["component"].(string); ok && strings.TrimSpace(comp) != "" {
-			body["component"] = strings.TrimSpace(comp)
+		body := map[string]any{}
+		if ch != "" {
+			body["channel"] = ch
+		}
+		if comp != "" {
+			body["component"] = comp
 		}
 		data, err := s.callLocalJSON(http.MethodPost, "/api/v1/upgrade/run", body)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
+		}
+		if status, ok := data.(map[string]any); ok && status["last_result"] == "agent_queued" {
+			return map[string]any{"success": true, "data": data, "queued": true, "completed": false, "next_tool": "get_upgrade_status", "message": "Agent 已排队，重连后核对版本；其余组件需另行检查。"}, false
 		}
 		return map[string]any{"success": true, "data": data}, false
 
