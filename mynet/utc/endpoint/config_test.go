@@ -113,3 +113,19 @@ func TestResolveLocalGNBUDPTarget(t *testing.T) {
 		t.Fatalf("bare port listen = %q, want 127.0.0.1:9030", got)
 	}
 }
+
+func TestPlatformRefPaths(t *testing.T) {
+	for _, path := range []string{`C:\ProgramData\My Net\identity.ref`, "D:/MyNet/trust.ref"} {
+		if err := validatePlatformRef("identity_ref", path, true); err != nil {
+			t.Error(err)
+		}
+		if validatePlatformRef("identity_ref", path, false) == nil {
+			t.Errorf("unexpected drive path on Unix: %s", path)
+		}
+	}
+	for _, path := range []string{`C:relative`, `C:\a/..\b`, `C:\a\UTC.CONF`, `C:\a.\b`, `C:\a\.. \b`, `C://a`, `/relative`} {
+		if validatePlatformRef("identity_ref", path, true) == nil {
+			t.Errorf("unexpected Windows path: %s", path)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,9 +25,10 @@ const (
 )
 
 var (
-	peerNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
-	absPathPattern  = regexp.MustCompile(`^/[A-Za-z0-9_./-]{1,254}$`)
-	hostPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
+	peerNamePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
+	windowsRefPattern = regexp.MustCompile(`^[A-Za-z]:/[A-Za-z0-9_./ -]{1,252}$`)
+	absPathPattern    = regexp.MustCompile(`^/[A-Za-z0-9_./-]{1,254}$`)
+	hostPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
 )
 
 // Refs holds the local node-owned root references read from utcd.refs.
@@ -101,18 +103,28 @@ func LoadRefs(path string) (Refs, error) {
 }
 
 func validateAbsRef(name, value string) error {
+	return validatePlatformRef(name, value, runtime.GOOS == "windows")
+}
+
+func validatePlatformRef(name, value string, windows bool) error {
 	if value == "" {
 		return fmt.Errorf("utcd.refs 缺少必填字段: %s", name)
 	}
-	if !absPathPattern.MatchString(value) {
+	if windows {
+		value = strings.ReplaceAll(value, `\`, "/")
+		if !windowsRefPattern.MatchString(value) {
+			return fmt.Errorf("utcd.refs %s 必须是合法 Windows 绝对路径", name)
+		}
+		value = value[2:]
+	} else if !absPathPattern.MatchString(value) {
 		return fmt.Errorf("utcd.refs %s 必须是合法绝对路径", name)
 	}
 	for _, seg := range strings.Split(value[1:], "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." || (windows && strings.TrimRight(seg, " .") != seg) {
 			return fmt.Errorf("utcd.refs %s 包含非法路径段", name)
 		}
 	}
-	if filepath.Base(value) == "utc.conf" {
+	if filepath.Base(value) == "utc.conf" || (windows && strings.EqualFold(filepath.Base(value), "utc.conf")) {
 		return fmt.Errorf("utcd.refs %s 不得指向 GNB 投影文件名 utc.conf", name)
 	}
 	return nil
