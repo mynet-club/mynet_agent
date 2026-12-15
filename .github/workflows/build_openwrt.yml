@@ -159,6 +159,7 @@ jobs:
           ln -sfn "$GITHUB_WORKSPACE/mynet_openwrt" "$SDK/package/mynet_openwrt"
           ls -la "$SDK/package/mynet_openwrt/Makefile"
           cd "$SDK"
+          mkdir -p tmp
 
           # As in mynet_openwrt/scripts/tools/package_sdk.sh, package the
           # prebuilt binaries without refreshing unrelated feeds on a configured SDK.
