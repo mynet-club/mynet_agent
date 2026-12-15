@@ -160,18 +160,13 @@ jobs:
           ls -la "$SDK/package/mynet_openwrt/Makefile"
           cd "$SDK"
 
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-          # Shared SDK may retain selections from a full four-package build.
-          touch .config
-          sed -i -E '/^(# )?CONFIG_PACKAGE_(mynet|mynet-agent|mynet-gnb|luci-app-mynet)(=| )/d' .config
-          printf '%s\n' \
-            '# CONFIG_PACKAGE_mynet is not set' \
-            '# CONFIG_PACKAGE_mynet-gnb is not set' \
-            'CONFIG_PACKAGE_mynet-agent=y' \
-            'CONFIG_PACKAGE_luci-app-mynet=y' >> .config
-          make defconfig
+          # As in mynet_openwrt/scripts/tools/package_sdk.sh, package the
+          # prebuilt binaries without refreshing unrelated feeds on a configured SDK.
+          if [ ! -s .config ]; then
+            ./scripts/feeds update -a
+            ./scripts/feeds install -a
+            make defconfig
+          fi
 
           # opkg 按 version-release 判「是不是升级」：PKG_RELEASE 带上**提交计数**
           # （单调递增、同提交可复现），否则同一产品版本下 opkg 永远判定「已是最新」，
@@ -183,6 +178,8 @@ jobs:
           trap 'rm -rf "$output"' EXIT
           # 直接组装本仓包，避免将 SDK 依赖也重建到临时输出目录。
           MYNET_PKG_RELEASE="$REL" make -C package/mynet_openwrt compile TOPDIR="$SDK" V=s \
+            CONFIG_PACKAGE_luci-app-mynet=m CONFIG_PACKAGE_mynet-agent=m \
+            CONFIG_PACKAGE_mynet-gnb= CONFIG_PACKAGE_mynet= \
             OUTPUT_DIR="$output" PACKAGE_DIR="$output/targets"
 
           dist="$GITHUB_WORKSPACE/dist-ipk"
