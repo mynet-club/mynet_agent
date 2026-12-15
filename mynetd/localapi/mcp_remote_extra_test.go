@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -118,5 +119,38 @@ func TestMCPRemoteDeployOpenWrtNeedsInputAndValidation(t *testing.T) {
 	m, _ = out.(map[string]any)
 	if m["dry_run"] != true || m["preflight"] == nil {
 		t.Fatalf("expected dry_run + preflight, got %v", m)
+	}
+	if m["preflight_ok"] != false || m["preflight_warning"] == nil || m["pkg_mgr"] != "opkg" {
+		t.Fatalf("missing packages must block confirmation: %v", m)
+	}
+	if _, _, err := openWrtPackages("amd64", "apk", "opkg", "beta", false); err == nil {
+		t.Fatal("accepted mismatched package manager")
+	}
+}
+
+func TestOpenWrtExistingGNB(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arch := "amd64"
+		if r.URL.Path == "/d/luci/manifest.json" {
+			arch = "all"
+		}
+		if r.URL.Path == "/d/gnb/manifest.json" {
+			fmt.Fprint(w, `{"versions":{}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"versions":{"v0.5.0-rc.10":{"channel":"beta","artifacts":[{"os":"openwrt","arch":"%s","file":"a.ipk","url":"https://example.invalid/a.ipk","sha256":"%s"}]}}}`, arch, strings.Repeat("a", 64))
+	}))
+	defer srv.Close()
+	prev := mcpCTLBaseURLOverride
+	mcpCTLBaseURLOverride = srv.URL
+	defer func() { mcpCTLBaseURLOverride = prev }()
+	for _, c := range []struct {
+		manager      string
+		existing, ok bool
+	}{{"opkg", true, true}, {"opkg", false, false}, {"apk", true, false}, {"unknown", true, false}} {
+		arts, _, err := openWrtPackages("amd64", "auto", c.manager, "beta", c.existing)
+		if (err == nil) != c.ok || c.ok && len(arts) != 2 {
+			t.Fatalf("%+v: %v %v", c, arts, err)
+		}
 	}
 }

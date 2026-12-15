@@ -3,13 +3,13 @@ name: build-openwrt-sdk
 # OpenWrt 产物：官方 SDK 24.10 编 ipk（对齐 mynet_gnb/build_openwrt.yml + 0.32 本地 SDK 用法）
 #
 # 交付形态：opkg 用的 ipk —— 不是 linux tgz
-#   luci-app-mynet_*.ipk   Lua 壳（all）
+#   luci-app-mynet_*.ipk   JS + ucode（all）
 #   mynet-agent_*_*.ipk    mynetd + mynet（架构相关；mynetd 瘦，无 embed）
 #
 # Go 侧 CGO_ENABLED=0 静态编译（musl 运行时可跑）；ipk 元数据/架构由 SDK 打出。
 
 # ⚠️ 触发面：**只 tag + 手动**，不跟 push:main。
-# 理由：本工作流是 3 腿 SDK 矩阵（每腿 ~3-4 分钟），而 GitHub Artifact 存储配额
+# 理由：本工作流是 双架构 SDK 矩阵（每腿 ~3-4 分钟），而 GitHub Artifact 存储配额
 # 已耗尽（upload-artifact 报 "Artifact storage quota has been hit"），push:main
 # 触发的每次运行都**只烧分钟、拿不到产物**（红）。出包按需跑。
 on:
@@ -22,7 +22,7 @@ on:
         required: false
         default: ""
       legs:
-        description: "构建腿：single=仅 amd64（默认，省额度）；all=三腿全出（出包用）"
+        description: "构建腿：single=仅 amd64（默认，省额度）；all=amd64 和 arm64（出包用）"
         required: false
         default: "single"
         type: choice
@@ -38,7 +38,7 @@ env:
   SDK_GCC: "13.3.0"
 
 jobs:
-  # 腿选择：tag 或 legs=all → 三腿；否则只 amd64（手动验证单腿够，省 2/3 分钟）。
+  # 腿选择：tag 或 legs=all → 双架构；否则只 amd64（手动验证单腿够，节省构建时间）。
   plan:
     runs-on: [self-hosted, linux, x64, mynet-build]
     outputs:
@@ -53,7 +53,6 @@ jobs:
           # 192.168.0.2 = ImmortalWrt 24.10 x86_64 → x86/64
           AMD='{"arch":"amd64","goarch":"amd64","sdk_target":"x86/64","sdk_name":"x86-64","sdk_libc":"musl"}'
           ARM='{"arch":"arm64","goarch":"arm64","sdk_target":"armsr/armv8","sdk_name":"armsr-armv8","sdk_libc":"musl"}'
-          MIP='{"arch":"mipsel","goarch":"mipsle","sdk_target":"ramips/mt7621","sdk_name":"ramips-mt7621","sdk_libc":"musl","gomips":"softfloat"}'
           if [ "$REF_TYPE" = "tag" ] || [ "${LEGS:-single}" = "all" ]; then
             printf 'matrix={"include":[%s,%s]}\n' "$AMD" "$ARM" >> "$GITHUB_OUTPUT"
           else
@@ -97,13 +96,14 @@ jobs:
           # ⚠️ 不要用 `git describe`：全历史下会给 v0.1.2-20-g<sha>（两个连字符），
           # ctl 的 validateVersion 只允许一个 [.\-] 后缀段 ⇒ 500。
           OW=$(git -C "$GITHUB_WORKSPACE/mynet_openwrt" rev-parse --short HEAD)
-          TAG=$(git tag --points-at HEAD | head -1)
-          if [ -n "$TAG" ]; then
-            V="$TAG"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            V="${GITHUB_REF_NAME#openwrt-}"
           else
             V="v0.0.0-$(git rev-parse --short HEAD).$OW"
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
+          bash scripts/tests/release-channel.sh
+          bash scripts/release-channel.sh "$V" >> "$GITHUB_OUTPUT"
 
       - name: Check preinstalled OpenWrt SDK
         id: sdk_cache
@@ -133,12 +133,11 @@ jobs:
         env:
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
-          GOMIPS: ${{ matrix.gomips }}
           CGO_ENABLED: '0'
           VER: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          LDFLAGS="-s -w -X github.com/mynet-club/mynet_agent/shared/utils.AppVersion=${VER} -X github.com/mynet-club/mynet_agent/mynet.Version=${VER} -X main.version=${VER}"
+          LDFLAGS="-s -w ${{ steps.ver.outputs.flags }} -X github.com/mynet-club/mynet_agent/shared/utils.AppVersion=${VER} -X github.com/mynet-club/mynet_agent/mynet.Version=${VER} -X main.version=${VER}"
           PKG=mynet_openwrt
           mkdir -p "$PKG/files"
           # -tags openwrt：选 procd/UCI 装配后端；通用 Linux 后端（systemd）在此构建被排除。
@@ -206,14 +205,15 @@ jobs:
       - name: Publish to ctl
         env:
           VER: ${{ steps.ver.outputs.version }}
-          REF_TYPE: ${{ github.ref_type }}
+          CHANNEL: ${{ steps.ver.outputs.channel }}
+          STABLE: ${{ steps.ver.outputs.stable }}
           CTL_URL: ${{ secrets.CTL_URL }}
           CTL_TOKEN: ${{ secrets.CTL_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           [ -n "$CTL_URL" ]   || { echo "ERROR: 缺 secrets.CTL_URL（ctl 基址）"; exit 1; }
           [ -n "$CTL_TOKEN" ] || { echo "ERROR: 缺 secrets.CTL_RELEASE_TOKEN（scope=release:upload）"; exit 1; }
-          stable=0; if [ "$REF_TYPE" = "tag" ]; then stable=1; fi   # is_stable 必须发 1/0
+          stable="$STABLE"
           cd "$GITHUB_WORKSPACE/dist-ipk"
           # 幂等：ctl 的 upload 是裸 Release::create()，releases 表有
           # unique(product,version,platform,arch,variant)；同版本重推不是「跳过」而是
@@ -231,12 +231,12 @@ jobs:
             curl -sS -f -X POST "$CTL_URL/api/v2/releases" \
               -H "Authorization: Bearer $CTL_TOKEN" \
               -F "product=$1" -F "version=${VER}" -F "platform=$2" -F "arch=$3" \
-              -F "is_stable=$stable" -F "file=@$4"
+              -F "channel=$CHANNEL" -F "is_stable=$stable" -F "file=@$4"
             echo
           }
           pub mynet-cli openwrt "${{ matrix.arch }}" "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.ipk"
-          # luci-app-mynet 是 all 架构，三个腿打出的 ipk 完全同名同内容。
-          # 只有 amd64 腿发布它：否则第二/三腿会撞 ctl 的唯一键
+          # luci-app-mynet 是 all 架构，两个架构打出的 ipk 完全同名同内容。
+          # 只有 amd64 腿发布它：否则第二腿会撞 ctl 的唯一键
           # (product,version,platform,arch,variant)，上传 500。
           if [ "${{ matrix.arch }}" = "amd64" ]; then
             pub luci openwrt "all" "luci_openwrt_all_${VER}.ipk"

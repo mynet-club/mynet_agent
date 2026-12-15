@@ -8,10 +8,11 @@ import (
 	"net/http"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/shared/releasepolicy"
 )
 
 const (
@@ -87,7 +88,7 @@ func mcpRemoteOpsToolDefinitions() []mcpToolDef {
 					"channel": map[string]any{
 						"type":        "string",
 						"enum":        []string{"stable", "beta", "dev"},
-						"description": "发布渠道（默认 stable）",
+						"description": "安装包渠道（省略时跟随本机升级渠道）",
 					},
 					"openwrt_pkg_mgr": map[string]any{
 						"type":        "string",
@@ -110,7 +111,27 @@ func (s *Server) executeMCPRemoteOpsTool(name string, args map[string]any) (any,
 	return s.executeMCPRemoteDeployTool(name, args)
 }
 
+// Resolve once for the plan, interactive defaults and the confirmed deployment.
+func (s *Server) remoteInstallChannel(value any) (string, error) {
+	channel := strings.ToLower(strings.TrimSpace(anyToString(value)))
+	if channel == "" && s.UpgradeStatus != nil {
+		channel = strings.ToLower(strings.TrimSpace(s.UpgradeStatus().Channel))
+	}
+	switch channel {
+	case "":
+		return "stable", nil
+	case "stable", "beta", "dev":
+		return channel, nil
+	default:
+		return "", fmt.Errorf("channel 仅支持 stable、beta 或 dev")
+	}
+}
+
 func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
+	channel, err := s.remoteInstallChannel(args["channel"])
+	if err != nil {
+		return map[string]any{"error": err.Error()}, true
+	}
 	targetOS := strings.ToLower(strings.TrimSpace(anyToString(args["target_os"])))
 	if targetOS != "linux" && targetOS != "openwrt" {
 		return map[string]any{"error": "target_os 仅支持 linux 或 openwrt"}, true
@@ -130,14 +151,6 @@ func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
 		return map[string]any{"error": "action 仅支持 install、upgrade 或 maintain"}, true
 	}
 
-	channel := strings.ToLower(strings.TrimSpace(anyToString(args["channel"])))
-	if channel == "" {
-		channel = "stable"
-	}
-	if channel != "stable" && channel != "beta" && channel != "dev" {
-		return map[string]any{"error": "channel 仅支持 stable、beta 或 dev"}, true
-	}
-
 	pkgMgr := strings.ToLower(strings.TrimSpace(anyToString(args["openwrt_pkg_mgr"])))
 	if pkgMgr == "" {
 		pkgMgr = "auto"
@@ -150,10 +163,10 @@ func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
 	gw := firstGateway()
 	products := []string{"mynet-cli", "gnb", "utc"}
 	if targetOS == "openwrt" {
-		products = append(products, "luci")
+		products = []string{"mynet-cli", "gnb", "luci"}
 	}
 
-	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, products, targetOS, arch, channel)
+	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, products, targetOS, arch, channel, pkgMgr)
 
 	resp := map[string]any{
 		"target_os":          targetOS,
@@ -165,11 +178,15 @@ func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
 		"artifacts_resolved": len(artifacts) > 0,
 		"artifacts":          artifacts,
 		"preflight_checks":   buildRemotePreflight(targetOS, pkgMgr),
-		"steps":              buildRemoteSteps(targetOS, action, pkgMgr, gw),
+		"steps":              buildRemoteSteps(targetOS, action, pkgMgr, gw, channel),
 		"auth_rule":          "严禁拷贝本机 credential.json（已绑定设备指纹）；新装节点在启动 mynetd 后用 node_issue_claim_token 签一次性 token 认领，运行期心跳与配置同步走节点私钥签名，无需登录账号。",
 	}
 	if targetOS == "openwrt" {
 		resp["openwrt_pkg_mgr"] = pkgMgr
+		resp["artifacts_resolved"] = len(artifacts) == len(products) && pkgMgr != "auto"
+		if pkgMgr == "auto" {
+			warnings = append(warnings, "请先探测包管理器，确认 opkg 或 apk 后再选包")
+		}
 	}
 	if len(warnings) > 0 {
 		resp["warnings"] = warnings
@@ -207,7 +224,7 @@ func normalizeRemoteArch(raw string) string {
 	}
 }
 
-func fetchRemoteArtifacts(ctx context.Context, ctlBase string, products []string, targetOS, arch, channel string) ([]remoteInstallArtifact, []string) {
+func fetchRemoteArtifacts(ctx context.Context, ctlBase string, products []string, targetOS, arch, channel, pkgMgr string) ([]remoteInstallArtifact, []string) {
 	hc := mcpCTLHTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: mcpCTLTimeout}
@@ -247,7 +264,7 @@ func fetchRemoteArtifacts(ctx context.Context, ctlBase string, products []string
 				slots[i].warning = fmt.Sprintf("拉取 %s manifest 失败: %v", p, err)
 				return
 			}
-			if art, ok := pickBestRemoteArtifact(p, &m, targetOS, arch, channel); ok {
+			if art, ok := pickBestRemoteArtifact(p, &m, targetOS, arch, channel, pkgMgr); ok {
 				slots[i].art = art
 				slots[i].ok = true
 			} else {
@@ -291,7 +308,7 @@ func fetchCTLJSON(ctx context.Context, hc *http.Client, targetURL string, out an
 	return json.Unmarshal(raw, out)
 }
 
-func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, channel string) (remoteInstallArtifact, bool) {
+func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, channel, pkgMgr string) (remoteInstallArtifact, bool) {
 	if m == nil || len(m.Versions) == 0 {
 		return remoteInstallArtifact{}, false
 	}
@@ -300,11 +317,7 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 		if mv.Paused {
 			continue
 		}
-		vch := strings.ToLower(strings.TrimSpace(mv.Channel))
-		if vch == "" {
-			vch = "stable"
-		}
-		if !channelAllows(channel, vch) {
+		if !releasepolicy.ChannelAllows(channel, mv.Channel) {
 			continue
 		}
 		vers = append(vers, v)
@@ -314,7 +327,7 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 	}
 
 	sort.Slice(vers, func(i, j int) bool {
-		return compareSemverDesc(vers[i], vers[j])
+		return releasepolicy.CompareVersions(vers[i], vers[j]) > 0
 	})
 	// stable 渠道若 latest_stable 可用则优先排最前
 	if channel == "stable" && m.LatestStable != "" {
@@ -340,6 +353,13 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 			for _, a := range mv.Artifacts {
 				if strings.ToLower(strings.TrimSpace(a.OS)) != wantOS {
 					continue
+				}
+				if targetOS == "openwrt" && prod != "utc" {
+					ipk := strings.HasSuffix(a.File, ".ipk")
+					apk := strings.HasSuffix(a.File, ".apk")
+					if !(ipk && (pkgMgr == "opkg" || pkgMgr == "auto") || apk && (pkgMgr == "apk" || pkgMgr == "auto")) {
+						continue
+					}
 				}
 				aArch := normalizeRemoteArch(a.Arch)
 				if aArch != arch && aArch != "all" && aArch != "noarch" {
@@ -368,50 +388,6 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 	return remoteInstallArtifact{}, false
 }
 
-func channelAllows(want, got string) bool {
-	switch want {
-	case "dev":
-		return got == "dev" || got == "beta" || got == "stable"
-	case "beta":
-		return got == "beta" || got == "stable"
-	default:
-		return got == "stable"
-	}
-}
-
-func compareSemverDesc(a, b string) bool {
-	pa, preA := parseSimpleSemver(a)
-	pb, preB := parseSimpleSemver(b)
-	for i := 0; i < 3; i++ {
-		if pa[i] != pb[i] {
-			return pa[i] > pb[i]
-		}
-	}
-	if preA == "" && preB != "" {
-		return true
-	}
-	if preA != "" && preB == "" {
-		return false
-	}
-	return a > b
-}
-
-func parseSimpleSemver(v string) ([3]int, string) {
-	s := strings.TrimPrefix(strings.TrimSpace(v), "v")
-	pre := ""
-	if idx := strings.IndexByte(s, '-'); idx >= 0 {
-		pre = s[idx+1:]
-		s = s[:idx]
-	}
-	parts := strings.Split(s, ".")
-	var nums [3]int
-	for i := 0; i < 3 && i < len(parts); i++ {
-		n, _ := strconv.Atoi(parts[i])
-		nums[i] = n
-	}
-	return nums, pre
-}
-
 func buildRemotePreflight(targetOS, pkgMgr string) []string {
 	if targetOS == "openwrt" {
 		checks := []string{
@@ -429,7 +405,7 @@ func buildRemotePreflight(targetOS, pkgMgr string) []string {
 	}
 }
 
-func buildRemoteSteps(targetOS, action, pkgMgr, gw string) []string {
+func buildRemoteSteps(targetOS, action, pkgMgr, gw, channel string) []string {
 	gwHint := gw
 	if gwHint == "" {
 		gwHint = "<GATEWAY_URL>"
@@ -439,7 +415,7 @@ func buildRemoteSteps(targetOS, action, pkgMgr, gw string) []string {
 		case "upgrade":
 			return []string{
 				"1. 先检查 /overlay 剩余空间与当前状态（df -h /overlay && mynet check），避免 Flash 写满导致断网。",
-				"2. 23.05/24.10 用 opkg、25.12 用 apk 安装本次返回的最新包，或执行 mynet update --check / mynet update。",
+				"2. 23.05/24.10 用 opkg、25.12 用 apk 安装本次返回的最新包，或执行 mynet update --check --channel " + channel + " / mynet update --channel " + channel + "。",
 				"3. 重启服务（/etc/init.d/mynetd restart）并执行 mynet check 验证隧道与心跳。",
 			}
 		case "maintain":
@@ -468,8 +444,8 @@ func buildRemoteSteps(targetOS, action, pkgMgr, gw string) []string {
 	switch action {
 	case "upgrade":
 		return []string{
-			"1. 先在目标机只读检测：mynet update --check && mynet check",
-			"2. 向用户确认后执行目标机原生安全升级：mynet update（内置 Ed25519 验签、磁盘预检与 15s 崩溃自动回滚）。",
+			"1. 先在目标机只读检测：mynet update --check --channel " + channel + " && mynet check",
+			"2. 向用户确认后执行目标机原生安全升级：mynet update --channel " + channel + "（内置 Ed25519 验签、磁盘预检与 15s 崩溃自动回滚）。",
 			"3. 升级后执行 mynet check 与 mynet metrics --json 核验版本与心跳。",
 		}
 	case "maintain":

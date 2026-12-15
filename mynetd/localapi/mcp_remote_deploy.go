@@ -124,7 +124,19 @@ func validateNodeName(name string) error {
 	return nil
 }
 
-func buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName string, hasChannel, hasEnableGW bool, existingNodes []remoteDeployOption) []remoteDeployQuestion {
+func remoteChannelQuestion(channel string) remoteDeployQuestion {
+	return remoteDeployQuestion{
+		Field: "channel", Prompt: "请选择安装包渠道（默认跟随本机升级渠道）",
+		InputType: "select", Default: channel,
+		Options: []remoteDeployOption{
+			{Value: "stable", Label: "Stable（稳定版）"},
+			{Value: "beta", Label: "Beta（预发布版）"},
+			{Value: "dev", Label: "Dev（开发测试版）"},
+		},
+	}
+}
+
+func buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName, channel string, hasChannel, hasEnableGW bool, existingNodes []remoteDeployOption) []remoteDeployQuestion {
 	var qs []remoteDeployQuestion
 	if transport == "" {
 		qs = append(qs, remoteDeployQuestion{
@@ -153,18 +165,7 @@ func buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName strin
 		})
 	}
 	if !hasChannel {
-		qs = append(qs, remoteDeployQuestion{
-			Field:     "channel",
-			Prompt:    "请选择安装包渠道",
-			InputType: "select",
-			Required:  false,
-			Default:   "beta",
-			Options: []remoteDeployOption{
-				{Value: "beta", Label: "Beta（推荐，含最新修复）"},
-				{Value: "stable", Label: "Stable（稳定版）"},
-				{Value: "dev", Label: "Dev（开发测试版）"},
-			},
-		})
+		qs = append(qs, remoteChannelQuestion(channel))
 	}
 	if nodeID == "" && nodeName == "" {
 		if len(existingNodes) > 0 {
@@ -326,7 +327,7 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 					"channel": map[string]any{
 						"type":        "string",
 						"enum":        []string{"stable", "beta", "dev"},
-						"description": "安装包渠道（默认 stable）",
+						"description": "安装包渠道（省略时跟随本机升级渠道）",
 					},
 					"node_id": map[string]any{
 						"type":        "string",
@@ -468,7 +469,11 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	target := strings.TrimSpace(anyToString(args["target"]))
 	nodeID := strings.TrimSpace(anyToString(args["node_id"]))
 	nodeName := strings.TrimSpace(anyToString(args["node_name"]))
-	_, hasChannel := args["channel"]
+	channel, err := s.remoteInstallChannel(args["channel"])
+	if err != nil {
+		return map[string]any{"error": err.Error()}, true
+	}
+	hasChannel := strings.TrimSpace(anyToString(args["channel"])) != ""
 	_, hasEnableGW := args["enable_gateway"]
 
 	// 信息不足时返回结构化交互式选项（优先选择项，文本项带安全校验提示），不直接报错或盲猜。
@@ -477,7 +482,7 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 		if nodeID == "" && nodeName == "" {
 			existingNodes = s.listExistingNodeOptions()
 		}
-		qs := buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName, hasChannel, hasEnableGW, existingNodes)
+		qs := buildMissingRemoteDeployQuestions(transport, target, nodeID, nodeName, channel, hasChannel, hasEnableGW, existingNodes)
 		return map[string]any{
 			"needs_input": true,
 			"message":     "远程安装参数不完整，请按下方选项补充信息（严禁提供 SSH 密码或私钥）。",
@@ -496,7 +501,7 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 		if nodeID == "" && nodeName == "" {
 			existingNodes = s.listExistingNodeOptions()
 		}
-		qs := buildMissingRemoteDeployQuestions(transport, "", nodeID, nodeName, hasChannel, hasEnableGW, existingNodes)
+		qs := buildMissingRemoteDeployQuestions(transport, "", nodeID, nodeName, channel, hasChannel, hasEnableGW, existingNodes)
 		return map[string]any{
 			"needs_input": true,
 			"message":     "SSH 连接必须明确登录账号与 IP/主机名（例如 arthur@192.168.0.16），请先补充完整后再探测登录。",
@@ -518,13 +523,6 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	localUser, err := resolveLocalExecUser(anyToString(args["local_user"]))
 	if err != nil {
 		return map[string]any{"error": err.Error()}, true
-	}
-	channel := strings.ToLower(strings.TrimSpace(anyToString(args["channel"])))
-	if channel == "" {
-		channel = "stable"
-	}
-	if channel != "stable" && channel != "beta" && channel != "dev" {
-		return map[string]any{"error": "channel 仅支持 stable、beta 或 dev"}, true
 	}
 
 	if nodeID != "" && !reSafeNodeID.MatchString(nodeID) {
@@ -628,7 +626,7 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 
 	// 2. 向 ctl.mynet.club 解析目标包与 SHA256
 	ctlBase := resolveMCPCTLBaseURL()
-	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, []string{"mynet-cli"}, "linux", arch, channel)
+	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, []string{"mynet-cli"}, "linux", arch, channel, "")
 	var agentArt *remoteInstallArtifact
 	for i := range artifacts {
 		if artifacts[i].Product == "mynet-cli" {

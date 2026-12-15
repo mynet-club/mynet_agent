@@ -137,8 +137,8 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            V="${{ github.ref_name }}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            V="$GITHUB_REF_NAME"
           else
             # 短 sha，不要 `git describe`：全历史/近 tag 时会给出 v0.1.2-20-g<sha>
             # 这种**两个连字符**的形式，ctl 的 validateVersion 只允许一个 [.\-]
@@ -147,6 +147,8 @@ jobs:
             V="v0.0.0-$SHA"
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
+          bash scripts/tests/release-channel.sh
+          bash scripts/release-channel.sh "$V" >> "$GITHUB_OUTPUT"
           echo "VERSION=$V"
 
       - name: Verify embedded UI over HTTP
@@ -174,7 +176,7 @@ jobs:
           GNB_PATCHES="p1-hot-restart-v2,p2-route-proxy"
           # ⚠️ 不得含空格 —— -ldflags 按空格拆参数
           BUILD_INFO="ci@gh-actions_$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LDFLAGS="-s -w \
+          LDFLAGS="-s -w ${{ steps.ver.outputs.flags }} \
             -X github.com/mynet-club/mynet_agent/shared/utils.AppVersion=${VER} \
             -X github.com/mynet-club/mynet_agent/shared/utils.GnbBaseline=${GNB_BASELINE} \
             -X github.com/mynet-club/mynet_agent/shared/utils.GnbPatchStack=${GNB_PATCHES} \
@@ -230,14 +232,15 @@ jobs:
       - name: Publish to ctl
         env:
           VER: ${{ steps.ver.outputs.version }}
-          REF_TYPE: ${{ github.ref_type }}
+          CHANNEL: ${{ steps.ver.outputs.channel }}
+          STABLE: ${{ steps.ver.outputs.stable }}
           CTL_URL: ${{ secrets.CTL_URL }}
           CTL_TOKEN: ${{ secrets.CTL_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           [ -n "$CTL_URL" ]   || { echo "ERROR: 缺 secrets.CTL_URL（ctl 基址）"; exit 1; }
           [ -n "$CTL_TOKEN" ] || { echo "ERROR: 缺 secrets.CTL_RELEASE_TOKEN（scope=release:upload）"; exit 1; }
-          stable=0; if [ "$REF_TYPE" = "tag" ]; then stable=1; fi   # is_stable 必须发 1/0
+          stable="$STABLE"
           # ⚠️ 不要 `f=$(ls dist/*.tgz dist/*.zip | head -1)`：两个 glob 必有一个不匹配，
           #    `ls` 退 2，配 `set -o pipefail` 会让整个 publish 步以 exit 2 失败（实测）。
           shopt -s nullglob
@@ -259,7 +262,7 @@ jobs:
               -H "Authorization: Bearer $CTL_TOKEN" \
               -F "product=mynet-cli" -F "version=${VER}" \
               -F "platform=${{ matrix.goos }}" -F "arch=${{ matrix.ctlarch }}" \
-              -F "is_stable=$stable" -F "file=@$f"
+              -F "channel=$CHANNEL" -F "is_stable=$stable" -F "file=@$f"
           else
             echo "ERROR: 下载探针 HTTP $status，停止发布" >&2
             exit 1

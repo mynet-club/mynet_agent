@@ -112,6 +112,12 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 		t.Fatalf("missing claim token guidance: %s", body)
 	}
 
+	s.UpgradeStatus = func() UpgradeStatusResponse { return UpgradeStatusResponse{Channel: "beta"} }
+	plan, failed := s.mcpGetRemoteInstallPlan(map[string]any{"target_os": "linux", "arch": "amd64"})
+	if failed || plan.(map[string]any)["channel"] != "beta" {
+		t.Fatalf("unexpected inherited plan: %v", plan)
+	}
+	s.UpgradeStatus = nil
 	betaRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      102,
@@ -135,12 +141,16 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 		},
 	})
 	owBody := owRec.Body.String()
-	if !strings.Contains(owBody, "mynet-cli_openwrt_arm64_v0.5.0.ipk") ||
-		!strings.Contains(owBody, "gnb_openwrt_arm64_v1.4.6.tgz") ||
-		strings.Contains(owBody, "gnb_linux_arm64_v1.4.6.tar.gz") ||
-		!strings.Contains(owBody, "luci-app-mynet_0.5.0_all.ipk") ||
+	if strings.Contains(owBody, ".ipk") || strings.Contains(owBody, ".tgz") ||
 		!strings.Contains(owBody, "apk add") || !strings.Contains(owBody, "/overlay") {
-		t.Fatalf("unexpected openwrt plan: %s", owBody)
+		t.Fatalf("unexpected apk plan: %s", owBody)
+	}
+	opkg, failed := s.mcpGetRemoteInstallPlan(map[string]any{"target_os": "openwrt", "arch": "arm64", "openwrt_pkg_mgr": "opkg"})
+	bodyBytes, _ := json.Marshal(opkg)
+	if failed || !strings.Contains(string(bodyBytes), "mynet-cli_openwrt_arm64_v0.5.0.ipk") ||
+		!strings.Contains(string(bodyBytes), "luci-app-mynet_0.5.0_all.ipk") || strings.Contains(string(bodyBytes), ".tgz") ||
+		opkg.(map[string]any)["artifacts_resolved"] != false {
+		t.Fatalf("unexpected opkg plan: %s", bodyBytes)
 	}
 
 	badRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
@@ -154,5 +164,64 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 	})
 	if !strings.Contains(badRec.Body.String(), `"isError":true`) {
 		t.Fatalf("expected isError=true for invalid target_os: %s", badRec.Body.String())
+	}
+}
+
+func TestRemoteInstallChannelPolicy(t *testing.T) {
+	s := NewServer(Config{})
+	for _, tc := range []struct{ configured, explicit, want string }{
+		{"", "", "stable"}, {"stable", "", "stable"}, {"beta", "", "beta"},
+		{"dev", " ", "dev"}, {"beta", " Stable ", "stable"}, {"stable", "beta", "beta"},
+	} {
+		s.UpgradeStatus = func() UpgradeStatusResponse { return UpgradeStatusResponse{Channel: tc.configured} }
+		got, err := s.remoteInstallChannel(tc.explicit)
+		if err != nil || got != tc.want {
+			t.Fatalf("%+v got %q, %v", tc, got, err)
+		}
+		for _, call := range []func(map[string]any) (any, bool){s.mcpRemoteDeployNode, s.mcpRemoteDeployOpenWrt} {
+			resp, failed := call(map[string]any{"channel": tc.explicit, "node_name": "test-node"})
+			if failed {
+				t.Fatal(resp)
+			}
+			qs := resp.(map[string]any)["questions"].([]remoteDeployQuestion)
+			found := false
+			for _, q := range qs {
+				if q.Field == "channel" {
+					found = true
+					if q.Default != tc.want {
+						t.Fatalf("unexpected channel: %+v", q)
+					}
+				}
+			}
+			if found != (strings.TrimSpace(tc.explicit) == "") {
+				t.Fatalf("unexpected questions: %+v", qs)
+			}
+		}
+	}
+	if _, err := s.remoteInstallChannel("invalid"); err == nil {
+		t.Fatal("invalid channel accepted")
+	}
+}
+
+func TestRemoteRCOrderingAndUpgradeChannel(t *testing.T) {
+	var manifest ctlProductManifest
+	if err := json.Unmarshal([]byte(`{"versions":{
+		"v0.5.0-rc.9":{"channel":"beta","artifacts":[{"os":"linux","arch":"amd64","url":"https://example.invalid/9"}]},
+		"v0.5.0-rc.10":{"channel":"beta","artifacts":[{"os":"linux","arch":"amd64","url":"https://example.invalid/10"}]}
+	}}`), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := pickBestRemoteArtifact("mynet-cli", &manifest, "linux", "amd64", "beta", "")
+	if !ok || got.Version != "v0.5.0-rc.10" {
+		t.Fatal(got)
+	}
+	if _, ok := pickBestRemoteArtifact("mynet-cli", &manifest, "linux", "amd64", "stable", ""); ok {
+		t.Fatal("stable selected a prerelease")
+	}
+	for _, target := range []string{"linux", "openwrt"} {
+		steps := strings.Join(buildRemoteSteps(target, "upgrade", "auto", "", "beta"), " ")
+		if strings.Count(steps, "--channel beta") != 2 {
+			t.Fatal(steps)
+		}
 	}
 }

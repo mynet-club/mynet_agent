@@ -81,7 +81,7 @@ func mcpRemoteExtraToolDefinitions() []mcpToolDef {
 					"channel": map[string]any{
 						"type":        "string",
 						"enum":        []string{"stable", "beta", "dev"},
-						"description": "安装包渠道（默认 beta）",
+						"description": "安装包渠道（省略时跟随本机升级渠道）",
 					},
 					"pkg_mgr": map[string]any{
 						"type":        "string",
@@ -422,14 +422,45 @@ func execWindowsPowerShell(execFn remoteExecFunc, transport, target string, port
 	return execFn(ctx, "ssh-win", target, port, localUser, "", ps)
 }
 
+// Require a complete native package set before offering confirmation or transferring files.
+const openWrtManagerProbe = `if command -v apk >/dev/null 2>&1; then echo apk; elif command -v opkg >/dev/null 2>&1; then echo opkg; else echo unknown; fi`
+const openWrtGNBProbe = `for b in gnb gnb_ctl gnb_es gnb_crypto; do [ -x "/etc/mynet/driver/gnb/bin/$b" ] || { echo missing; exit 0; }; done; echo installed` // GUARD-OK 远端 OpenWrt 文件路径，并非 Go driver 包导入
+
+func openWrtPackages(arch, requested, detected, channel string, hasGNB bool) ([]remoteInstallArtifact, []string, error) {
+	if arch == "" || (detected != "opkg" && detected != "apk") {
+		return nil, nil, fmt.Errorf("无法确认 OpenWrt 架构或包管理器")
+	}
+	if requested != "auto" && requested != detected {
+		return nil, nil, fmt.Errorf("指定的 %s 与设备实际使用的 %s 不一致", requested, detected)
+	}
+	products := []string{"mynet-cli", "luci"}
+	if !hasGNB {
+		products = append([]string{"gnb"}, products...)
+	}
+	arts, warnings := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), products, "openwrt", arch, channel, detected)
+	if len(arts) != len(products) {
+		return nil, warnings, fmt.Errorf("OpenWrt/%s（%s，%s）安装包不完整：%s", arch, channel, detected, strings.Join(warnings, "；"))
+	}
+	for _, a := range arts {
+		if !reSafeHex64.MatchString(a.SHA256) {
+			return nil, warnings, fmt.Errorf("产物缺少合法 SHA256: %s", a.File)
+		}
+	}
+	return arts, warnings, nil
+}
+
 func (s *Server) mcpRemoteDeployOpenWrt(args map[string]any) (any, bool) {
 	transport := strings.ToLower(strings.TrimSpace(anyToString(args["transport"])))
 	target := strings.TrimSpace(anyToString(args["target"]))
 	nodeID := strings.TrimSpace(anyToString(args["node_id"]))
 	nodeName := strings.TrimSpace(anyToString(args["node_name"]))
-	channel := strings.ToLower(strings.TrimSpace(anyToString(args["channel"])))
+
 	pkgMgr := strings.ToLower(strings.TrimSpace(anyToString(args["pkg_mgr"])))
-	_, hasChannel := args["channel"]
+	channel, err := s.remoteInstallChannel(args["channel"])
+	if err != nil {
+		return map[string]any{"error": err.Error()}, true
+	}
+	hasChannel := strings.TrimSpace(anyToString(args["channel"])) != ""
 	_, hasPkgMgr := args["pkg_mgr"]
 
 	if transport == "" || target == "" || (nodeID == "" && nodeName == "") {
@@ -454,18 +485,7 @@ func (s *Server) mcpRemoteDeployOpenWrt(args map[string]any) (any, bool) {
 			})
 		}
 		if !hasChannel {
-			qs = append(qs, remoteDeployQuestion{
-				Field:     "channel",
-				Prompt:    "请选择安装包渠道",
-				InputType: "select",
-				Required:  false,
-				Default:   "beta",
-				Options: []remoteDeployOption{
-					{Value: "beta", Label: "Beta（推荐）"},
-					{Value: "stable", Label: "Stable（稳定版）"},
-					{Value: "dev", Label: "Dev（开发测试版）"},
-				},
-			})
+			qs = append(qs, remoteChannelQuestion(channel))
 		}
 		if !hasPkgMgr {
 			qs = append(qs, remoteDeployQuestion{
@@ -530,12 +550,7 @@ func (s *Server) mcpRemoteDeployOpenWrt(args map[string]any) (any, bool) {
 			},
 		}, false
 	}
-	if channel == "" {
-		channel = "beta"
-	}
-	if channel != "stable" && channel != "beta" && channel != "dev" {
-		return map[string]any{"error": "channel 仅支持 stable、beta 或 dev"}, true
-	}
+
 	if pkgMgr == "" {
 		pkgMgr = "auto"
 	}
@@ -571,8 +586,9 @@ echo "ARCH=$(uname -m)"
 if [ -f /etc/openwrt_release ]; then . /etc/openwrt_release; echo "RELEASE=${DISTRIB_DESCRIPTION:-unknown}"; fi
 echo "OVERLAY_FREE=$(df -h /overlay 2>/dev/null | awk 'NR==2{print $4}' || echo unknown)"
 echo "TMP_FREE=$(df -h /tmp 2>/dev/null | awk 'NR==2{print $4}' || echo unknown)"
-echo "PKG_MGR=$(command -v apk >/dev/null 2>&1 && echo apk || echo opkg)"
-echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/null | head -n 1 || echo none)"
+echo "PKG_MGR=$(` + openWrtManagerProbe + `)"
+echo "GNB=$(` + openWrtGNBProbe + `)"
+echo "EXISTING_MYNET=$([ -x /usr/sbin/mynet ] && /usr/sbin/mynet version 2>/dev/null | head -n 1 || echo none)"
 `
 		ctx, cancel := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
 		pfOut, perr := execFn(ctx, "ssh", target, port, localUser, "", probeScript)
@@ -602,9 +618,14 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 			resp["message"] = "OpenWrt 只读检查已完成，请核对设备信息后点击「确认执行」开始安装与认领。"
 			pf := parseKeyValueLines(pfOut)
 			resp["preflight"] = pf
-			if arch := normalizeRemoteArch(pf["arch"]); arch != "" {
-				arts, _ := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), []string{"mynet-cli", "gnb", "luci"}, "openwrt", arch, channel)
-				resp["artifacts"] = arts
+			arts, warnings, packageErr := openWrtPackages(normalizeRemoteArch(pf["arch"]), pkgMgr, pf["pkg_mgr"], channel, pf["gnb"] == "installed")
+			resp["pkg_mgr"] = pf["pkg_mgr"]
+			resp["artifacts"] = arts
+			if packageErr != nil {
+				resp["preflight_ok"] = false
+				resp["warnings"] = warnings
+				resp["preflight_warning"] = packageErr.Error()
+				resp["message"] = packageErr.Error()
 			}
 		}
 		return resp, false
@@ -612,7 +633,7 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 
 	// 执行安装
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
-	pfOut, err := execFn(probeCtx, "ssh", target, port, localUser, "", `uname -m && (command -v apk >/dev/null 2>&1 && echo apk || echo opkg)`)
+	pfOut, err := execFn(probeCtx, "ssh", target, port, localUser, "", `uname -m && (`+openWrtManagerProbe+`) && (`+openWrtGNBProbe+`)`)
 	cancelProbe()
 	if err != nil {
 		return map[string]any{"error": "OpenWrt 前置探测失败: " + err.Error()}, true
@@ -622,14 +643,11 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 		return map[string]any{"error": "无法解析 OpenWrt 架构与包管理器"}, true
 	}
 	arch := normalizeRemoteArch(lines[0])
-	if pkgMgr == "auto" {
-		pkgMgr = lines[1]
+	arts, warnings, packageErr := openWrtPackages(arch, pkgMgr, lines[1], channel, len(lines) > 2 && lines[2] == "installed")
+	if packageErr != nil {
+		return map[string]any{"error": packageErr.Error(), "warnings": warnings}, true
 	}
-
-	arts, warnings := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), []string{"mynet-cli", "gnb", "luci"}, "openwrt", arch, channel)
-	if len(arts) == 0 {
-		return map[string]any{"error": fmt.Sprintf("未找到 openwrt/%s (%s) 安装包", arch, channel), "warnings": warnings}, true
-	}
+	pkgMgr = lines[1]
 
 	pushFn := pushRemoteFile
 	if mcpRemotePushOverride != nil {
@@ -639,9 +657,6 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 	var b strings.Builder
 	b.WriteString("set -eu\nmkdir -p /tmp/mynet-owrt-install\ncd /tmp/mynet-owrt-install\n")
 	for _, a := range arts {
-		if !reSafeHex64.MatchString(a.SHA256) {
-			return map[string]any{"error": "产物缺少合法 SHA256: " + a.File}, true
-		}
 		dlCtx, cancelDL := context.WithTimeout(context.Background(), remoteDeployDownloadTimeout)
 		pkgBytes, dlErr := downloadAndVerifyArtifact(dlCtx, a)
 		cancelDL()

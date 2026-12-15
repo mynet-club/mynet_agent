@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/shared/releasepolicy"
 )
 
 // Policy 静默升级策略配置（持久化于 $MYNET_HOME/conf/upgrade.json）。
@@ -104,22 +106,7 @@ func SavePolicy(confDir string, p Policy) error {
 // ChannelAllows 判断订阅渠道是否允许接收某产物的发布渠道。
 // stable 只收 stable；beta 收 stable+beta；dev 收全渠道。
 func ChannelAllows(subChannel, artifactChannel string) bool {
-	sub := strings.ToLower(strings.TrimSpace(subChannel))
-	if sub == "" {
-		sub = "stable"
-	}
-	art := strings.ToLower(strings.TrimSpace(artifactChannel))
-	if art == "" {
-		art = "stable"
-	}
-	switch sub {
-	case "dev":
-		return true
-	case "beta":
-		return art == "stable" || art == "beta"
-	default:
-		return art == "stable"
-	}
+	return releasepolicy.ChannelAllows(subChannel, artifactChannel)
 }
 
 // InRolloutBucket 基于 (nodeID, version) 的确定性灰度分桶（0..99）。
