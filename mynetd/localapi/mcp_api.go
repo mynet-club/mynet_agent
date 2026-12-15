@@ -42,6 +42,8 @@ var mcpMutatingTools = map[string]bool{
 	"remote_deploy_node":        true,
 	"remote_set_gateway_dns":    true,
 	"remote_deploy_openwrt":     true,
+	"apply_network_tuning":      true,
+	"contribute_kb_case":        true,
 }
 
 type mcpRPCRequest struct {
@@ -104,6 +106,9 @@ var mcpToolShortTitles = map[string]string{
 	"remote_set_gateway_dns":          "远程设置网关与 DNS",
 	"remote_deploy_openwrt":           "远程安装 OpenWrt 路由器",
 	"remote_check_health":             "检查远程节点健康",
+	"diagnose_network_tuning":         "排查网络与调优建议",
+	"apply_network_tuning":            "执行网络调优与修复",
+	"contribute_kb_case":              "沉淀排障经验到知识库",
 }
 
 var mcpRepairActionArgv = map[string][]string{
@@ -294,6 +299,7 @@ func mcpToolDefinitions() []mcpToolDef {
 	defs = append(defs, mcpLifecycleToolDefinitions()...)
 	defs = append(defs, mcpRemoteOpsToolDefinitions()...)
 	defs = append(defs, mcpRemoteHealthToolDefinitions()...)
+	defs = append(defs, mcpKBTroubleshootToolDefinitions()...)
 	for i := range defs {
 		if defs[i].Title == "" {
 			if title, ok := mcpToolShortTitles[defs[i].Name]; ok {
@@ -797,6 +803,9 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 			return out, isErr
 		}
 		if out, isErr, handled := s.executeMCPRemoteHealthTool(name, args); handled {
+			return out, isErr
+		}
+		if out, isErr, handled := s.executeMCPKBTroubleshootTool(name, args); handled {
 			return out, isErr
 		}
 		return map[string]any{"error": "unknown tool: " + name}, true
