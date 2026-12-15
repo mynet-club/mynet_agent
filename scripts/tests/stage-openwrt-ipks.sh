@@ -18,9 +18,9 @@ stage() {
 
 stage
 cmp "$scratch/output/packages/mynet-agent_0.5.0-r2_x86_64.ipk" \
-    "$scratch/dist/mynet_agent_openwrt_amd64_v0.0.0-test.ipk"
+    "$scratch/dist/mynet-cli_openwrt_amd64_v0.0.0-test.ipk"
 cmp "$scratch/output/luci-app-mynet_2.2.0-r2_all.ipk" \
-    "$scratch/dist/lua_openwrt_all_v0.0.0-test.ipk"
+    "$scratch/dist/luci_openwrt_all_v0.0.0-test.ipk"
 test "$(find "$scratch/dist" -type f | wc -l)" -eq 2
 
 cp "$scratch/sdk-cache/mynet-agent_0.4.0-r1_x86_64.ipk" "$scratch/output/"

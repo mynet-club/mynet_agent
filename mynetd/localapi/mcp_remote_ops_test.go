@@ -15,13 +15,13 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"schema_version": "2",
 			"products": map[string]any{
-				"mynet_agent": map[string]any{"latest": "v0.5.0", "manifest_url": "/d/mynet_agent/manifest.json"},
-				"gnb":         map[string]any{"latest": "v1.4.6", "manifest_url": "/d/gnb/manifest.json"},
-				"luci":        map[string]any{"latest": "v0.5.0", "manifest_url": "/d/luci/manifest.json"},
+				"mynet-cli": map[string]any{"latest": "v0.5.0", "manifest_url": "/d/mynet-cli/manifest.json"},
+				"gnb":       map[string]any{"latest": "v1.4.6", "manifest_url": "/d/gnb/manifest.json"},
+				"luci":      map[string]any{"latest": "v0.5.0", "manifest_url": "/d/luci/manifest.json"},
 			},
 		})
 	})
-	mux.HandleFunc("/d/mynet_agent/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/d/mynet-cli/manifest.json", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"latest_stable": "v0.5.0",
 			"versions": map[string]any{
@@ -29,22 +29,22 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 					"channel": "stable",
 					"paused":  false,
 					"artifacts": []map[string]any{
-						{"os": "linux", "arch": "amd64", "file": "mynet_agent_linux_amd64_v0.5.0.tar.gz", "url": "https://example.invalid/files/mynet_agent_linux_amd64_v0.5.0.tar.gz", "sha256": "aaaa1111", "signature": "ok"},
-						{"os": "openwrt", "arch": "arm64", "file": "mynet_agent_openwrt_arm64_v0.5.0.ipk", "url": "https://example.invalid/files/mynet_agent_openwrt_arm64_v0.5.0.ipk", "sha256": "bbbb2222", "signature": "ok"},
+						{"os": "linux", "arch": "amd64", "file": "mynet-cli_linux_amd64_v0.5.0.tar.gz", "url": "https://example.invalid/files/mynet-cli_linux_amd64_v0.5.0.tar.gz", "sha256": "aaaa1111", "signature": "ok"},
+						{"os": "openwrt", "arch": "arm64", "file": "mynet-cli_openwrt_arm64_v0.5.0.ipk", "url": "https://example.invalid/files/mynet-cli_openwrt_arm64_v0.5.0.ipk", "sha256": "bbbb2222", "signature": "ok"},
 					},
 				},
 				"v0.5.1-rc.1": map[string]any{
 					"channel": "beta",
 					"paused":  false,
 					"artifacts": []map[string]any{
-						{"os": "linux", "arch": "amd64", "file": "mynet_agent_linux_amd64_v0.5.1-rc.1.tar.gz", "url": "https://example.invalid/files/mynet_agent_linux_amd64_v0.5.1-rc.1.tar.gz", "sha256": "cccc3333"},
+						{"os": "linux", "arch": "amd64", "file": "mynet-cli_linux_amd64_v0.5.1-rc.1.tar.gz", "url": "https://example.invalid/files/mynet-cli_linux_amd64_v0.5.1-rc.1.tar.gz", "sha256": "cccc3333"},
 					},
 				},
 				"v0.6.0": map[string]any{
 					"channel": "stable",
 					"paused":  true,
 					"artifacts": []map[string]any{
-						{"os": "linux", "arch": "amd64", "file": "mynet_agent_linux_amd64_v0.6.0.tar.gz", "url": "https://example.invalid/files/mynet_agent_linux_amd64_v0.6.0.tar.gz"},
+						{"os": "linux", "arch": "amd64", "file": "mynet-cli_linux_amd64_v0.6.0.tar.gz", "url": "https://example.invalid/files/mynet-cli_linux_amd64_v0.6.0.tar.gz"},
 					},
 				},
 			},
@@ -105,7 +105,7 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("linux install plan failed: %s", body)
 	}
-	if !strings.Contains(body, "mynet_agent_linux_amd64_v0.5.0.tar.gz") || strings.Contains(body, "v0.6.0") || strings.Contains(body, "v0.5.1-rc.1") {
+	if !strings.Contains(body, "mynet-cli_linux_amd64_v0.5.0.tar.gz") || strings.Contains(body, "v0.6.0") || strings.Contains(body, "v0.5.1-rc.1") {
 		t.Fatalf("unexpected stable selection: %s", body)
 	}
 	if !strings.Contains(body, "node_issue_claim_token") {
@@ -121,7 +121,7 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 			"arguments": map[string]any{"target_os": "linux", "arch": "amd64", "channel": "beta", "action": "upgrade"},
 		},
 	})
-	if !strings.Contains(betaRec.Body.String(), "mynet_agent_linux_amd64_v0.5.1-rc.1.tar.gz") || !strings.Contains(betaRec.Body.String(), "mynet update") {
+	if !strings.Contains(betaRec.Body.String(), "mynet-cli_linux_amd64_v0.5.1-rc.1.tar.gz") || !strings.Contains(betaRec.Body.String(), "mynet update") {
 		t.Fatalf("unexpected beta upgrade plan: %s", betaRec.Body.String())
 	}
 
@@ -135,7 +135,7 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 		},
 	})
 	owBody := owRec.Body.String()
-	if !strings.Contains(owBody, "mynet_agent_openwrt_arm64_v0.5.0.ipk") ||
+	if !strings.Contains(owBody, "mynet-cli_openwrt_arm64_v0.5.0.ipk") ||
 		!strings.Contains(owBody, "gnb_openwrt_arm64_v1.4.6.tgz") ||
 		strings.Contains(owBody, "gnb_linux_arm64_v1.4.6.tar.gz") ||
 		!strings.Contains(owBody, "luci-app-mynet_0.5.0_all.ipk") ||

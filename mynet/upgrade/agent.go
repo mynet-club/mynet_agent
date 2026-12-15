@@ -27,12 +27,12 @@ func AgentProduct(bin string) (string, error) {
 		if s.Key == "-tags" {
 			for _, tag := range strings.Split(s.Value, ",") {
 				if tag == "embed" {
-					return "mynet_lite", nil
+					return "mynet-lite", nil
 				}
 			}
 		}
 	}
-	return "mynet_agent", nil
+	return "mynet-cli", nil
 }
 
 func InstalledAgentProduct() (string, error) {
@@ -46,7 +46,7 @@ func InstalledAgentProduct() (string, error) {
 	}
 	product, err := AgentProduct(filepath.Join(dir, name))
 	if errors.Is(err, os.ErrNotExist) {
-		return "mynet_agent", nil
+		return "mynet-cli", nil
 	}
 	return product, err
 }

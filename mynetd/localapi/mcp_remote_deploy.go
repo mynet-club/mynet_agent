@@ -628,17 +628,17 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 
 	// 2. 向 ctl.mynet.club 解析目标包与 SHA256
 	ctlBase := resolveMCPCTLBaseURL()
-	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, []string{"mynet_agent"}, "linux", arch, channel)
+	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, []string{"mynet-cli"}, "linux", arch, channel)
 	var agentArt *remoteInstallArtifact
 	for i := range artifacts {
-		if artifacts[i].Product == "mynet_agent" {
+		if artifacts[i].Product == "mynet-cli" {
 			agentArt = &artifacts[i]
 			break
 		}
 	}
 	if agentArt == nil {
 		return map[string]any{
-			"error":    fmt.Sprintf("未在 %s (%s 渠道) 找到 linux/%s 的 mynet_agent 产物", ctlBase, channel, arch),
+			"error":    fmt.Sprintf("未在 %s (%s 渠道) 找到 linux/%s 的 mynet-cli 产物", ctlBase, channel, arch),
 			"warnings": warnings,
 		}, true
 	}

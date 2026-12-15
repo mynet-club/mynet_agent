@@ -86,14 +86,14 @@ func TestCmdUpdateCheckAndManualRollback(t *testing.T) {
 	platParts := strings.SplitN(upgrade.HostPlatform(), "/", 2)
 	osName, archName := platParts[0], platParts[1]
 
-	// 1. Mock ctl server returning v0.5.1 for mynet_agent
+	// 1. Mock ctl server returning v0.5.1 for mynet-cli
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/d/apps.json":
-			fmt.Fprintf(w, `{"schema_version":"2","products":{"mynet_agent":{"name":"mynet_agent","latest":"v0.5.1","manifest_url":"/d/mynet_agent/manifest.json"}}}`)
-		case "/d/mynet_agent/manifest.json":
-			fmt.Fprintf(w, `{"schema_version":"2","project":"mynet_agent","latest_stable":"v0.5.1","versions":{"v0.5.1":{"channel":"stable","rollout_percent":100,"artifacts":[{"os":%q,"arch":%q,"file":"mynet.tgz","url":"%s/d/mynet.tgz","sha256":"abc","ext":"tgz","kind":"archive"}]}}}`, osName, archName, srv.URL)
+			fmt.Fprintf(w, `{"schema_version":"2","products":{"mynet-cli":{"name":"mynet-cli","latest":"v0.5.1","manifest_url":"/d/mynet-cli/manifest.json"}}}`)
+		case "/d/mynet-cli/manifest.json":
+			fmt.Fprintf(w, `{"schema_version":"2","project":"mynet-cli","latest_stable":"v0.5.1","versions":{"v0.5.1":{"channel":"stable","rollout_percent":100,"artifacts":[{"os":%q,"arch":%q,"file":"mynet.tgz","url":"%s/d/mynet.tgz","sha256":"abc","ext":"tgz","kind":"archive"}]}}}`, osName, archName, srv.URL)
 		default:
 			http.NotFound(w, r)
 		}

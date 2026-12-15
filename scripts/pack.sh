@@ -1,11 +1,11 @@
 #!/bin/sh
 # 把一个产物目录打成 ctl 认的压缩包（V2-4）。
 #
-#   sh scripts/pack.sh dist/mynet_agent_linux_amd64_v1.0.0
-#   → dist/mynet_agent_linux_amd64_v1.0.0.tgz
+#   sh scripts/pack.sh dist/mynet-cli_linux_amd64_v1.0.0
+#   → dist/mynet-cli_linux_amd64_v1.0.0.tgz
 #
-# 扩展名由平台决定，对齐 ctl 的 PLATFORMS 表（ReleaseDomainService.php:34-41）：
-#   darwin/windows → zip，其余 → tgz。
+# 扩展名由平台决定，对齐 ctl 的规范（ReleaseDomainService.php）：
+#   windows → zip，其余（darwin/linux/openwrt/...）→ tgz。
 # ctl 的 parseFilename 只接受 tgz|zip|tar.gz|ipk，写错扩展名会导致下载 404。
 #
 # 归档内保留顶层目录（与产物同名），解包后目录自解释，不必猜里面是什么。
@@ -26,7 +26,7 @@ base=$(basename "$dir")
 parent=$(dirname "$dir")
 
 case "$base" in
-  *_windows_*|*_darwin_*) ext=zip ;;
+  *_windows_*) ext=zip ;;
   *)           ext=tgz ;;
 esac
 

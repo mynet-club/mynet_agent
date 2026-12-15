@@ -1,6 +1,6 @@
 # MyNet 安装指南 — Windows
 
-> 产物：`mynet_agent_windows_amd64_v*.zip`
+> 产物：`mynet-cli_windows_amd64_v*.zip`
 > 包内：`mynet.exe` `mynetd.exe` `mynet_tray.exe` + 本文件（WebUI 已 embed 进 mynetd.exe）
 > 形态：**win = 安装器 + 托盘 + 装完自动开 WebUI**（zip 手工落位是当前过渡形态）
 > 实测环境：Windows 10/11 x64（wintun 虚拟网卡）
@@ -22,7 +22,7 @@
 
 ```powershell
 # 1) 解压 zip，打开「管理员 PowerShell」
-cd mynet_agent_windows_amd64_v*
+cd mynet-cli_windows_amd64_v*
 
 # 2) 二进制落位
 New-Item -ItemType Directory -Force -Path C:\mynet\bin, C:\mynet\etc | Out-Null

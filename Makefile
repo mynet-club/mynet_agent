@@ -98,7 +98,7 @@ DIST_MATRIX := \
   openbsd:openbsd:arm64:arm64: \
   windows:windows:amd64:amd64:
 
-# 打包器：darwin/windows 用 zip，其余 tgz（对齐 ctl PLATFORMS 的 ext）
+# 打包器：windows 用 zip，其余（darwin/linux/openwrt/...）统一 tgz
 PACK = sh scripts/pack.sh
 # ⚠️ webui.html 不进产物（G1-c 删除）：WebUI 由 embed 烘进 mynetd（webui_fs_embed.go），
 #    拷贝零消费者（mynet/upgrade/install.go:34 不替换、desktop 侧 if -f / /nonfatal 容缺），
@@ -111,7 +111,7 @@ DESKTOP_INSTALL ?= ../mynet_desktop/docs/INSTALL.md
 
 # ── R4-1 / V2-3 / V2-4 产物 ─────────────────────────────────
 #
-# 命名 SSOT：前缀 mynet_agent_*（AGENTS.md §1.5，guard C3 强制），
+# 命名 SSOT：前缀 mynet-cli_*（AGENTS.md §1.5，guard C3 强制），
 # 完整文件名对齐 ctl 的 ReleaseDomainService::generateFilename：
 #
 #   {prefix}_{platform}_{arch}_{version}.{ext}
@@ -135,7 +135,7 @@ dist:
 		goos=$${r%%:*}; r=$${r#*:}; \
 		goarch=$${r%%:*}; r=$${r#*:}; \
 		ctlarch=$${r%%:*}; tags=$${r#*:}; \
-		name=mynet_agent_$${platform}_$${ctlarch}_$(VERSION); \
+		name=mynet-cli_$${platform}_$${ctlarch}_$(VERSION); \
 		out=dist/$$name; \
 		mkdir -p $$out; \
 		ext=""; if [ "$$goos" = windows ]; then ext=".exe"; fi; \
@@ -171,7 +171,7 @@ dist:
 		echo "  $$name"; \
 	done
 	@$(MAKE) --no-print-directory checksums
-	@echo "✓ dist/ 就绪：mynet_agent_{platform}_{arch}_$(VERSION).{tgz|zip} + checksums.txt"
+	@echo "✓ dist/ 就绪：mynet-cli_{platform}_{arch}_$(VERSION).{tgz|zip} + checksums.txt"
 
 # version 打印当前版本（供脚本与排障使用）
 version:

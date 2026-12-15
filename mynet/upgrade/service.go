@@ -31,9 +31,9 @@ const (
 func (c Component) ProductName() string {
 	switch c {
 	case ComponentMynet:
-		return "mynet_agent"
+		return "mynet-cli"
 	case ComponentTray:
-		return "mynet_lite"
+		return "mynet-lite"
 	default:
 		return string(c)
 	}

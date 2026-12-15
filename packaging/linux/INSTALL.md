@@ -1,6 +1,6 @@
 # MyNet 安装指南 — Linux
 
-> 产物：`mynet_agent_linux_<arch>_*.tgz`
+> 产物：`mynet-cli_linux_<arch>_*.tgz`
 > 包内：`mynet` `mynetd` + 本文件
 > 适用：Debian/Ubuntu/CentOS 等（含云主机）
 > 形态：**linux = 纯 CLI 安装，无托盘**；WebUI 已 embed 进 mynetd，
@@ -22,8 +22,8 @@
 ## 2. 安装步骤
 
 ```bash
-tar xzf mynet_agent_linux_amd64_v*.tgz
-cd mynet_agent_linux_amd64_v*
+tar xzf mynet-cli_linux_amd64_v*.tgz
+cd mynet-cli_linux_amd64_v*
 
 # 1) 二进制落位（mynet/mynetd 进 /opt/mynet/bin；WebUI 已 embed，无 webui.html）
 sudo mkdir -p /opt/mynet/bin /opt/mynet/etc

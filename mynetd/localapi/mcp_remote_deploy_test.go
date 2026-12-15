@@ -79,9 +79,9 @@ func TestMCPRemoteDeployNodeEndToEndMock(t *testing.T) {
 	ctlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/d/apps.json":
-			_, _ = w.Write([]byte(`{"products":{"mynet_agent":{"latest":"v0.5.0-rc.6","manifest_url":"/d/mynet_agent/manifest.json"}}}`))
-		case "/d/mynet_agent/manifest.json":
-			_, _ = w.Write([]byte(`{"latest_stable":"v0.1.2","versions":{"v0.5.0-rc.6":{"channel":"beta","artifacts":[{"os":"linux","arch":"arm64","file":"mynet_agent_linux_arm64_v0.5.0-rc.6.tar.gz","url":"https://ctl.mynet.club/d/mynet_agent/mynet_agent_linux_arm64_v0.5.0-rc.6.tar.gz","sha256":"` + fakeSHA + `","signature":"sig1"}]}}}`))
+			_, _ = w.Write([]byte(`{"products":{"mynet-cli":{"latest":"v0.5.0-rc.6","manifest_url":"/d/mynet-cli/manifest.json"}}}`))
+		case "/d/mynet-cli/manifest.json":
+			_, _ = w.Write([]byte(`{"latest_stable":"v0.1.2","versions":{"v0.5.0-rc.6":{"channel":"beta","artifacts":[{"os":"linux","arch":"arm64","file":"mynet-cli_linux_arm64_v0.5.0-rc.6.tar.gz","url":"https://ctl.mynet.club/d/mynet-cli/mynet-cli_linux_arm64_v0.5.0-rc.6.tar.gz","sha256":"` + fakeSHA + `","signature":"sig1"}]}}}`))
 		default:
 			w.WriteHeader(404)
 		}

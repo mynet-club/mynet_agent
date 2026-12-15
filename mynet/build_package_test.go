@@ -58,15 +58,13 @@ func TestBuildSourcesFingerprintTracksAssets(t *testing.T) {
 func TestPackageRequiresCompleteInputsAndPreservesSources(t *testing.T) {
 	for _, platform := range []string{"linux", "darwin", "windows"} {
 		t.Run(platform, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "mynet_agent_"+platform+"_amd64_v0.0.0-test")
+			dir := filepath.Join(t.TempDir(), "mynet-cli_"+platform+"_amd64_v0.0.0-test")
 			if err := os.Mkdir(dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			suffix, ext := "", ".tgz"
 			if platform == "windows" {
 				suffix = ".exe"
-			}
-			if platform != "linux" {
 				ext = ".zip"
 			}
 			write := func(name, body string) {

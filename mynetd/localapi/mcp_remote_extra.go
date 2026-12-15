@@ -603,7 +603,7 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 			pf := parseKeyValueLines(pfOut)
 			resp["preflight"] = pf
 			if arch := normalizeRemoteArch(pf["arch"]); arch != "" {
-				arts, _ := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), []string{"mynet_agent", "gnb", "luci"}, "openwrt", arch, channel)
+				arts, _ := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), []string{"mynet-cli", "gnb", "luci"}, "openwrt", arch, channel)
 				resp["artifacts"] = arts
 			}
 		}
@@ -626,7 +626,7 @@ echo "EXISTING_MYNET=$([ -x /usr/bin/mynet ] && /usr/bin/mynet version 2>/dev/nu
 		pkgMgr = lines[1]
 	}
 
-	arts, warnings := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), []string{"mynet_agent", "gnb", "luci"}, "openwrt", arch, channel)
+	arts, warnings := fetchRemoteArtifacts(context.Background(), resolveMCPCTLBaseURL(), []string{"mynet-cli", "gnb", "luci"}, "openwrt", arch, channel)
 	if len(arts) == 0 {
 		return map[string]any{"error": fmt.Sprintf("未找到 openwrt/%s (%s) 安装包", arch, channel), "warnings": warnings}, true
 	}

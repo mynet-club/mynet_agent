@@ -15,5 +15,5 @@ if (( ${#agent[@]} != 1 || ${#luci[@]} != 1 )); then
     exit 1
 fi
 
-cp -v -- "${agent[0]}" "$dist/mynet_agent_openwrt_${arch}_${version}.ipk"
-cp -v -- "${luci[0]}" "$dist/lua_openwrt_all_${version}.ipk"
+cp -v -- "${agent[0]}" "$dist/mynet-cli_openwrt_${arch}_${version}.ipk"
+cp -v -- "${luci[0]}" "$dist/luci_openwrt_all_${version}.ipk"

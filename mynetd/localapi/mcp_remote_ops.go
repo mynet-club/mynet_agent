@@ -148,7 +148,7 @@ func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
 
 	ctlBase := resolveMCPCTLBaseURL()
 	gw := firstGateway()
-	products := []string{"mynet_agent", "gnb", "utc"}
+	products := []string{"mynet-cli", "gnb", "utc"}
 	if targetOS == "openwrt" {
 		products = append(products, "luci")
 	}
@@ -327,7 +327,7 @@ func pickBestRemoteArtifact(prod string, m *ctlProductManifest, targetOS, arch, 
 		}
 	}
 
-	// OpenWrt 的 mynet_agent / gnb / luci 必须严格匹配 openwrt（OpenWrt SDK musl 产物），
+	// OpenWrt 的 mynet-cli / gnb / luci 必须严格匹配 openwrt（OpenWrt SDK musl 产物），
 	// 严禁把 Linux glibc 通用包回退塞进 OpenWrt 路由器；仅纯静态 Go 产物 utc 允许回退 linux。
 	tryOS := []string{targetOS}
 	if targetOS == "openwrt" && prod == "utc" {
@@ -449,11 +449,11 @@ func buildRemoteSteps(targetOS, action, pkgMgr, gw string) []string {
 				"3. 变更配置或重启前先向用户确认，避免中断路由器网络。",
 			}
 		default:
-			mgrStep := "2. 校验 SHA256 后按包管理器（opkg install / apk add --allow-untrusted）安装 mynet_agent / gnb / luci（25.12 走 apk，23.05/24.10 走 opkg，坚持 ucode 零 Lua）。"
+			mgrStep := "2. 校验 SHA256 后按包管理器（opkg install / apk add --allow-untrusted）安装 mynet-cli / gnb / luci（25.12 走 apk，23.05/24.10 走 opkg，坚持 ucode 零 Lua）。"
 			if pkgMgr == "opkg" {
-				mgrStep = "2. 校验 SHA256 后通过 opkg install 安装 mynet_agent / gnb / luci（确认 /overlay 空间充足）。"
+				mgrStep = "2. 校验 SHA256 后通过 opkg install 安装 mynet-cli / gnb / luci（确认 /overlay 空间充足）。"
 			} else if pkgMgr == "apk" {
-				mgrStep = "2. 校验 SHA256 后通过 apk add 安装 mynet_agent / gnb / luci（OpenWrt 25.12+）。"
+				mgrStep = "2. 校验 SHA256 后通过 apk add 安装 mynet-cli / gnb / luci（OpenWrt 25.12+）。"
 			}
 			return []string{
 				"1. 通过 SSH 跑前置检查（架构、OpenWrt 版本、/overlay 剩余空间）。",

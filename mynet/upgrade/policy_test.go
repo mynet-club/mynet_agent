@@ -97,7 +97,7 @@ func TestSelectCandidate_RespectsPausedBlocklistChannelMinVersion(t *testing.T) 
 func TestSelectCandidate_DistinguishesNoChannelArtifactFromUpToDate(t *testing.T) {
 	all := []Artifact{
 		{Component: ComponentGNB, Product: "gnb", Platform: "linux/amd64", Version: "v1.6.9", Kind: "archive", Channel: "stable", RolloutPercent: 100},
-		{Component: ComponentMynet, Product: "mynet_lite", Platform: "darwin/arm64", Version: "v0.5.0-rc.5", Kind: "archive", Channel: "beta", RolloutPercent: 100},
+		{Component: ComponentMynet, Product: "mynet-lite", Platform: "darwin/arm64", Version: "v0.5.0-rc.5", Kind: "archive", Channel: "beta", RolloutPercent: 100},
 	}
 
 	// darwin/arm64 下 gnb 无任何产物 → 必须返回「当前渠道无可用产物」，而非误报「已是最新」
@@ -116,7 +116,7 @@ func TestSelectCandidate_DistinguishesNoChannelArtifactFromUpToDate(t *testing.T
 	// 已是当前渠道最高版本 → 必须返回「已是最新」（幂等）
 	got, reason = SelectCandidate(all, CandidateRequest{
 		Component:      ComponentMynet,
-		Product:        "mynet_lite",
+		Product:        "mynet-lite",
 		Platform:       "darwin/arm64",
 		CurrentVersion: "v0.5.0-rc.5",
 		Channel:        "beta",
@@ -126,16 +126,16 @@ func TestSelectCandidate_DistinguishesNoChannelArtifactFromUpToDate(t *testing.T
 		t.Fatalf("want (nil, 已是最新), got (%v, %q)", got, reason)
 	}
 
-	// Slim (mynet_agent) 请求不得误匹配 Embed (mynet_lite) 产物
+	// Slim (mynet-cli) 请求不得误匹配 Embed (mynet-lite) 产物
 	got, reason = SelectCandidate(all, CandidateRequest{
 		Component:      ComponentMynet,
-		Product:        "mynet_agent",
+		Product:        "mynet-cli",
 		Platform:       "darwin/arm64",
 		CurrentVersion: "v0.5.0-rc.4",
 		Channel:        "beta",
 		NodeID:         "n1",
 	})
 	if got != nil || reason != "当前渠道无可用产物" {
-		t.Fatalf("Slim must not match mynet_lite artifact: got (%v, %q)", got, reason)
+		t.Fatalf("Slim must not match mynet-lite artifact: got (%v, %q)", got, reason)
 	}
 }

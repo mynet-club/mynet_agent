@@ -45,7 +45,7 @@ func buildTarGzBytes(t *testing.T, files map[string][]byte) []byte {
 // TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback 完整端到端演练：
 //  1. 两步协议拉取 /d/apps.json -> /d/{product}/manifest.json
 //  2. 1 字节签名篡改被拒且旧二进制零修改
-//  3. 合法 Ed25519 签名静默安装 utc + mynet_agent 并写入 upgrade_pending.json
+//  3. 合法 Ed25519 签名静默安装 utc + mynet-cli 并写入 upgrade_pending.json
 //  4. 连续 4 次启动失败触发看门狗自动回滚、恢复旧二进制并拉黑故障版本
 //  5. 下一轮 SelectCandidate 自动跳过已拉黑的故障版本
 func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) {
@@ -58,8 +58,8 @@ func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) 
 	osName, archName := splitPlatformArch(plat)
 
 	agentTgz := buildTarGzBytes(t, map[string][]byte{
-		"mynet_agent/mynet":  []byte("#!/bin/sh\necho 'mynet v0.5.0'\n"),
-		"mynet_agent/mynetd": []byte("#!/bin/sh\necho 'mynetd v0.5.0'\n"),
+		"mynet-cli/mynet":  []byte("#!/bin/sh\necho 'mynet v0.5.0'\n"),
+		"mynet-cli/mynetd": []byte("#!/bin/sh\necho 'mynetd v0.5.0'\n"),
 	})
 	utcTgz := buildTarGzBytes(t, map[string][]byte{
 		"utc/utcd": []byte("#!/bin/sh\necho 'utcd v0.5.0'\n"),
@@ -71,11 +71,11 @@ func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) 
 	utcSum := hex.EncodeToString(utcSumArr[:])
 
 	agentSig, err := SignArtifact(privB64, ArtifactSignMeta{
-		Product:  "mynet_agent",
+		Product:  "mynet-cli",
 		Version:  "v0.5.0",
 		Platform: osName,
 		Arch:     archName,
-		Filename: "mynet_agent-v0.5.0.tgz",
+		Filename: "mynet-cli-v0.5.0.tgz",
 		Size:     int64(len(agentTgz)),
 		SHA256:   agentSum,
 	})
@@ -100,8 +100,8 @@ func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) 
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/d/apps.json":
-			fmt.Fprintf(w, `{"schema_version":"2","products":{"mynet_agent":{"name":"mynet_agent","latest":"v0.5.0","manifest_url":"/d/mynet_agent/manifest.json"},"utc":{"name":"utc","latest":"v0.5.0","manifest_url":"/d/utc/manifest.json"}}}`)
-		case "/d/mynet_agent/manifest.json":
+			fmt.Fprintf(w, `{"schema_version":"2","products":{"mynet-cli":{"name":"mynet-cli","latest":"v0.5.0","manifest_url":"/d/mynet-cli/manifest.json"},"utc":{"name":"utc","latest":"v0.5.0","manifest_url":"/d/utc/manifest.json"}}}`)
+		case "/d/mynet-cli/manifest.json":
 			sig := agentSig
 			if tamperSig {
 				sig = sig[:len(sig)-1] + "X"
@@ -109,12 +109,12 @@ func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) 
 					sig = sig[:len(sig)-1] + "Y"
 				}
 			}
-			fmt.Fprintf(w, `{"schema_version":"2","project":"mynet_agent","latest_stable":"v0.5.0","versions":{"v0.5.0":{"channel":"stable","rollout_percent":100,"artifacts":[{"os":%q,"arch":%q,"file":"mynet_agent-v0.5.0.tgz","url":"%s/d/mynet_agent-v0.5.0.tgz","sha256":%q,"size":%d,"signature":%q,"ext":"tgz","kind":"archive"}]}}}`,
+			fmt.Fprintf(w, `{"schema_version":"2","project":"mynet-cli","latest_stable":"v0.5.0","versions":{"v0.5.0":{"channel":"stable","rollout_percent":100,"artifacts":[{"os":%q,"arch":%q,"file":"mynet-cli-v0.5.0.tgz","url":"%s/d/mynet-cli-v0.5.0.tgz","sha256":%q,"size":%d,"signature":%q,"ext":"tgz","kind":"archive"}]}}}`,
 				osName, archName, srv.URL, agentSum, len(agentTgz), sig)
 		case "/d/utc/manifest.json":
 			fmt.Fprintf(w, `{"schema_version":"2","project":"utc","latest_stable":"v0.5.0","versions":{"v0.5.0":{"channel":"stable","rollout_percent":100,"artifacts":[{"os":%q,"arch":%q,"file":"utc-v0.5.0.tgz","url":"%s/d/utc-v0.5.0.tgz","sha256":%q,"size":%d,"signature":%q,"ext":"tgz","kind":"archive"}]}}}`,
 				osName, archName, srv.URL, utcSum, len(utcTgz), utcSig)
-		case "/d/mynet_agent-v0.5.0.tgz":
+		case "/d/mynet-cli-v0.5.0.tgz":
 			_, _ = w.Write(agentTgz)
 		case "/d/utc-v0.5.0.tgz":
 			_, _ = w.Write(utcTgz)
@@ -161,7 +161,7 @@ func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) 
 		t.Fatal("验签失败后旧二进制不应被改动")
 	}
 
-	// 场景 B：合法签名静默升级 utc -> mynet_agent
+	// 场景 B：合法签名静默升级 utc -> mynet-cli
 	tamperSig = false
 	all, err = svc.Fetch(srv.URL)
 	if err != nil {
@@ -191,7 +191,7 @@ func TestE2E_FullSilentUpgradeTamperRejectionAndCrashLoopRollback(t *testing.T) 
 		RequireSignature: true, TrustedPublicKeys: []string{pubB64},
 		HealthCheck: func(string) error { return nil },
 	}); err != nil {
-		t.Fatalf("安装 mynet_agent 失败: %v", err)
+		t.Fatalf("安装 mynet-cli 失败: %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(binDir, "mynet")); bytes.Equal(got, origMynet) {
 		t.Fatal("升级后 mynet 应为新版二进制")

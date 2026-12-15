@@ -60,9 +60,9 @@ elif command -v shasum >/dev/null 2>&1; then SHA_TOOL="shasum -a 256"
 else echo "✗ 找不到 sha256sum / shasum —— 无法核校验和，拒绝上传" >&2; exit 1; fi
 
 case "$PRODUCT_FILTER" in
-  all) PRODUCTS="mynet_agent mynet_lite mynet_desktop" ;;
-  mynet_agent|mynet_lite|mynet_desktop) PRODUCTS="$PRODUCT_FILTER" ;;
-  *) echo "✗ 不支持的 --product: $PRODUCT_FILTER（可选 mynet_agent|mynet_lite|mynet_desktop|all）" >&2; exit 2 ;;
+  all) PRODUCTS="mynet-cli mynet-lite mynet" ;;
+  mynet-cli|mynet-lite|mynet) PRODUCTS="$PRODUCT_FILTER" ;;
+  *) echo "✗ 不支持的 --product: $PRODUCT_FILTER（可选 mynet-cli|mynet-lite|mynet|all）" >&2; exit 2 ;;
 esac
 
 echo "▸ 模式：$([ "$MODE" = upload ] && echo '真上传' || echo 'dry-run（不碰网络）')"

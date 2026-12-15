@@ -71,22 +71,24 @@ type manifestArtifact struct {
 
 // productToComponent 把 ctl 的产品（apps.json 的键，即**外部名**）映射到组件。
 var productToComponent = map[string]Component{
-	"mynet_agent": ComponentMynet,
-	"mynet_lite":  ComponentMynet,
-	"gnb":         ComponentGNB,
-	"wireguard":   ComponentWireGuard,
-	"utc":         ComponentUTC,
+	"mynet-cli":  ComponentMynet,
+	"mynet-lite": ComponentMynet,
+	"gnb":        ComponentGNB,
+	"wireguard":  ComponentWireGuard,
+	"utc":        ComponentUTC,
 }
 
 // ignoredProducts 明确列出「看得见但有意不映射」的产品，便于排障时分辨「没映射」与「没发布」。
 var ignoredProducts = map[string]string{
-	"mynet":         "旧 TUI 客户端的外部别名（已 deprecated），agent 用 mynet_agent",
+	"mynet":         "Tauri 桌面端全功能包（走 Tauri updater，不走 CLI 自更新）",
+	"mynet_agent":   "旧版 CLI 命名（已迁移至 mynet-cli）",
+	"mynet_lite":    "旧版 Lite 命名（已迁移至 mynet-lite）",
+	"mynet_desktop": "旧版桌面端命名（已迁移至 mynet）",
 	"tui":           "旧 TUI 客户端",
 	"client":        "Node.js 客户端（已退役）",
 	"proxy":         "Mihomo 代理管理器",
 	"lua":           "OpenWrt 旧版 Lua LuCI 插件",
 	"luci":          "OpenWrt LuCI 前端包（走 opkg/apk）",
-	"mynet_desktop": "Tauri 桌面端壳（走 Tauri updater）",
 }
 
 // HTTPDoer 便于测试注入

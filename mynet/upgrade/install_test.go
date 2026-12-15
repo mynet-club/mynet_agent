@@ -19,7 +19,7 @@ import (
 
 // makeTgz 造一个与 pack.sh 产物同构的归档：
 //
-//	mynet_agent_<...>/{mynet,mynetd,mynet_gateway}
+//	mynet-cli_<...>/{mynet,mynetd,mynet_gateway}
 func makeTgz(t *testing.T, topDir string, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -78,7 +78,7 @@ func serveArtifact(t *testing.T, body []byte) (Artifact, *httptest.Server) {
 	return Artifact{
 		Component: ComponentMynet,
 		Version:   "v0.2.0",
-		URL:       srv.URL + "/mynet_agent_linux_amd64_v0.2.0.tgz",
+		URL:       srv.URL + "/mynet-cli_linux_amd64_v0.2.0.tgz",
 		Checksum:  sha256Hex(body),
 		Platform:  "linux/amd64",
 	}, srv
@@ -106,7 +106,7 @@ func readFile(t *testing.T, path string) string {
 }
 
 func TestInstallHappyPath(t *testing.T) {
-	body := makeTgz(t, "mynet_agent_linux_amd64_v0.2.0", map[string]string{
+	body := makeTgz(t, "mynet-cli_linux_amd64_v0.2.0", map[string]string{
 		"mynet": "NEW-MYNET", "mynetd": "NEW-MYNETD", "mynet_gateway": "NEW-GW",
 	})
 	art, srv := serveArtifact(t, body)
@@ -348,7 +348,7 @@ func TestInstallSupportsZip(t *testing.T) {
 	}
 
 	art, srv := serveArtifact(t, buf.Bytes())
-	art.URL = srv.URL + "/mynet_agent_windows_amd64_v0.2.0.zip"
+	art.URL = srv.URL + "/mynet-cli_windows_amd64_v0.2.0.zip"
 	dir := seedBinDir(t, map[string]string{"mynet": "OLD"})
 
 	if err := InstallWith(art, InstallOptions{
@@ -405,7 +405,7 @@ func TestInstallGNBSuite(t *testing.T) {
 	}
 
 	// agent 件里不该认出 gnb 名单（防组件串味）
-	a3, _ := serveArtifact(t, makeTgz(t, "mynet_agent", map[string]string{"mynet": "x"}))
+	a3, _ := serveArtifact(t, makeTgz(t, "mynet-cli", map[string]string{"mynet": "x"}))
 	a3.Component = ComponentGNB
 	if err := InstallWith(a3, InstallOptions{BinDir: t.TempDir()}); err == nil {
 		t.Fatal("agent 产物不得按 gnb 套件装")

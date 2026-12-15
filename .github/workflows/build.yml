@@ -1,8 +1,8 @@
 name: build-agent
 
-# mynet_agent 产物构建（供 ctl 分发 / 升级取用）
+# mynet-cli 产物构建（供 ctl 分发 / 升级取用）
 #
-# 命名 SSOT：mynet_agent_{os}_{arch}_{version}（AGENTS.md §1.5，guard C3）
+# 命名 SSOT：mynet-cli_{os}_{arch}_{version}（AGENTS.md §1.5，guard C3）
 # ⚠️ Go 的 mipsle 在 ctl 侧叫 mipsel —— 产物名必须用 ctl 叫法
 # 桌面/服务器（linux/darwin/windows）：mynetd **embed** WebUI（与 `make dist` 一致）
 # OpenWrt：**不走本工作流** —— 其瘦构建（`-tags openwrt`、无 embed、procd 后端）由
@@ -163,7 +163,7 @@ jobs:
           set -euo pipefail
           EXT=""
           if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          NAME="mynet_agent_${GOOS}_${{ matrix.ctlarch }}_${VER}"
+          NAME="mynet-cli_${GOOS}_${{ matrix.ctlarch }}_${VER}"
           OUT="dist/${NAME}"
           mkdir -p "$OUT"
           source_desktop=-
@@ -209,7 +209,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
         run: |
           set -euo pipefail
-          NAME="mynet_agent_${{ matrix.goos }}_${{ matrix.ctlarch }}_${VER}"
+          NAME="mynet-cli_${{ matrix.goos }}_${{ matrix.ctlarch }}_${VER}"
           OUT="dist/${NAME}"
           # 分平台 INSTALL.md 是产物一部分（pack.sh 强制校验）。
           # darwin 安装文档来自固定 desktop ref。
@@ -226,7 +226,7 @@ jobs:
 
       # 分发=ctl（不再用 upload-artifact：GitHub artifact 配额已耗尽）。
       # 契约：POST {CTL_URL}/api/v2/releases，multipart，Bearer token(scope=release:upload)。
-      # 产物名已是 ctl SSOT（mynet_agent_<platform>_<arch>_<ver>.{tgz,zip}），无需改名。
+      # 产物名已是 ctl SSOT（mynet-cli_<platform>_<arch>_<ver>.{tgz,zip}），无需改名。
       - name: Publish to ctl
         env:
           VER: ${{ steps.ver.outputs.version }}
@@ -249,15 +249,15 @@ jobs:
           # asset provenance agrees. Agent SHA alone does not identify the GUI.
           existing=$(mktemp)
           trap 'rm -f "$existing"' EXIT
-          status=$(curl -sS --max-time 120 -o "$existing" -w '%{http_code}' "$CTL_URL/d/mynet_agent/$base")
+          status=$(curl -sS --max-time 120 -o "$existing" -w '%{http_code}' "$CTL_URL/d/mynet-cli/$base")
           if [ "$status" = 200 ]; then
             sh scripts/check-package-sources.sh "$existing" "$base" "dist/${base%.*}/SOURCES.txt"
-            echo "SKIP: $base 已在下载面（/d/mynet_agent/$base）"
+            echo "SKIP: $base 已在下载面（/d/mynet-cli/$base）"
           elif [ "$status" = 404 ]; then
-            echo "→ publish mynet_agent ${{ matrix.goos }} ${{ matrix.ctlarch }} $f (is_stable=$stable)"
+            echo "→ publish mynet-cli ${{ matrix.goos }} ${{ matrix.ctlarch }} $f (is_stable=$stable)"
             curl -sS -f -X POST "$CTL_URL/api/v2/releases" \
               -H "Authorization: Bearer $CTL_TOKEN" \
-              -F "product=mynet_agent" -F "version=${VER}" \
+              -F "product=mynet-cli" -F "version=${VER}" \
               -F "platform=${{ matrix.goos }}" -F "arch=${{ matrix.ctlarch }}" \
               -F "is_stable=$stable" -F "file=@$f"
           else

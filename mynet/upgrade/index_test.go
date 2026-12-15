@@ -36,10 +36,10 @@ func sampleApps() appsIndex {
 	return appsIndex{
 		SchemaVersion: "2.1",
 		Products: map[string]appsProduct{
-			"mynet_agent": {Name: "MyNet Agent", Latest: "v0.2.0", ManifestURL: "/d/mynet_agent/manifest.json"},
-			"gnb":         {Name: "GNB", Latest: "v1.6.8", ManifestURL: "/d/gnb/manifest.json"},
-			"mynet":       {Name: "MyNet TUI", Latest: "v0.9.0", ManifestURL: "/d/mynet/manifest.json"},
-			"lua":         {Name: "MyNet Lua", Latest: "", ManifestURL: "/d/lua/manifest.json"},
+			"mynet-cli": {Name: "MyNet Agent", Latest: "v0.2.0", ManifestURL: "/d/mynet-cli/manifest.json"},
+			"gnb":       {Name: "GNB", Latest: "v1.6.8", ManifestURL: "/d/gnb/manifest.json"},
+			"mynet":     {Name: "MyNet TUI", Latest: "v0.9.0", ManifestURL: "/d/mynet/manifest.json"},
+			"lua":       {Name: "MyNet Lua", Latest: "", ManifestURL: "/d/lua/manifest.json"},
 		},
 	}
 }
@@ -55,10 +55,10 @@ func sampleManifest(project string, versions map[string]manifestVersion) product
 
 func TestFetchUsesTwoStepProtocol(t *testing.T) {
 	srv := fakeCtl(t, sampleApps(), map[string]productManifest{
-		"/d/mynet_agent/manifest.json": sampleManifest("mynet_agent", map[string]manifestVersion{
+		"/d/mynet-cli/manifest.json": sampleManifest("mynet-cli", map[string]manifestVersion{
 			"v0.1.0": {Channel: "stable", Artifacts: []manifestArtifact{
-				{OS: "linux", Arch: "amd64", File: "mynet_agent_linux_amd64_v0.1.0.tgz",
-					URL: "http://ctl.example/d/mynet_agent/mynet_agent_linux_amd64_v0.1.0.tgz",
+				{OS: "linux", Arch: "amd64", File: "mynet-cli_linux_amd64_v0.1.0.tgz",
+					URL: "http://ctl.example/d/mynet-cli/mynet-cli_linux_amd64_v0.1.0.tgz",
 					Ext: "tgz", SHA256: "aa11"},
 			}},
 			"v0.2.0": {Channel: "stable", Artifacts: []manifestArtifact{
@@ -87,7 +87,7 @@ func TestFetchUsesTwoStepProtocol(t *testing.T) {
 		t.Fatalf("Fetch: %v", err)
 	}
 
-	// mynet_agent 3 条 + gnb 1 条；tui(mynet) 与 lua 有意不映射
+	// mynet-cli 3 条 + gnb 1 条；tui(mynet) 与 lua 有意不映射
 	if len(all) != 4 {
 		t.Fatalf("应展平出 4 个 artifact，实际 %d: %+v", len(all), all)
 	}
@@ -119,8 +119,8 @@ func TestFetchDoesNotMapLegacyTuiAliasToAgent(t *testing.T) {
 	if _, ok := ignoredProducts["mynet"]; !ok {
 		t.Error("`mynet` 应出现在 ignoredProducts 里，便于排障时分辨「没映射」与「没发布」")
 	}
-	if productToComponent["mynet_agent"] != ComponentMynet {
-		t.Error("`mynet_agent` 必须映射到 ComponentMynet")
+	if productToComponent["mynet-cli"] != ComponentMynet {
+		t.Error("`mynet-cli` 必须映射到 ComponentMynet")
 	}
 }
 
@@ -142,7 +142,7 @@ func TestFetchSkipsProductsWithoutManifest(t *testing.T) {
 	apps := appsIndex{
 		SchemaVersion: "2.1",
 		Products: map[string]appsProduct{
-			"mynet_agent": {Name: "a", ManifestURL: ""}, // 未发布
+			"mynet-cli": {Name: "a", ManifestURL: ""}, // 未发布
 		},
 	}
 	srv := fakeCtl(t, apps, nil)
@@ -181,7 +181,7 @@ func TestFetchSurfacesPartialManifestFailure(t *testing.T) {
 		SchemaVersion: "2.1",
 		Products: map[string]appsProduct{
 			"gnb":        {Name: "gnb", ManifestURL: "/d/gnb/manifest.json"},
-			"mynet_lite": {Name: "lite", ManifestURL: "/d/mynet_lite/manifest.json"},
+			"mynet-lite": {Name: "lite", ManifestURL: "/d/mynet-lite/manifest.json"},
 		},
 	}
 	manifests := map[string]productManifest{
@@ -204,12 +204,12 @@ func TestFetchSurfacesPartialManifestFailure(t *testing.T) {
 	if got, e := FetchProducts(srv.URL, []string{"gnb"}); e != nil || len(got) != 1 {
 		t.Fatalf("unrelated failure blocked GNB: %v %v", got, e)
 	}
-	if _, e := FetchProducts(srv.URL, []string{"mynet_lite"}); e == nil {
+	if _, e := FetchProducts(srv.URL, []string{"mynet-lite"}); e == nil {
 		t.Fatal("requested failure was masked")
 	}
 	all, err := c.fetchAll()
-	if err == nil || !strings.Contains(err.Error(), "mynet_lite") {
-		t.Fatalf("expected error mentioning mynet_lite, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "mynet-lite") {
+		t.Fatalf("expected error mentioning mynet-lite, got %v", err)
 	}
 	if len(all) != 1 || all[0].Product != "gnb" {
 		t.Fatalf("expected partial gnb artifact returned, got %+v", all)

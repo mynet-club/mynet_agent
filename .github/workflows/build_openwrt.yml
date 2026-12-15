@@ -197,8 +197,8 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/stage-openwrt-ipks.sh" \
             "$output" "$dist" "${{ matrix.arch }}" "$VER"
           cd "$dist"
-          sha256sum "mynet_agent_openwrt_${{ matrix.arch }}_${VER}.ipk" \
-            "lua_openwrt_all_${VER}.ipk" | tee SHA256SUMS
+          sha256sum "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.ipk" \
+            "luci_openwrt_all_${VER}.ipk" | tee SHA256SUMS
           ls -la
 
       # 分发=ctl（不再用 upload-artifact：GitHub artifact 配额已耗尽）。
@@ -234,12 +234,12 @@ jobs:
               -F "is_stable=$stable" -F "file=@$4"
             echo
           }
-          pub mynet_agent openwrt "${{ matrix.arch }}" "mynet_agent_openwrt_${{ matrix.arch }}_${VER}.ipk"
+          pub mynet-cli openwrt "${{ matrix.arch }}" "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.ipk"
           # luci-app-mynet 是 all 架构，三个腿打出的 ipk 完全同名同内容。
           # 只有 amd64 腿发布它：否则第二/三腿会撞 ctl 的唯一键
           # (product,version,platform,arch,variant)，上传 500。
           if [ "${{ matrix.arch }}" = "amd64" ]; then
-            pub lua openwrt "all" "lua_openwrt_all_${VER}.ipk"
+            pub luci openwrt "all" "luci_openwrt_all_${VER}.ipk"
           fi
 
       # 只列 ctl 索引确认。曾单起一个 `summary` runner 干这一条 curl ——
