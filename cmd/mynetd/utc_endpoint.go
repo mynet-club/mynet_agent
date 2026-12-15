@@ -375,7 +375,7 @@ func (m *utcManager) Sync(req localapi.UTCSyncRequest) (localapi.UTCLocalStatus,
 			UDPTarget:   target,
 		})
 	}
-	rendered, err := endpoint.RenderV3Config(refs, req.EdgeCandidates, peers)
+	rendered, err := endpoint.RenderV3ControlConfig(refs, req.EdgeCandidates, req.EdgeCandidatePins, peers)
 	if err != nil {
 		return m.Status(), fmt.Errorf("渲染 utcd.conf 失败: %w", err)
 	}

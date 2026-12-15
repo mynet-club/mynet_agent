@@ -71,6 +71,7 @@ func loadOrCreateClientKey(keyPath string) (*ecdsa.PrivateKey, error) {
 				return ec, nil
 			}
 		}
+		return nil, errors.New("已有 UTC 身份文件无效，请恢复原身份后重试")
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -142,8 +143,17 @@ func (m *utcManager) InstallEnrollBundle(req localapi.UTCEnrollInstallRequest) (
 	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
 		return m.Status(), errors.New("certificate_pem 不是有效的 PEM 证书")
 	}
-	if _, err := x509.ParseCertificate(certBlock.Bytes); err != nil {
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
 		return m.Status(), fmt.Errorf("解析客户端证书失败: %w", err)
+	}
+
+	key, err := loadOrCreateClientKey(keyPath)
+	if err != nil {
+		return m.Status(), err
+	}
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		return m.Status(), errors.New("客户端证书与本机 UTC 身份不匹配")
 	}
 
 	caBlock, _ := pem.Decode([]byte(req.CAPEM))

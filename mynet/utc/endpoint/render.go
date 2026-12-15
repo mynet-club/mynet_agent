@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxLineBytes        = 511
+	maxLineBytes        = 1151
 	maxStateSocketBytes = 108
 	defaultUDPBindBase  = 19100
 	defaultGNBUDPPort   = 9016
@@ -34,11 +34,12 @@ var (
 // Refs holds the local node-owned root references read from utcd.refs.
 // Private keys and certificates remain local and are never transmitted over APIs.
 type Refs struct {
-	IdentityRef    string
-	TrustRef       string
-	MaterialRef    string
-	StateDir       string
-	EdgeCandidates []string
+	IdentityRef       string
+	TrustRef          string
+	MaterialRef       string
+	StateDir          string
+	EdgeCandidates    []string
+	EdgeCandidatePins []string
 }
 
 // LoadRefs parses a strict key=value utcd.refs file.
@@ -84,11 +85,9 @@ func LoadRefs(path string) (Refs, error) {
 		case "state_dir":
 			refs.StateDir = val
 		case "edge_candidates":
-			for _, part := range strings.Split(val, ",") {
-				if c := strings.TrimSpace(part); c != "" {
-					refs.EdgeCandidates = append(refs.EdgeCandidates, c)
-				}
-			}
+			refs.EdgeCandidates = strings.Split(val, ",")
+		case "edge_candidate_pins":
+			refs.EdgeCandidatePins = strings.Split(val, ",")
 		default:
 			return refs, fmt.Errorf("utcd.refs 包含未知键: %s", key)
 		}
@@ -154,11 +153,11 @@ func validateEndpoint(value string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("无效端点 %q", value)
 	}
-	if len(host) < 1 || len(host) >= 64 || !hostPattern.MatchString(host) || strings.HasSuffix(host, "-") || strings.HasSuffix(host, "_") {
+	if len(host) < 1 || len(host) >= 64 || (!hostPattern.MatchString(host) && net.ParseIP(host) == nil) || strings.HasSuffix(host, "-") || strings.HasSuffix(host, "_") {
 		return 0, fmt.Errorf("无效主机名 %q", value)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
+	if err != nil || len(portStr) > 5 || strings.HasPrefix(portStr, "+") || port < 1 || port > 65535 {
 		return 0, fmt.Errorf("无效端口 %q", value)
 	}
 	return port, nil
@@ -166,12 +165,21 @@ func validateEndpoint(value string) (int, error) {
 
 // RenderV3Config validates and renders a strict key=value utcd.conf (config_version=3).
 func RenderV3Config(refs Refs, edgeCandidates []string, peers []PeerSummary) (string, error) {
+	return RenderV3ControlConfig(refs, edgeCandidates, nil, peers)
+}
+
+// RenderV3ControlConfig keeps each Ctrl endpoint paired with its configured pin.
+func RenderV3ControlConfig(refs Refs, edgeCandidates, pins []string, peers []PeerSummary) (string, error) {
 	if err := validateRefs(refs); err != nil {
 		return "", err
 	}
 	candidates := edgeCandidates
 	if len(candidates) == 0 {
+		if len(pins) > 0 {
+			return "", errors.New("edge_candidate_pins 需要同时提供 edge_candidates")
+		}
 		candidates = refs.EdgeCandidates
+		pins = refs.EdgeCandidatePins
 	}
 	if len(candidates) < 1 || len(candidates) > maxV3EdgeCandidates {
 		return "", fmt.Errorf("edge_candidates 数量须在 1..%d 之间", maxV3EdgeCandidates)
@@ -201,6 +209,18 @@ func RenderV3Config(refs Refs, edgeCandidates []string, peers []PeerSummary) (st
 		"material_ref=" + refs.MaterialRef,
 		"state_dir=" + refs.StateDir,
 		"edge_candidates=" + strings.Join(cleanCandidates, ","),
+	}
+
+	if len(pins) > 0 {
+		if len(pins) != len(candidates) {
+			return "", errors.New("edge_candidate_pins 数量必须与 edge_candidates 一致")
+		}
+		for _, pin := range pins {
+			if len(pin) != 64 || strings.Trim(pin, "0123456789abcdefABCDEF") != "" || pin == strings.Repeat("0", 64) {
+				return "", errors.New("edge_candidate_pins 必须为非零 64 字符十六进制值")
+			}
+		}
+		lines = append(lines, "edge_candidate_pins="+strings.ToLower(strings.Join(pins, ",")))
 	}
 
 	seenName := make(map[string]bool, len(sortedPeers))

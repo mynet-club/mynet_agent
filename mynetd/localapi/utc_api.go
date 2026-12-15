@@ -72,8 +72,9 @@ type UTCSyncPeer struct {
 
 // UTCSyncRequest is the JSON payload accepted by POST /api/v1/utc/sync.
 type UTCSyncRequest struct {
-	EdgeCandidates []string      `json:"edge_candidates,omitempty"`
-	Peers          []UTCSyncPeer `json:"peers"`
+	EdgeCandidatePins []string      `json:"edge_candidate_pins,omitempty"`
+	EdgeCandidates    []string      `json:"edge_candidates,omitempty"`
+	Peers             []UTCSyncPeer `json:"peers"`
 }
 
 // UTCEnrollTrust carries the UTC Core public trust fields returned by cloud enroll.

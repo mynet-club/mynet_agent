@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -158,7 +159,8 @@ func TestUTCEnrollGenerateCSRAndInstallBundle(t *testing.T) {
 
 	// Verify Sync now succeeds end-to-end and produces utcd.conf!
 	st2, err := mgr.Sync(localapi.UTCSyncRequest{
-		EdgeCandidates: []string{"47.96.120.251:19447"},
+		EdgeCandidates:    []string{"47.96.120.251:19447", "[2001:db8::1]:19447"},
+		EdgeCandidatePins: []string{hexB, hexD},
 		Peers: []localapi.UTCSyncPeer{
 			{Name: "peer_1", TransportID: 1234567890},
 		},
@@ -168,6 +170,29 @@ func TestUTCEnrollGenerateCSRAndInstallBundle(t *testing.T) {
 	}
 	if !st2.Configured || len(st2.Peers) != 1 {
 		t.Fatalf("unexpected status after Sync: %+v", st2)
+	}
+
+	if bin := os.Getenv("MYNET_UTCD_CHECK_BINARY"); bin != "" {
+		if out, err := exec.Command(bin, "--check", "--config", utcConfigPath()).CombinedOutput(); err != nil {
+			t.Fatalf("utcd --check: %v %s", err, out)
+		}
+	}
+	wrong := req
+	wrong.CertificatePEM = caPEM
+	if _, err := mgr.InstallEnrollBundle(wrong); err == nil {
+		t.Fatal("foreign identity accepted")
+	}
+	before, err := os.ReadFile(utcConfigPath())
+	if err != nil || !strings.Contains(string(before), "edge_candidate_pins="+hexB+","+hexD+"\n") {
+		t.Fatalf("missing Ctrl pins: %v", err)
+	}
+	_, err = mgr.Sync(localapi.UTCSyncRequest{EdgeCandidates: []string{"host:1", "host:2"}, EdgeCandidatePins: []string{hexB}, Peers: []localapi.UTCSyncPeer{{Name: "peer_1", TransportID: 1234567890}}})
+	if err == nil {
+		t.Fatal("partial Ctrl pin set accepted")
+	}
+	after, err := os.ReadFile(utcConfigPath())
+	if err != nil || string(before) != string(after) {
+		t.Fatal("failed sync changed active configuration")
 	}
 
 	refsPath := utcRefsPath()

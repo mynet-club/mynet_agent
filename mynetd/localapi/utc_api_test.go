@@ -145,12 +145,15 @@ func TestUTCStatusPairsAndToggle(t *testing.T) {
 	// POST /api/v1/utc/sync wired -> 200
 	srv.UTCSync = func(req UTCSyncRequest) (UTCLocalStatus, error) {
 		state.Configured = true
+		if len(req.EdgeCandidatePins) != 1 || req.EdgeCandidatePins[0] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+			t.Fatal("sync omitted the Ctrl candidate pin")
+		}
 		state.EdgeCandidates = req.EdgeCandidates
 		state.Peers = []UTCPeerState{{Name: req.Peers[0].Name, TransportID: req.Peers[0].TransportID}}
 		return state, nil
 	}
 	rec = httptest.NewRecorder()
-	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/utc/sync", bytes.NewBufferString(`{"edge_candidates":["edge-b:4433"],"peers":[{"name":"peer_102","transport_id":102}]}`)))
+	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/utc/sync", bytes.NewBufferString(`{"edge_candidates":["edge-b:4433"],"edge_candidate_pins":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"peers":[{"name":"peer_102","transport_id":102}]}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST sync got %d: %s", rec.Code, rec.Body.String())
 	}

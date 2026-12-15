@@ -3,6 +3,7 @@ package endpoint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -127,5 +128,26 @@ func TestPlatformRefPaths(t *testing.T) {
 		if validatePlatformRef("identity_ref", path, true) == nil {
 			t.Errorf("unexpected Windows path: %s", path)
 		}
+	}
+}
+
+func TestV3PinnedCandidates(t *testing.T) {
+	refs := Refs{IdentityRef: "/a", TrustRef: "/b", MaterialRef: "/c", StateDir: "/d"}
+	peers := []PeerSummary{{Name: "n2", TransportID: 20}}
+	for i := 0; i < 8; i++ {
+		refs.EdgeCandidates = append(refs.EdgeCandidates, "ctrl"+string(rune('a'+i))+":443")
+		refs.EdgeCandidatePins = append(refs.EdgeCandidatePins, strings.Repeat(string(rune('1'+i)), 64))
+	}
+	body, err := RenderV3Config(refs, nil, peers)
+	if err != nil || !strings.Contains(body, "edge_candidate_pins="+strings.Join(refs.EdgeCandidatePins, ",")+"\n") {
+		t.Fatalf("pin order: %v", err)
+	}
+	for _, pin := range []string{"", strings.Repeat("a", 63), strings.Repeat("z", 64), strings.Repeat("0", 64)} {
+		if _, err := RenderV3ControlConfig(refs, []string{"ctrl:443"}, []string{pin}, peers); err == nil {
+			t.Fatal("invalid pin accepted")
+		}
+	}
+	if _, err := RenderV3ControlConfig(refs, nil, []string{refs.EdgeCandidatePins[0]}, peers); err == nil {
+		t.Fatal("orphan pin accepted")
 	}
 }

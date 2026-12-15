@@ -69,7 +69,7 @@ func TestOpenWrtFirewallSync(t *testing.T) {
 func TestUTCRelayEndpointWatchDebounceAndPatchConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "edge.conf")
-	if err := os.WriteFile(cfgPath, []byte("config_version = 1\nlisten_endpoint = [::]:19447\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("role = data\nlisten_endpoint = [::]:19447\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -108,7 +108,7 @@ func TestUTCRelayEndpointWatchDebounceAndPatchConfig(t *testing.T) {
 		t.Fatalf("BandwidthMbps = %d, want 25", st.BandwidthMbps)
 	}
 	raw, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(raw), "limits.bandwidth_mbps = 25") {
+	if !strings.Contains(string(raw), "role = data") || !strings.Contains(string(raw), "limits.bandwidth_mbps = 25") {
 		t.Fatalf("edge.conf missing updated bandwidth_mbps:\n%s", string(raw))
 	}
 
