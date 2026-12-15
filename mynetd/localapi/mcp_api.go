@@ -103,6 +103,7 @@ var mcpToolShortTitles = map[string]string{
 	"remote_deploy_node":              "远程安装 Linux 节点",
 	"remote_set_gateway_dns":          "远程设置网关与 DNS",
 	"remote_deploy_openwrt":           "远程安装 OpenWrt 路由器",
+	"remote_check_health":             "检查远程节点健康",
 }
 
 var mcpRepairActionArgv = map[string][]string{
@@ -292,6 +293,7 @@ func mcpToolDefinitions() []mcpToolDef {
 	}
 	defs = append(defs, mcpLifecycleToolDefinitions()...)
 	defs = append(defs, mcpRemoteOpsToolDefinitions()...)
+	defs = append(defs, mcpRemoteHealthToolDefinitions()...)
 	for i := range defs {
 		if defs[i].Title == "" {
 			if title, ok := mcpToolShortTitles[defs[i].Name]; ok {
@@ -792,6 +794,9 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 			return out, isErr
 		}
 		if out, isErr, handled := s.executeMCPRemoteOpsTool(name, args); handled {
+			return out, isErr
+		}
+		if out, isErr, handled := s.executeMCPRemoteHealthTool(name, args); handled {
 			return out, isErr
 		}
 		return map[string]any{"error": "unknown tool: " + name}, true
