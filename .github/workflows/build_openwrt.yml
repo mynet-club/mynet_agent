@@ -114,7 +114,7 @@ jobs:
           cache="/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}"
           if [ -d "$cache/staging_dir" ]; then
             # SDK writes feeds, package links, tmp and .config during packaging.
-            tar -C "$cache" --exclude=./tmp --exclude=./package/mynet_openwrt --exclude=./bin -cf - . | tar -C "$SDK" -xf -
+            tar -C "$cache" --exclude=./tmp --exclude=./build_dir --exclude="./staging_dir/target-*/root-*" --exclude=./package/mynet_openwrt --exclude=./bin -cf - . | tar -C "$SDK" -xf -
             chmod -R u+rwX "$SDK"
           else
             file="openwrt-sdk-${{ env.SDK_VERSION }}-${{ matrix.sdk_name }}_gcc-${{ env.SDK_GCC }}_${{ matrix.sdk_libc }}.Linux-x86_64.tar.zst"
