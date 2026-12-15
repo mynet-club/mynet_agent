@@ -98,6 +98,7 @@ jobs:
           OW=$(git -C "$GITHUB_WORKSPACE/mynet_openwrt" rev-parse --short HEAD)
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             V="${GITHUB_REF_NAME#openwrt-}"
+            if [[ "$V" =~ ^retry[0-9]+-(v.+)$ ]]; then V="${BASH_REMATCH[1]}"; fi
           else
             V="v0.0.0-$(git rev-parse --short HEAD).$OW"
           fi
@@ -105,29 +106,24 @@ jobs:
           bash scripts/tests/release-channel.sh
           bash scripts/release-channel.sh "$V" >> "$GITHUB_OUTPUT"
 
-      - name: Check preinstalled OpenWrt SDK
-        id: sdk_cache
+      - name: Prepare private OpenWrt SDK
         run: |
-          SDK_DIR="/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}"
-          if [ -d "$SDK_DIR/staging_dir" ]; then
-            echo "Reusing preinstalled SDK at $SDK_DIR"
-            echo "cache-hit=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          SDK=$(mktemp -d "$RUNNER_TEMP/sdk.XXXXXX")
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          cache="/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}"
+          if [ -d "$cache/staging_dir" ]; then
+            # SDK writes feeds, package links, tmp and .config during packaging.
+            tar -C "$cache" --exclude=./tmp --exclude=./package/mynet_openwrt --exclude=./bin -cf - . | tar -C "$SDK" -xf -
+            chmod -R u+rwX "$SDK"
           else
-            echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+            file="openwrt-sdk-${{ env.SDK_VERSION }}-${{ matrix.sdk_name }}_gcc-${{ env.SDK_GCC }}_${{ matrix.sdk_libc }}.Linux-x86_64.tar.zst"
+            base="https://downloads.openwrt.org/releases/${{ env.SDK_VERSION }}/targets/${{ matrix.sdk_target }}"
+            cd "$RUNNER_TEMP"
+            curl -fsSL --retry 3 -o "$file" "$base/$file"
+            curl -fsSL --retry 3 "$base/sha256sums" | awk -v f="*$file" '$2 == f' | sha256sum -c -
+            tar --zstd -xf "$file" --strip-components=1 -C "$SDK"
           fi
-
-      - name: Download OpenWrt SDK
-        if: steps.sdk_cache.outputs.cache-hit != 'true'
-        run: |
-          SDK_FILE="openwrt-sdk-${{ env.SDK_VERSION }}-${{ matrix.sdk_name }}_gcc-${{ env.SDK_GCC }}_${{ matrix.sdk_libc }}.Linux-x86_64.tar.zst"
-          SDK_URL="https://downloads.openwrt.org/releases/${{ env.SDK_VERSION }}/targets/${{ matrix.sdk_target }}/${SDK_FILE}"
-          echo "Downloading $SDK_URL"
-          wget -q -O /tmp/sdk.tar.zst "$SDK_URL"
-          mkdir -p /opt/openwrt-sdk/${{ env.SDK_VERSION }}
-          cd /opt/openwrt-sdk/${{ env.SDK_VERSION }}
-          tar --use-compress-program=unzstd -xf /tmp/sdk.tar.zst
-          EXTRACTED=$(ls -d openwrt-sdk-* | head -1)
-          mv "$EXTRACTED" "${{ matrix.sdk_name }}"
 
       - name: Build Go binaries
         env:
@@ -160,7 +156,6 @@ jobs:
           VER: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          SDK=/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}
           ln -sfn "$GITHUB_WORKSPACE/mynet_openwrt" "$SDK/package/mynet_openwrt"
           ls -la "$SDK/package/mynet_openwrt/Makefile"
           cd "$SDK"
