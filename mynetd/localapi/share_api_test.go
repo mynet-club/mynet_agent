@@ -40,7 +40,7 @@ func TestShareOpenHTTPContract(t *testing.T) {
 			"argv":   argv,
 			"bin":    "/opt/mynet/bin/mynet",
 			"stderr": "INTERNAL_SECRET_STDERR_MARKER",
-			"stdout": `{"opened":true,"path":"/Users/alice/MyNet 共享"}`,
+			"stdout": `{"opened":true,"path":"/Users/alice/MyNetShare"}`,
 		}, nil
 	}
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/share/open", nil)
@@ -154,10 +154,10 @@ func TestShareAllEndpointsRedactionAndGuidance(t *testing.T) {
 			"argv":   []string{"SENTINEL_ARGV"},
 			"bin":    "/SENTINEL_BIN",
 			"stderr": "SENTINEL_STDERR",
-			"stdout": `{"enabled":false,"allow_friends":true,"path":"/Users/alice/MyNet 共享","running":false,"error_code":"SHARE_CONFIG_FAILED","guidance":"目录不可写"}`,
+			"stdout": `{"enabled":false,"allow_friends":true,"path":"/Users/alice/MyNetShare","running":false,"error_code":"SHARE_CONFIG_FAILED","guidance":"目录不可写"}`,
 		}, errors.New("exit status 1")
 	}
-	req := httptest.NewRequest(http.MethodPut, "/api/v1/share/config", bytes.NewBufferString(`{"path":"/Users/alice/MyNet 共享"}`))
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/share/config", bytes.NewBufferString(`{"path":"/Users/alice/MyNetShare"}`))
 	rec := httptest.NewRecorder()
 	s.handleShareConfig(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
@@ -174,7 +174,7 @@ func TestShareAllEndpointsRedactionAndGuidance(t *testing.T) {
 			"argv":   []string{"SENTINEL_ARGV"},
 			"bin":    "/SENTINEL_BIN",
 			"stderr": "SENTINEL_STDERR",
-			"stdout": `{"enabled":true,"allow_friends":true,"path":"/Users/alice/MyNet 共享","running":false,"error_code":"MACOS_SHARING_PERMISSION_REQUIRED","guidance":"请在系统设置中开启文件共享"}`,
+			"stdout": `{"enabled":true,"allow_friends":true,"path":"/Users/alice/MyNetShare","running":false,"error_code":"MACOS_SHARING_PERMISSION_REQUIRED","guidance":"请在系统设置中开启文件共享"}`,
 		}, errors.New("exit status 1")
 	}
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/share/serve", bytes.NewBufferString(`{"action":"start","vip":"10.244.0.10"}`))

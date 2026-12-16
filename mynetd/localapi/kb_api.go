@@ -23,6 +23,8 @@ func (s *Server) registerKBRoutes() {
 
 func (s *Server) handleTipsKB(w http.ResponseWriter, r *http.Request) {
 	dir := utils.LocalConfDir() // 与 proxy_domain_baseline.json 同位（conf/local）
+	// 优先确保随安装包携带的离线基线（<prefix>/share/tips-kb.json）已落盘，断网可用。
+	_, _ = tipskb.EnsureBaseline(dir, tipskb.DefaultBundledPath(utils.PrefixDir()))
 	m, err := tipskb.Load(dir)
 	if err != nil || m == nil {
 		// 缓存缺失：按需拉一次；失败不落盘、回空载荷（§3.5）

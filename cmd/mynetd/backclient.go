@@ -452,3 +452,26 @@ func (c *backClient) writeProxyConfig(ctx context.Context, policy map[string]any
 	}
 	return rev, nil
 }
+
+// reportShareStatus 节点面上报本机共享文件夹运行状态与好友可见开关（PUT /api/v1/node/share-status）。
+func (c *backClient) reportShareStatus(ctx context.Context, running, allowFriends bool, shareName string) error {
+	payload := map[string]any{
+		"running":       running,
+		"allow_friends": allowFriends,
+	}
+	if strings.TrimSpace(shareName) != "" {
+		payload["share_name"] = strings.TrimSpace(shareName)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	code, body, err := c.do(ctx, http.MethodPut, "/api/v1/node/share-status", raw)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("上报 share-status HTTP %d: %s", code, truncateBytes(body, 200))
+	}
+	return nil
+}

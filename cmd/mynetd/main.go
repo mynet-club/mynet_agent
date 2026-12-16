@@ -188,6 +188,7 @@ func runAgent(ctx context.Context) {
 	api.UpgradeCheckComponent = upgradeMgr.checkComponent
 	api.UpgradeConfigure = upgradeMgr.Configure
 	api.UpgradeRun = upgradeMgr.RunNow
+	api.UpgradeClientHello = upgradeMgr.RecordClientHello
 
 	// 托盘「退出应用」：停隧道 + 注销并退出 mynetd（2026-10-28 用户裁定）。
 	api.DaemonQuit = newDaemonQuit(func() {
@@ -254,8 +255,13 @@ func runAgent(ctx context.Context) {
 		go upgradeMgr.Run(ctx)
 	}
 
-	// tips-kb 知识库基线：后台周期刷新（同域名基线模式），缓存缺失由 localapi 端点按需拉。
-	// 拉取/校验/合并/缓存在 shared/tipskb；这里只起刷新循环。
+	// tips-kb 知识库基线：启动时优先用随安装包携带的离线基线落盘（断网可用），随后后台周期从 CTL 刷新。
+	// 拉取/校验/合并/缓存在 shared/tipskb；这里只起初始化与刷新循环。
+	if seeded, err := tipskb.EnsureBaseline(utils.LocalConfDir(), tipskb.DefaultBundledPath(utils.PrefixDir())); err != nil {
+		logger.Warn("随包 tips-kb 离线基线初始化失败", "err", err)
+	} else if seeded {
+		logger.Info("已从随包基线初始化本地 tips-kb 知识库")
+	}
 	go func() {
 		refresh := func() {
 			if err := tipskb.Refresh(ctx, nil, tipskb.CTLBaseURL(), utils.LocalConfDir()); err != nil {
@@ -296,6 +302,15 @@ func runAgent(ctx context.Context) {
 							return 0, err
 						}
 						return c.writeProxyConfig(context.Background(), m, revision)
+					}
+					api.ShareStatusWriteback = func(running, allowFriends bool, shareName string) error {
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						if err := c.reportShareStatus(ctx, running, allowFriends, shareName); err != nil {
+							logger.Warn("上报本机共享状态失败（心跳将兜底同步）", "err", err)
+							return err
+						}
+						return nil
 					}
 					logger.Info("proxy 回写已装配", "gw", gwURL)
 				} else {
@@ -416,6 +431,15 @@ func runAgent(ctx context.Context) {
 							return 0, err
 						}
 						return c.writeProxyConfig(context.Background(), m, revision)
+					}
+					api.ShareStatusWriteback = func(running, allowFriends bool, shareName string) error {
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						if err := c.reportShareStatus(ctx, running, allowFriends, shareName); err != nil {
+							logger.Warn("上报本机共享状态失败（心跳将兜底同步）", "err", err)
+							return err
+						}
+						return nil
 					}
 				}
 				logger.Info("节点面签名就绪", "node_id", id.nodeID, "keys", "conf/**/keys")

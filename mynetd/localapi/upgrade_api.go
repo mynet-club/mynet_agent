@@ -16,24 +16,56 @@ type UpgradeComponentStatus struct {
 	Error            string `json:"error,omitempty"`
 }
 
+// UpgradeManifestComponentStatus 全组件版本映射对齐的单组件状态（用于 GUI 折叠只读展示与强制拉齐校验）。
+type UpgradeManifestComponentStatus struct {
+	Name            string `json:"name"`
+	Required        bool   `json:"required"`
+	Aligned         bool   `json:"aligned"`
+	ExpectedVersion string `json:"expected_version,omitempty"`
+	ActualVersion   string `json:"actual_version,omitempty"`
+	ExpectedSHA256  string `json:"expected_sha256,omitempty"`
+	ActualSHA256    string `json:"actual_sha256,omitempty"`
+	Delivery        string `json:"delivery,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+// UpgradeClientHelloRequest /api/v1/upgrade/client-hello 请求体（由 Desktop 壳或 Lite 托盘上报真实版本与二进制指纹）。
+type UpgradeClientHelloRequest struct {
+	ClientType       string `json:"client_type"` // desktop | lite | cli | browser
+	DesktopVersion   string `json:"desktop_version,omitempty"`
+	DesktopExePath   string `json:"desktop_exe_path,omitempty"`
+	DesktopExeSHA256 string `json:"desktop_exe_sha256,omitempty"`
+	TrayBundled      bool   `json:"tray_bundled,omitempty"`
+}
+
 // UpgradeStatusResponse /api/v1/upgrade/status 返回结构（由组合根注入，localapi 不反向 import mynet）。
 type UpgradeStatusResponse struct {
-	Enabled            bool                              `json:"enabled"`
-	Channel            string                            `json:"channel"`
-	Mode               string                            `json:"mode"`
-	CheckIntervalHours int                               `json:"check_interval_hours"`
-	MaintenanceWindow  string                            `json:"maintenance_window"`
-	PinnedVersion      string                            `json:"pinned_version,omitempty"`
-	RequireSignature   bool                              `json:"require_signature"`
-	CurrentVersion     string                            `json:"current_version"`
-	AvailableVersion   string                            `json:"available_version,omitempty"`
-	AgentProduct       string                            `json:"agent_product,omitempty"`
-	LastCheckAt        int64                             `json:"last_check_at"`
-	LastResult         string                            `json:"last_result"`
-	LastError          string                            `json:"last_error,omitempty"`
-	PendingRollback    bool                              `json:"pending_rollback"`
-	Components         map[string]string                 `json:"components,omitempty"`
-	ComponentStates    map[string]UpgradeComponentStatus `json:"component_states,omitempty"`
+	Enabled                 bool                              `json:"enabled"`
+	Channel                 string                            `json:"channel"`
+	Mode                    string                            `json:"mode"`
+	CheckIntervalHours      int                               `json:"check_interval_hours"`
+	MaintenanceWindow       string                            `json:"maintenance_window"`
+	PinnedVersion           string                            `json:"pinned_version,omitempty"`
+	RequireSignature        bool                              `json:"require_signature"`
+	CurrentVersion          string                            `json:"current_version"`
+	AvailableVersion        string                            `json:"available_version,omitempty"`
+	AgentProduct            string                            `json:"agent_product,omitempty"`
+	LastCheckAt             int64                             `json:"last_check_at"`
+	LastResult              string                            `json:"last_result"`
+	LastError               string                            `json:"last_error,omitempty"`
+	PendingRollback         bool                              `json:"pending_rollback"`
+	Components              map[string]string                 `json:"components,omitempty"`
+	ComponentStates         map[string]UpgradeComponentStatus `json:"component_states,omitempty"`
+	InstallMode             string                            `json:"install_mode,omitempty"`
+	InstalledProductVersion string                            `json:"installed_product_version,omitempty"`
+	TargetProductVersion    string                            `json:"target_product_version,omitempty"`
+	ManifestLoaded          bool                              `json:"manifest_loaded"`
+	ManifestAligned         bool                              `json:"manifest_aligned"`
+	MisalignedComponents    []string                          `json:"misaligned_components,omitempty"`
+	ManifestComponents      []UpgradeManifestComponentStatus  `json:"manifest_components,omitempty"`
+	MCPToolsDigest          string                            `json:"mcp_tools_digest,omitempty"`
+	GUITreeSHA256           string                            `json:"gui_tree_sha256,omitempty"`
+	ClientHello             *UpgradeClientHelloRequest        `json:"client_hello,omitempty"`
 }
 
 // UpgradeConfigPatch /api/v1/upgrade/config 写请求。
@@ -57,6 +89,29 @@ func (s *Server) registerUpgradeRoutes() {
 	s.mux.HandleFunc("/api/v1/upgrade/check", s.withConfigMutation(s.handleUpgradeCheck))
 	s.mux.HandleFunc("/api/v1/upgrade/config", s.withConfigMutation(s.handleUpgradeConfig))
 	s.mux.HandleFunc("/api/v1/upgrade/run", s.withConfigMutation(s.handleUpgradeRun))
+	s.mux.HandleFunc("/api/v1/upgrade/client-hello", s.handleUpgradeClientHello)
+}
+
+func (s *Server) handleUpgradeClientHello(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "method not allowed"})
+		return
+	}
+	if s.UpgradeClientHello == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"success": false, "error": "upgrade client-hello not configured"})
+		return
+	}
+	var req UpgradeClientHelloRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json: " + err.Error()})
+		return
+	}
+	res, err := s.UpgradeClientHello(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
 }
 
 func (s *Server) handleUpgradeStatus(w http.ResponseWriter, r *http.Request) {

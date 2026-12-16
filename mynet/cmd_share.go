@@ -42,10 +42,10 @@ func shareConfigFilePath() string {
 func defaultShareDir() string {
 	if u, err := shareDesktopUserFn(); err == nil && strings.TrimSpace(u.HomeDir) != "" &&
 		!(runtime.GOOS == "windows" && strings.Contains(strings.ToLower(u.HomeDir), "systemprofile")) {
-		return filepath.Join(u.HomeDir, "MyNet 共享")
+		return filepath.Join(u.HomeDir, "MyNetShare")
 	}
 	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
-		return "~/MyNet 共享"
+		return "~/MyNetShare"
 	}
 	home, err := os.UserHomeDir()
 	if runtime.GOOS == "windows" && (err != nil || strings.TrimSpace(home) == "" || strings.Contains(strings.ToLower(home), "systemprofile")) {
@@ -53,12 +53,12 @@ func defaultShareDir() string {
 		if pub == "" {
 			pub = `C:\Users\Public`
 		}
-		return filepath.Join(pub, "MyNet 共享")
+		return filepath.Join(pub, "MyNetShare")
 	}
 	if err != nil || strings.TrimSpace(home) == "" {
 		return filepath.Join(os.TempDir(), "MyNetShare")
 	}
-	return filepath.Join(home, "MyNet 共享")
+	return filepath.Join(home, "MyNetShare")
 }
 
 func loadShareConfig() ShareConfig {
@@ -647,7 +647,7 @@ func cmdShareOpen() int {
 	cfg := loadShareConfig()
 	target := expandSharePathForUser(cfg.Path, user)
 	if target == "" {
-		target = filepath.Join(user.HomeDir, "MyNet 共享")
+		target = filepath.Join(user.HomeDir, "MyNetShare")
 	}
 
 	if err := shareEnsureDirFn(target, user); err != nil {

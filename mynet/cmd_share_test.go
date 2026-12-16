@@ -80,9 +80,25 @@ func TestShareDefaultAndConfigUseDesktopUserHome(t *testing.T) {
 	}
 
 	// defaultShareDir uses desktop user home, not daemon root home
-	wantDefault := filepath.Join(desktopHome, "MyNet 共享")
+	wantDefault := filepath.Join(desktopHome, "MyNetShare")
 	if got := defaultShareDir(); got != wantDefault {
 		t.Fatalf("defaultShareDir() = %q, want %q", got, wantDefault)
+	}
+
+	// Existing saved custom path must be preserved even after default dir changed
+	customLegacyPath := filepath.Join(desktopHome, "MyNet 共享")
+	if err := saveShareConfig(ShareConfig{
+		Enabled:      true,
+		AllowFriends: false,
+		Path:         customLegacyPath,
+		ShareName:    "MyNetShare",
+		Username:     "mynetshare",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loadShareConfig()
+	if loaded.Path != customLegacyPath {
+		t.Fatalf("loadShareConfig() overwrote existing path: got %q, want %q", loaded.Path, customLegacyPath)
 	}
 
 	// cmdShareConfig expands ~/ against desktop user home and passes user to ensureShareDirFn

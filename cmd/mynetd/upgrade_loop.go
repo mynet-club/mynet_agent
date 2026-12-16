@@ -29,9 +29,11 @@ type upgradeManager struct {
 	confDir      string
 	stateDir     string
 	binDir       string
+	prefixDir    string
 	ops          func(argv []string) (any, error)
 	tryExclusive func(fn func() error) bool
 	commitGrace  time.Duration
+	clientHello  *upgrade.ClientHello
 }
 
 func newUpgradeManager(ops func(argv []string) (any, error), tryExclusive func(fn func() error) bool) *upgradeManager {
@@ -46,10 +48,32 @@ func newUpgradeManager(ops func(argv []string) (any, error), tryExclusive func(f
 		confDir:      utils.ConfDir(),
 		stateDir:     utils.StateDir(),
 		binDir:       binDir,
+		prefixDir:    utils.PrefixDir(),
 		ops:          ops,
 		tryExclusive: tryExclusive,
 		commitGrace:  upgradeCommitGrace,
 	}
+}
+
+// RecordClientHello 接收 Desktop Tauri 壳（或 Lite 托盘）上报的真实版本与二进制指纹，并立即返回最新对齐状态。
+func (m *upgradeManager) RecordClientHello(req localapi.UpgradeClientHelloRequest) (localapi.UpgradeStatusResponse, error) {
+	ct := strings.ToLower(strings.TrimSpace(req.ClientType))
+	switch ct {
+	case "desktop", "lite", "cli", "browser":
+	default:
+		return localapi.UpgradeStatusResponse{}, fmt.Errorf("invalid client_type %q (want desktop|lite|cli|browser)", req.ClientType)
+	}
+	m.mu.Lock()
+	m.clientHello = &upgrade.ClientHello{
+		ClientType:       ct,
+		DesktopVersion:   strings.TrimSpace(req.DesktopVersion),
+		DesktopExePath:   strings.TrimSpace(req.DesktopExePath),
+		DesktopExeSHA256: strings.ToLower(strings.TrimSpace(req.DesktopExeSHA256)),
+		TrayBundled:      req.TrayBundled,
+		ReportedAt:       time.Now().Unix(),
+	}
+	m.mu.Unlock()
+	return m.Status(), nil
 }
 
 // StartupWatchdog 在 mynetd 启动最早期调用：
@@ -185,23 +209,78 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 			}
 		}
 	}
-	return localapi.UpgradeStatusResponse{
-		Enabled:            pol.Enabled,
-		Channel:            pol.Channel,
-		Mode:               pol.Mode,
-		CheckIntervalHours: pol.CheckIntervalHours,
-		MaintenanceWindow:  pol.MaintenanceWindow,
-		PinnedVersion:      pol.PinnedVersion,
-		RequireSignature:   pol.RequireSignature,
-		CurrentVersion:     utils.AppVersion,
-		AvailableVersion:   st.AvailableVersion,
+	mcpDigest := localapi.MCPToolsDigest()
+	guiTreeSHA := localapi.EmbeddedGUITreeSHA256()
+	var helloCopy *upgrade.ClientHello
+	var helloResp *localapi.UpgradeClientHelloRequest
+	if m.clientHello != nil {
+		c := *m.clientHello
+		helloCopy = &c
+		helloResp = &localapi.UpgradeClientHelloRequest{
+			ClientType:       c.ClientType,
+			DesktopVersion:   c.DesktopVersion,
+			DesktopExePath:   c.DesktopExePath,
+			DesktopExeSHA256: c.DesktopExeSHA256,
+			TrayBundled:      c.TrayBundled,
+		}
+	}
+	manifest, _ := upgrade.LoadInstalledReleaseManifest(m.prefixDir, upgrade.TrustedReleasePublicKeys)
+	align := upgrade.VerifyManifestAlignment(manifest, upgrade.AlignmentOptions{
+		BinDir:             m.binDir,
+		PrefixDir:          m.prefixDir,
+		ConfLocalDir:       filepath.Join(m.confDir, "local"),
 		AgentProduct:       agentProd,
-		LastCheckAt:        st.LastCheckAt,
-		LastResult:         st.LastResult,
-		LastError:          st.LastError,
-		PendingRollback:    st.Pending != nil,
-		Components:         st.Components,
-		ComponentStates:    compStates,
+		AgentVersion:       utils.AppVersion,
+		GUITreeSHA256:      guiTreeSHA,
+		MCPProtocolVersion: localapi.MCPProtocolVersion(),
+		MCPToolsDigest:     mcpDigest,
+		ClientHello:        helloCopy,
+	})
+	manifestComps := make([]localapi.UpgradeManifestComponentStatus, 0, len(align.Components))
+	for _, c := range align.Components {
+		manifestComps = append(manifestComps, localapi.UpgradeManifestComponentStatus{
+			Name:            c.Name,
+			Required:        c.Required,
+			Aligned:         c.Aligned,
+			ExpectedVersion: c.ExpectedVersion,
+			ActualVersion:   c.ActualVersion,
+			ExpectedSHA256:  c.ExpectedSHA256,
+			ActualSHA256:    c.ActualSHA256,
+			Delivery:        c.Delivery,
+			Reason:          c.Reason,
+		})
+	}
+	installedProdVer := align.ProductVersion
+	if installedProdVer == "" {
+		installedProdVer = utils.AppVersion
+	}
+	return localapi.UpgradeStatusResponse{
+		Enabled:                 pol.Enabled,
+		Channel:                 pol.Channel,
+		Mode:                    pol.Mode,
+		CheckIntervalHours:      pol.CheckIntervalHours,
+		MaintenanceWindow:       pol.MaintenanceWindow,
+		PinnedVersion:           pol.PinnedVersion,
+		RequireSignature:        pol.RequireSignature,
+		CurrentVersion:          utils.AppVersion,
+		AvailableVersion:        st.AvailableVersion,
+		AgentProduct:            agentProd,
+		LastCheckAt:             st.LastCheckAt,
+		LastResult:              st.LastResult,
+		LastError:               st.LastError,
+		PendingRollback:         st.Pending != nil,
+		Components:              st.Components,
+		ComponentStates:         compStates,
+		InstallMode:             align.InstallMode,
+		InstalledProductVersion: installedProdVer,
+		TargetProductVersion:    st.AvailableVersion,
+		ManifestLoaded:          align.ManifestLoaded,
+		ManifestAligned:         align.Aligned,
+		MisalignedComponents:    align.Misaligned,
+		ManifestComponents:      manifestComps,
+		MCPToolsDigest:          mcpDigest,
+		GUITreeSHA256:           guiTreeSHA,
+		ClientHello:             helloResp,
 	}
 }
 

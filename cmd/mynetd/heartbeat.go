@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -91,17 +93,20 @@ type nodeMonitor struct {
 // 发一半会 422，而 422 的报文只提第一个缺失字段（"and 2 more errors"），
 // 很容易补一个漏两个。wanip / addresses / peers_status 是 nullable，可省。
 type nodeSelf struct {
-	IsRunning        bool   `json:"is_running"`
-	ConnectedPeers   int    `json:"connected_peers"`
-	TotalPeers       int    `json:"total_peers"`
-	UptimeSeconds    int64  `json:"uptime_seconds"`
-	LastActiveAt     int64  `json:"last_active_at"`
-	RxBytes          uint64 `json:"rx_bytes"`
-	TxBytes          uint64 `json:"tx_bytes"`
-	WanIP            string `json:"wanip,omitempty"`
-	WanIPv4          string `json:"wan_ipv4,omitempty"`
-	ProxyIngressOpen *bool  `json:"proxy_ingress_open,omitempty"`
-	ProxyRole        string `json:"proxy_role,omitempty"`
+	IsRunning         bool   `json:"is_running"`
+	ConnectedPeers    int    `json:"connected_peers"`
+	TotalPeers        int    `json:"total_peers"`
+	UptimeSeconds     int64  `json:"uptime_seconds"`
+	LastActiveAt      int64  `json:"last_active_at"`
+	RxBytes           uint64 `json:"rx_bytes"`
+	TxBytes           uint64 `json:"tx_bytes"`
+	WanIP             string `json:"wanip,omitempty"`
+	WanIPv4           string `json:"wan_ipv4,omitempty"`
+	ProxyIngressOpen  *bool  `json:"proxy_ingress_open,omitempty"`
+	ProxyRole         string `json:"proxy_role,omitempty"`
+	ShareRunning      *bool  `json:"share_running,omitempty"`
+	ShareAllowFriends *bool  `json:"share_allow_friends,omitempty"`
+	ShareName         string `json:"share_name,omitempty"`
 }
 
 // heartbeatBodies 组装心跳，返回**两份** JSON：发送体与签名体。
@@ -201,6 +206,13 @@ func heartbeatBodiesWithWAN(nodeID, metricsJSON, wanIP string) (sendBody, signBo
 		open := snap.Proxy.IngressOpen
 		ns.ProxyIngressOpen = &open
 		ns.ProxyRole = snap.Proxy.Role
+	}
+	if sh, ok := readLocalShareSnapshot(); ok {
+		running := sh.Running
+		allowFriends := sh.AllowFriends
+		ns.ShareRunning = &running
+		ns.ShareAllowFriends = &allowFriends
+		ns.ShareName = sh.ShareName
 	}
 	p.NodeMonitor = &nodeMonitor{NodeSelf: ns}
 
@@ -312,4 +324,29 @@ func memPercent(usedMB, totalMB uint64) float64 {
 		return 0
 	}
 	return clampPercent(float64(usedMB) * 100 / float64(totalMB))
+}
+
+type localShareSnapshot struct {
+	Running      bool   `json:"running"`
+	AllowFriends bool   `json:"allow_friends"`
+	ShareName    string `json:"share_name"`
+}
+
+func readLocalShareSnapshot() (localShareSnapshot, bool) {
+	home := strings.TrimSpace(os.Getenv("MYNET_HOME"))
+	if home == "" {
+		home = "."
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "conf", "local", "share.json"))
+	if err != nil {
+		return localShareSnapshot{}, false
+	}
+	var snap localShareSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return localShareSnapshot{}, false
+	}
+	if strings.TrimSpace(snap.ShareName) == "" {
+		snap.ShareName = "MyNetShare"
+	}
+	return snap, true
 }

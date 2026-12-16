@@ -21,20 +21,21 @@ const (
 
 // PendingUpgrade 记录一次尚未提交（committed）的升级状态，用于重启后看门狗自动回滚。
 type PendingUpgrade struct {
-	Stage            string    `json:"stage,omitempty"`
-	Managed          bool      `json:"managed,omitempty"`
-	Missing          []string  `json:"missing,omitempty"`
-	SnapshotComplete bool      `json:"snapshot_complete,omitempty"`
-	Component        Component `json:"component"`
-	FromVersion      string    `json:"from_version"`
-	ToVersion        string    `json:"to_version"`
-	BinDir           string    `json:"bin_dir"`
-	BackupDir        string    `json:"backup_dir"`
-	Files            []string  `json:"files"`
-	StartedAt        int64     `json:"started_at"`
-	DeadlineSec      int64     `json:"deadline_sec"`
-	BootAttempts     int       `json:"boot_attempts"`
-	MaxAttempts      int       `json:"max_attempts"`
+	Stage            string             `json:"stage,omitempty"`
+	Managed          bool               `json:"managed,omitempty"`
+	Missing          []string           `json:"missing,omitempty"`
+	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
+	Component        Component          `json:"component"`
+	FromVersion      string             `json:"from_version"`
+	ToVersion        string             `json:"to_version"`
+	BinDir           string             `json:"bin_dir"`
+	BackupDir        string             `json:"backup_dir"`
+	Files            []string           `json:"files"`
+	ExtraFiles       []ExtraBackupEntry `json:"extra_files,omitempty"`
+	StartedAt        int64              `json:"started_at"`
+	DeadlineSec      int64              `json:"deadline_sec"`
+	BootAttempts     int                `json:"boot_attempts"`
+	MaxAttempts      int                `json:"max_attempts"`
 }
 
 // BlockedVersion 曾升级失败并触发自动回滚的版本记录（防止升级死循环）。
@@ -108,6 +109,13 @@ func BeginPending(stateDir string, p PendingUpgrade) (PendingUpgrade, error) {
 		if err := copyFileAtomic(src, filepath.Join(p.BackupDir, name), 0o755); err != nil {
 			return p, fmt.Errorf("watchdog: 备份 %s 到回滚目录: %w", name, err)
 		}
+	}
+	if len(p.ExtraFiles) > 0 {
+		backedUp, err := backupExtraEntries(p.BackupDir, p.ExtraFiles)
+		if err != nil {
+			return p, err
+		}
+		p.ExtraFiles = backedUp
 	}
 	p.SnapshotComplete = true
 	if err := writeJSONAtomic(filepath.Join(stateDir, pendingFileName), p); err != nil {
@@ -226,6 +234,11 @@ func RollbackPending(stateDir, reason string) error {
 		}
 		if err := replaceSingleFileSafe(bak, dst); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("恢复 %s: %w", name, err)
+		}
+	}
+	if len(p.ExtraFiles) > 0 {
+		if err := restoreExtraEntries(p.BackupDir, p.ExtraFiles); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if firstErr != nil {

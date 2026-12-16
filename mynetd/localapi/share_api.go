@@ -189,9 +189,22 @@ func (s *Server) shareConfigPath() string {
 	return filepath.Join(dir, "share.json")
 }
 
+func (s *Server) notifyShareStatus(validated map[string]any) {
+	cb := s.ShareStatusWriteback
+	if cb == nil || validated == nil {
+		return
+	}
+	running := boolField(validated, "running")
+	allowFriends := boolFieldDefault(validated, "allow_friends", true)
+	shareName := strField(validated, "share_name")
+	go func() {
+		_ = cb(running, allowFriends, shareName)
+	}()
+}
+
 func (s *Server) readLocalShareConfig() ShareLocalConfig {
 	home, _ := os.UserHomeDir()
-	defaultPath := filepath.Join(home, "MyNet 共享")
+	defaultPath := filepath.Join(home, "MyNetShare")
 	if strings.TrimSpace(home) == "" {
 		defaultPath = filepath.Join(os.TempDir(), "MyNetShare")
 	}
@@ -281,6 +294,7 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 				writeShareOpsError(w, "config", nil, "SHARE_INVALID_OUTPUT", "共享目录配置缺少必要字段")
 				return
 			}
+			s.notifyShareStatus(validated)
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 			return
 		}
@@ -369,6 +383,7 @@ func (s *Server) handleShareServe(w http.ResponseWriter, r *http.Request) {
 		writeShareOpsError(w, "serve", nil, "SHARE_INVALID_OUTPUT", "共享服务返回缺少必要字段")
 		return
 	}
+	s.notifyShareStatus(validated)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 }
 

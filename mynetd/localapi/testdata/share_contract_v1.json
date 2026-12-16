@@ -5,7 +5,7 @@
     "data": {
       "enabled": true,
       "allow_friends": true,
-      "path": "/Users/alice/MyNet 共享",
+      "path": "/Users/alice/MyNetShare",
       "share_name": "MyNetShare",
       "username": "mynetshare",
       "bind_vip": "10.244.0.10",
@@ -17,7 +17,7 @@
     "data": {
       "argv": ["share", "status"],
       "bin": "/usr/local/bin/mynet",
-      "stdout": "{\"enabled\":true,\"allow_friends\":true,\"path\":\"/Users/alice/MyNet 共享\",\"share_name\":\"MyNetShare\",\"username\":\"mynetshare\",\"running\":true}"
+      "stdout": "{\"enabled\":true,\"allow_friends\":true,\"path\":\"/Users/alice/MyNetShare\",\"share_name\":\"MyNetShare\",\"username\":\"mynetshare\",\"running\":true}"
     }
   },
   "serve_dto_error_with_guidance": {
@@ -30,7 +30,7 @@
     "data": {
       "enabled": true,
       "allow_friends": true,
-      "path": "/Users/alice/MyNet 共享",
+      "path": "/Users/alice/MyNetShare",
       "share_name": "MyNetShare",
       "username": "mynetshare",
       "running": false,
@@ -42,7 +42,7 @@
     "success": false,
     "message": "command failed",
     "data": {
-      "stdout": "{\"enabled\":false,\"allow_friends\":true,\"path\":\"/Users/alice/MyNet 共享\",\"share_name\":\"MyNetShare\",\"username\":\"mynetshare\",\"running\":false,\"error_code\":\"SHARE_OVERLAY_VIP_REQUIRED\",\"guidance\":\"未检测到本机有效组网虚拟 IP\"}"
+      "stdout": "{\"enabled\":false,\"allow_friends\":true,\"path\":\"/Users/alice/MyNetShare\",\"share_name\":\"MyNetShare\",\"username\":\"mynetshare\",\"running\":false,\"error_code\":\"SHARE_OVERLAY_VIP_REQUIRED\",\"guidance\":\"未检测到本机有效组网虚拟 IP\"}"
     }
   },
   "mount_dto_success": {
@@ -68,7 +68,7 @@
     "success": true,
     "data": {
       "opened": true,
-      "path": "/Users/alice/MyNet 共享"
+      "path": "/Users/alice/MyNetShare"
     }
   },
   "open_dto_launch_requested": {
@@ -76,7 +76,7 @@
     "data": {
       "opened": false,
       "launch_requested": true,
-      "path": "/Users/alice/MyNet 共享"
+      "path": "/Users/alice/MyNetShare"
     }
   },
   "open_dto_error": {
