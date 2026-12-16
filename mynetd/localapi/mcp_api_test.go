@@ -43,8 +43,8 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	if meta["name"] != "mynet-local-mcp" || meta["protocolVersion"] != mcpProtocolVersion {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
-	if int(meta["tools_count"].(float64)) != 36 {
-		t.Fatalf("expected 36 tools, got %v", meta["tools_count"])
+	if int(meta["tools_count"].(float64)) != len(mcpToolDefinitions()) {
+		t.Fatalf("expected registered tools, got %v", meta["tools_count"])
 	}
 
 	initRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
@@ -86,8 +86,8 @@ func TestMCPMetadataInitializeAndListTools(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if listResp.Error != nil || len(listResp.Result.Tools) != 36 {
-		t.Fatalf("expected 36 tools, err=%+v len=%d", listResp.Error, len(listResp.Result.Tools))
+	if listResp.Error != nil || len(listResp.Result.Tools) != len(mcpToolDefinitions()) {
+		t.Fatalf("expected registered tools, err=%+v len=%d", listResp.Error, len(listResp.Result.Tools))
 	}
 }
 
@@ -339,6 +339,11 @@ func TestMCPUpgradeScopeAndReceipt(t *testing.T) {
 		runs++
 		return UpgradeStatusResponse{LastResult: "agent_queued"}, nil
 	}
+	for _, key := range []string{"target", "host", "node_id", "address"} {
+		if _, bad := s.executeMCPTool("run_upgrade", map[string]any{key: "192.168.0.2", "confirm": true}); !bad {
+			t.Fatalf("remote target accepted via %s", key)
+		}
+	}
 	for _, arg := range []any{"desktop", "", false, "utc&component=all"} {
 		for _, name := range []string{"check_upgrade", "run_upgrade"} {
 			if _, bad := s.executeMCPTool(name, map[string]any{"component": arg, "confirm": true}); !bad {
@@ -356,5 +361,17 @@ func TestMCPUpgradeScopeAndReceipt(t *testing.T) {
 	r := result.(map[string]any)
 	if bad || runs != 1 || r["completed"] != false || r["queued"] != true || r["next_tool"] != "get_upgrade_status" {
 		t.Fatal(result)
+	}
+}
+
+func TestHealthSummaryBudget(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{"summary": map[string]int{"offline": 2}, "nodes": strings.Repeat("节点", 5000), "audited_count": 20})
+	got := compactHealthResult(string(raw), 8000)
+	var data struct {
+		Summary   map[string]int
+		Truncated bool `json:"details_truncated"`
+	}
+	if len(got) > 8000 || json.Unmarshal([]byte(got), &data) != nil || data.Summary["offline"] != 2 || !data.Truncated {
+		t.Fatal("expected intact health summary")
 	}
 }

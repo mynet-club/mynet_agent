@@ -55,13 +55,15 @@ var (
 )
 
 type auditNodeCandidate struct {
-	NodeID      string
-	NodeName    string
-	VirtualIP   string
-	CloudStatus string
-	TunnelRole  string
-	Version     string
-	Online      bool
+	Local, Cloud, Conflict bool
+	Network, LastSeen      string
+	NodeID                 string
+	NodeName               string
+	VirtualIP              string
+	CloudStatus            string
+	TunnelRole             string
+	Version                string
+	Online                 bool
 }
 
 type auditNodeReport struct {
@@ -94,10 +96,11 @@ func mcpNetworkAuditToolDefinitions() []mcpToolDef {
 	return []mcpToolDef{
 		{
 			Name:        "network_health_audit",
-			Description: "只读批量巡检整网或多个 MyNet 节点的健康状态（在线/离线/降级、版本、P2P/中继角色、旁路网关/DNS/UTC 异常）并生成延迟/丢包矩阵（默认本机→各节点，可选节点→节点互通矩阵），自动汇总异常并关联知识库 chunk 引用与排障建议。全程只读、有界并发、单节点失败不拖垮整批。",
+			Description: "只读批量巡检整网或多个 MyNet 节点的健康状态（在线/离线/降级、版本、P2P/中继角色、旁路网关/DNS/UTC 异常）并生成延迟/丢包矩阵（默认本机→各节点，可选节点→节点互通矩阵），自动汇总异常并关联知识库 chunk 引用与排障建议。多节点请传 background=true 并用任务号查进度和分页。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"background": map[string]any{"type": "boolean", "description": "后台巡检"},
 					"node_ids": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
@@ -156,6 +159,18 @@ func (s *Server) executeMCPNetworkAuditTool(name string, args map[string]any) (a
 }
 
 func (s *Server) mcpNetworkHealthAudit(args map[string]any) (any, bool) {
+	if async, _ := args["background"].(bool); async {
+		return s.startAudit(args)
+	}
+	out, bad := s.runAudit(context.Background(), args, func(string, int) {})
+	if report, ok := out.(netArgs); ok && !bad {
+		s.network.mu.Lock()
+		s.network.record(report, false)
+		s.network.mu.Unlock()
+	}
+	return out, bad
+}
+func (s *Server) runAudit(ctx context.Context, args map[string]any, progress func(string, int)) (any, bool) {
 	nodeIDs := toStringSlice(args["node_ids"])
 	nodeNames := toStringSlice(args["node_names"])
 	includeOffline, _ := args["include_offline"].(bool)
@@ -204,6 +219,7 @@ func (s *Server) mcpNetworkHealthAudit(args map[string]any) (any, bool) {
 		}, false
 	}
 
+	progress("nodes", len(selected))
 	timeout := time.Duration(timeoutSec) * time.Second
 	reports := make([]auditNodeReport, len(selected))
 	localMatrixRows := make([]map[string]any, len(selected))
@@ -215,9 +231,14 @@ func (s *Server) mcpNetworkHealthAudit(args map[string]any) (any, bool) {
 		wg.Add(1)
 		go func(idx int, node auditNodeCandidate) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() {
 				<-sem
+				progress("node_done", 1)
 				if r := recover(); r != nil {
 					reports[idx] = auditNodeReport{
 						NodeID:       node.NodeID,
@@ -245,19 +266,23 @@ func (s *Server) mcpNetworkHealthAudit(args map[string]any) (any, bool) {
 			}()
 
 			sshTarget := lookupSSHTarget(sshTargets, node)
-			rep, row, anoms := auditSingleNode(node, apiPort, pingCount, timeout, sshTarget)
+			rep, row, anoms := auditSingleNode(ctx, node, apiPort, pingCount, timeout, sshTarget)
 			reports[idx] = rep
 			localMatrixRows[idx] = row
 			nodeAnomalies[idx] = anoms
 		}(i, cand)
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return map[string]any{"error": "巡检中断"}, true
+	}
 
 	// 可选：节点→节点互通延迟/丢包矩阵（仅对提供 validated ssh_targets 的节点执行，严格有界）
 	var peerMatrix []map[string]any
 	peerMatrixNote := "默认仅探测本机→各节点；如需节点→节点互通矩阵，请传 include_peer_matrix=true 并提供对应节点的 ssh_targets"
 	if includePeerMatrix {
-		peerMatrix, peerMatrixNote = buildPeerToPeerMatrix(selected, sshTargets, pingCount, timeout, concurrency)
+		progress("matrix", 0)
+		peerMatrix, peerMatrixNote = buildPeerToPeerMatrix(ctx, selected, sshTargets, pingCount, timeout, concurrency)
 	}
 
 	summary := map[string]int{"healthy": 0, "degraded": 0, "offline": 0, "unreachable": 0}
@@ -374,6 +399,9 @@ func (s *Server) discoverAuditCandidates() []auditNodeCandidate {
 	byKey := map[string]*auditNodeCandidate{}
 	order := []string{}
 	upsert := func(row map[string]any, fromLocal bool) {
+		if row["is_self"] == true {
+			return
+		}
 		id := firstStringField(row, "node_id", "id", "peer_id")
 		name := firstStringField(row, "node_name", "name", "hostname", "alias")
 		if name == "" && id != "" {
@@ -402,16 +430,33 @@ func (s *Server) discoverAuditCandidates() []auditNodeCandidate {
 		if cur.NodeName == "" && name != "" {
 			cur.NodeName = name
 		}
+		if cur.VirtualIP != "" && ip != "" && cur.VirtualIP != ip {
+			cur.Conflict = true
+		}
 		if cur.VirtualIP == "" && ip != "" {
 			cur.VirtualIP = ip
+		}
+		if fromLocal {
+			cur.Local = true
+		} else {
+			cur.Cloud = true
+		}
+		if label := firstStringField(row, "network_name", "network_id", "group_name"); label != "" {
+			cur.Network = label
+		}
+		if seen := firstStringField(row, "last_seen_at", "last_seen", "last_online_at"); seen != "" {
+			cur.LastSeen = seen
 		}
 		if ver := firstStringField(row, "version", "agent_version", "mynet_version"); ver != "" && cur.Version == "" {
 			cur.Version = ver
 		}
-		if role := firstStringField(row, "tunnel_role", "link_type", "connection_type", "mode", "ipv4_mode"); role != "" {
+		if role := firstStringField(row, "tunnel_role", "link", "link_type", "connection_type", "mode", "ipv4_mode"); role != "" {
 			cur.TunnelRole = role
 		}
 		st := strings.ToLower(firstStringField(row, "node_status", "status", "state"))
+		if cur.Local && !fromLocal && st != "" && cur.Online != isOnlineStatusString(st) {
+			cur.Conflict = true
+		}
 		if st != "" {
 			cur.CloudStatus = st
 		}
@@ -442,6 +487,11 @@ func (s *Server) discoverAuditCandidates() []auditNodeCandidate {
 
 	if out, isErr := s.mcpNodeList(); !isErr {
 		if m, ok := out.(map[string]any); ok {
+			if rows, ok := m["nodes"].([]map[string]any); ok {
+				for _, row := range rows {
+					upsert(row, false)
+				}
+			}
 			if rows, ok := m["nodes"].([]any); ok {
 				for _, item := range rows {
 					if row, ok := item.(map[string]any); ok {
@@ -534,10 +584,10 @@ func normalizeTunnelRole(raw string) string {
 	switch {
 	case low == "":
 		return "unknown"
-	case strings.Contains(low, "direct") || strings.Contains(low, "p2p"):
-		return "p2p"
 	case strings.Contains(low, "indirect") || strings.Contains(low, "relay") || strings.Contains(low, "forward"):
 		return "relay"
+	case strings.Contains(low, "direct") || strings.Contains(low, "p2p"):
+		return "p2p"
 	case strings.Contains(low, "local"):
 		return "local"
 	default:
@@ -545,7 +595,7 @@ func normalizeTunnelRole(raw string) string {
 	}
 }
 
-func auditSingleNode(
+func auditSingleNode(ctx context.Context,
 	node auditNodeCandidate,
 	apiPort int,
 	pingCount int,
@@ -578,7 +628,7 @@ func auditSingleNode(
 	// 1) 本机 → 节点 ICMP 延迟/丢包探测
 	var pingRes pingProbeResult
 	if node.VirtualIP != "" {
-		pingCtx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
+		pingCtx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
 		pingRes = runLocalPingProbe(pingCtx, node.VirtualIP, pingCount, timeout)
 		cancel()
 	} else {
@@ -599,13 +649,16 @@ func auditSingleNode(
 	}
 	if pingRes.Error != "" {
 		matrixRow["error"] = pingRes.Error
+		if pingRes.LossPct == "N/A" {
+			addAnomaly("warning", "unmeasured", "本机到目标的延迟未测到", []string{"tc-overview"}, "remote_check_health")
+		}
 	}
 
 	// 2) API 健康探测（复用 probeRemoteHealthAPI）
 	var apiRes *remoteAPIHealthResult
 	if node.VirtualIP != "" {
 		baseURL := fmt.Sprintf("%s://%s:%d", "http", formatHostForURL(node.VirtualIP), apiPort)
-		apiRes = probeRemoteHealthAPI(context.Background(), baseURL, "", timeout)
+		apiRes = probeRemoteHealthAPI(ctx, baseURL, "", timeout)
 		rep.APIReachable = apiRes.Reachable
 		if apiRes.Reachable {
 			rep.APILatencyMS = apiRes.LatencyMS
@@ -616,7 +669,7 @@ func auditSingleNode(
 	// 3) 若 API 不可达且调用方提供了白名单 SSH 目标，则复用既有只读 SSH 探针回退诊断
 	var sshRes *remoteSSHHealthResult
 	if !rep.APIReachable && sshTarget != "" {
-		sshRes = probeRemoteHealthSSH(context.Background(), "ssh", sshTarget, 22, "", 10, timeout)
+		sshRes = probeRemoteHealthSSH(ctx, "ssh", sshTarget, 22, "", 10, timeout)
 		if sshRes.Reachable {
 			rep.SSHFallback = true
 			if ver := sshRes.Facts["mynet_version"]; ver != "" && rep.Version == "" {
@@ -636,7 +689,7 @@ func auditSingleNode(
 	// 4) 丢包、高延迟、中继角色、连通性状态判定
 	if loss, ok := pingRes.LossPct.(float64); ok {
 		if loss >= 100 {
-			if !node.Online {
+			if !node.Online && !rep.APIReachable && (sshRes == nil || !sshRes.Reachable) {
 				rep.Status = "offline"
 				addAnomaly("warning", "node_offline", "节点处于离线状态且隧道 ICMP 100% 丢包", []string{"tc-overview", "tc-step-a-config"}, "remote_check_health")
 			} else {
@@ -661,7 +714,7 @@ func auditSingleNode(
 
 	// 汇总单节点状态
 	if rep.Status == "" {
-		if !node.Online && !rep.APIReachable && pingRes.Received == 0 {
+		if !node.Online && !rep.APIReachable && pingRes.Received == 0 && (sshRes == nil || !sshRes.Reachable) {
 			rep.Status = "offline"
 		} else if !rep.APIReachable && pingRes.Received == 0 && (sshRes == nil || !sshRes.Reachable) {
 			rep.Status = "unreachable"
@@ -709,7 +762,7 @@ func extractRemoteAPIHealthDetails(
 		if ver := firstStringField(apiRes.NodeData, "version", "mynet_version"); ver != "" && rep.Version == "" {
 			rep.Version = ver
 		}
-		if role := firstStringField(apiRes.NodeData, "tunnel_role", "link_type", "connection_type"); role != "" && rep.TunnelRole == "unknown" {
+		if role := firstStringField(apiRes.NodeData, "tunnel_role", "link", "link_type", "connection_type"); role != "" && rep.TunnelRole == "unknown" {
 			rep.TunnelRole = normalizeTunnelRole(role)
 		}
 		if st := strings.ToLower(firstStringField(apiRes.NodeData, "status", "state")); st == "failed" || st == "stopped" || st == "degraded" {
@@ -797,7 +850,7 @@ func round1(v float64) float64 {
 }
 
 // buildPeerToPeerMatrix 在提供 validated ssh_targets 时，有界并发探测节点→节点互通延迟/丢包。
-func buildPeerToPeerMatrix(
+func buildPeerToPeerMatrix(ctx context.Context,
 	nodes []auditNodeCandidate,
 	sshTargets map[string]string,
 	pingCount int,
@@ -832,7 +885,11 @@ func buildPeerToPeerMatrix(
 		wg.Add(1)
 		go func(idx int, sItem srcItem) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
 
 			var dstList []auditNodeCandidate
@@ -849,7 +906,7 @@ func buildPeerToPeerMatrix(
 				return
 			}
 			script := buildPeerPingBatchScript(dstList, pingCount, int(math.Ceil(timeout.Seconds())))
-			runCtx, cancel := context.WithTimeout(context.Background(), timeout*time.Duration(len(dstList))+5*time.Second)
+			runCtx, cancel := context.WithTimeout(ctx, timeout*time.Duration(len(dstList))+5*time.Second)
 			defer cancel()
 
 			execFn := runRemoteShell
@@ -861,12 +918,12 @@ func buildPeerToPeerMatrix(
 			if err != nil {
 				for _, dst := range dstList {
 					rows = append(rows, map[string]any{
-						"from_node": sItem.node.NodeName,
-						"to_node":   dst.NodeName,
-						"to_ip":     dst.VirtualIP,
-						"loss_pct":  "N/A",
-						"avg_ms":    "N/A",
-						"error":     "SSH 探针失败：" + redactSecretsString(truncateOutput(err.Error(), 120)),
+						"from_id": sItem.node.NodeID, "to_id": dst.NodeID, "from_node": sItem.node.NodeName,
+						"to_node":  dst.NodeName,
+						"to_ip":    dst.VirtualIP,
+						"loss_pct": "N/A",
+						"avg_ms":   "N/A",
+						"error":    "SSH 探针失败：" + redactSecretsString(truncateOutput(err.Error(), 120)),
 					})
 				}
 				results[idx] = rows
@@ -876,7 +933,7 @@ func buildPeerToPeerMatrix(
 			for _, dst := range dstList {
 				parsed := parsePingOutput(dst.VirtualIP, pingCount, sections[dst.VirtualIP])
 				rows = append(rows, map[string]any{
-					"from_node": sItem.node.NodeName,
+					"from_id": sItem.node.NodeID, "to_id": dst.NodeID, "from_node": sItem.node.NodeName,
 					"to_node":   dst.NodeName,
 					"to_ip":     dst.VirtualIP,
 					"sent":      parsed.Sent,

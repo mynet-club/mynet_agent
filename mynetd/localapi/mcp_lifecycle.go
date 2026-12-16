@@ -526,6 +526,9 @@ func (s *Server) mcpNodeList() (any, bool) {
 			"overlay_ip": nodeIPLongToStr(m["node_ip"]),
 			"status":     statusVal,
 		}
+		if label := firstStringField(m, "network_name", "network_id", "group_name"); label != "" {
+			row["network_name"] = label
+		}
 		if v := anyToString(m["agent_version"]); v != "" {
 			row["agent_version"] = v
 		}

@@ -36,6 +36,7 @@ type Config struct {
 }
 
 type Server struct {
+	network               networkService
 	UpgradeCheckAgent     func() (UpgradeStatusResponse, error)
 	UpgradeCheckComponent func(component string) (UpgradeStatusResponse, error)
 	cfg                   Config
@@ -210,6 +211,7 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.ln = ln
+	s.startNetworkMonitor()
 	s.srv = &http.Server{Handler: s.withAccessLog(s.withSecurity(s.mux))}
 	go func() { _ = s.srv.Serve(ln) }()
 	return nil
@@ -223,6 +225,7 @@ func (s *Server) Addr() string {
 }
 
 func (s *Server) Close() error {
+	s.network.close()
 	if s.srv != nil {
 		return s.srv.Close()
 	}

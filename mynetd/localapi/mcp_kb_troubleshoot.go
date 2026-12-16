@@ -173,6 +173,8 @@ func mcpKBTroubleshootToolDefinitions() []mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"operation_id": map[string]any{"type": "string", "description": "本机 PMTU 预览返回的操作号"},
+					"peer_node_id": map[string]any{"type": "string", "description": "本机 PMTU 前后复测的已管理设备 ID"},
 					"action": map[string]any{
 						"type":        "string",
 						"enum":        []string{"enable_bbr", "enable_pmtu_probing", "disable_gro", "enable_mss_clamp", "enable_ip_forward", "apply_routes", "restart_gnb", "restart_mynetd"},
@@ -868,6 +870,28 @@ func (s *Server) mcpApplyNetworkTuning(args map[string]any) (any, bool) {
 	}
 
 	confirm, _ := args["confirm"].(bool)
+	if args["operation_id"] != nil && (action != "enable_pmtu_probing" || scope != "local") {
+		return netError("操作号仅适用于已预览的本机 PMTU 设置")
+	}
+	if action == "enable_pmtu_probing" && scope == "local" {
+		s.network.tuningMu.Lock()
+		defer s.network.tuningMu.Unlock()
+		if target != "" {
+			return netError("本机调优不能包含远端目标")
+		}
+		if !confirm {
+			return s.previewTuning(args, &pmtuSnapshot{setting: probeSetting, config: probeConfig})
+		}
+		op, release := s.network.acquire(args)
+		if op == nil {
+			return netError("请先生成本机调优预览")
+		}
+		defer release()
+		if op.kind != "pmtu" {
+			return netError("操作不匹配")
+		}
+		return op.tune("apply_network_tuning", true)
+	}
 	cmdPreview, execScript := buildWhitelistedTuningScript(action, iface)
 	rollback := strings.ReplaceAll(meta.RollbackCmd, "<iface>", iface)
 

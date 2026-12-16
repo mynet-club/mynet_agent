@@ -102,6 +102,20 @@ func resolveUpdateComponents(spec string) []upgrade.Component {
 // 安全流程：拉索引 → 渠道/熔断/黑名单/防降级/灰度筛选 → 下载 → 磁盘空间预检 →
 // sha256 校验 → Ed25519 离线验签 → 解包 → 写看门狗回滚快照 → 备份 → 原子替换 → 冷探针自检 → 失败回滚。
 func cmdUpdate(args []string) int {
+	if len(args) > 0 && args[0] == "--guarded" {
+		if runtime.GOOS != "linux" {
+			return 2
+		}
+		evidence, err := guardedUpdate(args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "原位升级检查未通过")
+			return 1
+		}
+		if json.NewEncoder(os.Stdout).Encode(evidence) != nil {
+			return 1
+		}
+		return 0
+	}
 	if len(args) == 1 && args[0] == "--status" {
 		state := utils.StateDir()
 		if _, err := upgrade.LoadPending(state); err != nil {

@@ -34,7 +34,25 @@ func TestAgentSwitch(t *testing.T) {
 	}
 	for _, failure := range []string{"", "stop", "start", "health", "version", "missing"} {
 		t.Run("failure-"+failure, func(t *testing.T) {
-			state := t.TempDir()
+			home := t.TempDir()
+			t.Setenv("MYNET_HOME", home)
+			state := filepath.Join(home, "state")
+			if err := os.MkdirAll(state, 0700); err != nil {
+				t.Fatal(err)
+			}
+			keyDir := filepath.Join(home, "conf", "local", "17", "security")
+			if err := os.MkdirAll(keyDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(keyDir, "17.private")
+			if err := os.WriteFile(marker, make([]byte, 128), 0000); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(marker)
+			before, err := os.Stat(marker)
+			if err != nil {
+				t.Fatal(err)
+			}
 			bin := seedBinDir(t, map[string]string{"mynet": "old-cli", "mynetd": "old-daemon"})
 			stage := seedBinDir(t, map[string]string{"mynet": "#!/bin/sh\necho v2.0.0\n", "mynetd": "#!/bin/sh\necho mynetd v2.0.0\n"})
 			if failure == "version" {
@@ -73,6 +91,10 @@ func TestAgentSwitch(t *testing.T) {
 				}
 				return nil
 			}})
+			after, statErr := os.Stat(marker)
+			if statErr != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("identity marker changed")
+			}
 			if (err != nil) != (failure != "") {
 				t.Fatalf("unexpected result %v", err)
 			}

@@ -980,6 +980,11 @@ MYNET_HOME=/opt/mynet /opt/mynet/bin/mynet firewall sync
 }
 
 func runRemoteShell(ctx context.Context, transport, target string, port int, localUser string, stdin string, script string) (string, error) {
+	return runRemoteShellOutput(ctx, transport, target, port, localUser, stdin, script, true)
+}
+
+// Structured protocol replies must not include diagnostic output from SSH.
+func runRemoteShellOutput(ctx context.Context, transport, target string, port int, localUser string, stdin string, script string, includeStderr bool) (string, error) {
 	var cmd *exec.Cmd
 	switch transport {
 	case "orb":
@@ -1017,7 +1022,9 @@ func runRemoteShell(ctx context.Context, transport, target string, port int, loc
 	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Stderr = &out
+	if includeStderr {
+		cmd.Stderr = &out
+	}
 	err := cmd.Run()
 	return out.String(), err
 }

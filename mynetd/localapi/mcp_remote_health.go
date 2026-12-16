@@ -153,6 +153,13 @@ func (s *Server) mcpRemoteCheckHealth(args map[string]any) (any, bool) {
 	}
 	timeout := time.Duration(timeoutSec) * time.Second
 
+	if mode != "ssh" && apiURLRaw == "" && nodeID == "" && nodeName != "" {
+		_, choice := chooseDevice(s.discoverAuditCandidates(), netArgs{"destination_name": nodeName}, "destination")
+		if choice != nil && choice["needs_input"] == true {
+			choice["questions"].([]netArgs)[0]["field"] = "node_id"
+			return choice, false
+		}
+	}
 	// 无任何目标参数时返回交互式表单，方便 BYO 小助手直接弹出填写卡片。
 	if apiURLRaw == "" && nodeName == "" && nodeID == "" && target == "" {
 		return map[string]any{
@@ -400,6 +407,13 @@ func (s *Server) resolveRemoteNodeAPIURL(nodeID, nodeName string, apiPort int) (
 	// 2) 回退云端节点列表（已登录时可用）
 	if out, isErr := s.mcpNodeList(); !isErr {
 		if m, ok := out.(map[string]any); ok {
+			if rows, ok := m["nodes"].([]map[string]any); ok {
+				values := make([]any, len(rows))
+				for i, row := range rows {
+					values[i] = row
+				}
+				m["nodes"] = values
+			}
 			if rows, ok := m["nodes"].([]any); ok {
 				if ip, info, found := matchNodeRow(rows, wantID, wantName, peerNames); found {
 					return fmt.Sprintf("%s://%s:%d", "http", formatHostForURL(ip), apiPort), info, nil
@@ -430,7 +444,7 @@ func matchNodeRow(rows []any, wantID, wantName string, peerNames map[string]stri
 		if wantID != "" && id == wantID {
 			matched = true
 		}
-		if !matched && wantName != "" && strings.ToLower(name) == wantName {
+		if wantID == "" && wantName != "" && strings.ToLower(name) == wantName {
 			matched = true
 		}
 		if !matched {
@@ -473,7 +487,7 @@ func firstStringField(m map[string]any, keys ...string) string {
 }
 
 func extractNodeIP(m map[string]any) string {
-	for _, k := range []string{"virtual_ip", "overlay_ip", "vip", "vpn_ip", "tunnel_ip", "ip"} {
+	for _, k := range []string{"virtual_ip", "overlay_ip", "overlay", "vip", "vpn_ip", "tunnel_ip", "ip"} {
 		raw := firstStringField(m, k)
 		if raw == "" {
 			continue
@@ -634,9 +648,9 @@ func buildRemoteHealthSSHScript(logLines int) string {
 	b.WriteString("echo \"os=$(uname -s 2>/dev/null)\"\n")
 	b.WriteString("echo \"arch=$(uname -m 2>/dev/null)\"\n")
 	b.WriteString("if [ -f /etc/openwrt_release ]; then echo \"distro=openwrt\"; elif [ -f /etc/os-release ]; then echo \"distro=$(grep '^ID=' /etc/os-release | head -n1 | cut -d= -f2 | tr -d '\"')\"; else echo \"distro=unknown\"; fi\n")
-	b.WriteString("MYNET_BIN=$(command -v mynet 2>/dev/null || ls /usr/local/bin/mynet /usr/bin/mynet /opt/mynet/bin/mynet 2>/dev/null | head -n1)\n")
+	b.WriteString("MYNET_BIN=$(command -v mynet 2>/dev/null || ls /usr/sbin/mynet /usr/local/bin/mynet /usr/bin/mynet /opt/mynet/bin/mynet 2>/dev/null | head -n1)\n")
 	b.WriteString("echo \"mynet_bin=${MYNET_BIN:-missing}\"\n")
-	b.WriteString("if [ -n \"$MYNET_BIN\" ]; then echo \"mynet_version=$($MYNET_BIN --version 2>&1 | head -n1 | tr '\\r\\n' ' ')\"; fi\n")
+	b.WriteString("if [ -n \"$MYNET_BIN\" ]; then echo \"mynet_version=$(\"$MYNET_BIN\" version 2>/dev/null | head -n1 | tr '\\r\\n' ' ')\"; fi\n")
 	b.WriteString("if pgrep -x mynetd >/dev/null 2>&1 || ps 2>/dev/null | grep -E '[m]ynetd' >/dev/null 2>&1; then echo \"mynetd_running=true\"; else echo \"mynetd_running=false\"; fi\n")
 	b.WriteString("if pgrep -x gnb >/dev/null 2>&1 || ps 2>/dev/null | grep -E '[g]nb ' >/dev/null 2>&1; then echo \"gnb_running=true\"; else echo \"gnb_running=false\"; fi\n")
 	b.WriteString("if command -v systemctl >/dev/null 2>&1; then echo \"service_state=$(systemctl is-active mynetd 2>/dev/null || true)\"; elif [ -x /etc/init.d/mynet ]; then echo \"service_state=$(/etc/init.d/mynet running >/dev/null 2>&1 && echo active || echo inactive)\"; else echo \"service_state=unknown\"; fi\n")

@@ -181,6 +181,10 @@ func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
 		"steps":              buildRemoteSteps(targetOS, action, pkgMgr, gw, channel),
 		"auth_rule":          "严禁拷贝本机 credential.json（已绑定设备指纹）；新装节点在启动 mynetd 后用 node_issue_claim_token 签一次性 token 认领，运行期心跳与配置同步走节点私钥签名，无需登录账号。",
 	}
+	if action == "upgrade" {
+		resp["auth_rule"] = "仅升级已有节点，不重新部署或认领。不得读取、复制、替换原私钥。保留节点 ID 并比对公钥指纹与存储连续性。"
+		resp["plan_only"] = true
+	}
 	if targetOS == "openwrt" {
 		resp["openwrt_pkg_mgr"] = pkgMgr
 		resp["artifacts_resolved"] = len(artifacts) == len(products) && pkgMgr != "auto"
@@ -414,7 +418,7 @@ func buildRemoteSteps(targetOS, action, pkgMgr, gw, channel string) []string {
 		switch action {
 		case "upgrade":
 			return []string{
-				"1. 先检查 /overlay 剩余空间与当前状态（df -h /overlay && mynet check），避免 Flash 写满导致断网。",
+				"1. 此处仅为包信息参考，不能替代身份保留与可恢复性预检。先检查 /overlay 剩余空间与当前状态（df -h /overlay && mynet check），避免 Flash 写满导致断网。",
 				"2. 23.05/24.10 用 opkg、25.12 用 apk 安装本次返回的最新包，或执行 mynet update --check --channel " + channel + " / mynet update --channel " + channel + "。",
 				"3. 重启服务（/etc/init.d/mynetd restart）并执行 mynet check 验证隧道与心跳。",
 			}
@@ -444,9 +448,9 @@ func buildRemoteSteps(targetOS, action, pkgMgr, gw, channel string) []string {
 	switch action {
 	case "upgrade":
 		return []string{
-			"1. 先在目标机只读检测：mynet update --check --channel " + channel + " && mynet check",
-			"2. 向用户确认后执行目标机原生安全升级：mynet update --channel " + channel + "（内置 Ed25519 验签、磁盘预检与 15s 崩溃自动回滚）。",
-			"3. 升级后执行 mynet check 与 mynet metrics --json 核验版本与心跳。",
+			"1. 通过远端原位升级工具在目标机进行 mynet update --guarded preview --channel " + channel + "，只读核实健康、身份和签名，渠道不符立即停止。",
+			"2. 目标不支持保护性预检或无法确认恢复能力时停止。用户核实目标和版本并确认后，按预览操作号执行一次（mynet update --guarded apply <计划摘要> --channel " + channel + "）。",
+			"3. 已排队不代表成功。重连后用原操作号核对版本、节点 ID、公钥指纹、原存储和服务健康。",
 		}
 	case "maintain":
 		return []string{

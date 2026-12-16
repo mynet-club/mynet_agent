@@ -3,6 +3,7 @@ package mynet
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,7 +54,22 @@ func runMCPStdioBridge(endpoint string, in io.Reader, out io.Writer, errOut io.W
 		if len(line) == 0 {
 			continue
 		}
-		resp, err := client.Post(endpoint, "application/json", bytes.NewReader(line))
+		// A confirmed remote upgrade may spend minutes fetching a signed archive.
+		// Never replay it after a lost receipt.
+		var req struct {
+			Method string `json:"method"`
+			Params struct {
+				Name      string `json:"name"`
+				Arguments struct {
+					Confirm bool `json:"confirm"`
+				} `json:"arguments"`
+			} `json:"params"`
+		}
+		transport := client
+		if json.Unmarshal(line, &req) == nil && req.Method == "tools/call" && req.Params.Name == "remote_upgrade" && req.Params.Arguments.Confirm {
+			transport = &http.Client{Timeout: 320 * time.Second}
+		}
+		resp, err := transport.Post(endpoint, "application/json", bytes.NewReader(line))
 		if err != nil {
 			fmt.Fprintf(errOut, "mynet mcp bridge error: %v\n", err)
 			fmt.Fprintf(out, `{"jsonrpc":"2.0","error":{"code":-32000,"message":%q}}`+"\n", "mynetd local MCP unreachable: "+err.Error())

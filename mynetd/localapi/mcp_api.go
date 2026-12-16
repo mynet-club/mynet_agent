@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	mcpProtocolVersion    = "2024-11-05"
-	mcpMaxBodyBytes       = 1 << 20 // 1 MiB
-	mcpRateLimitPerMin    = 60
-	mcpMutatePerMin       = 20
-	mcpServerInstructions = "MyNet 本机服务严格遵循以下安全与合规红线：" +
+	mcpImplementationVersion = "1.1.0"
+	mcpProtocolVersion       = "2024-11-05"
+	mcpMaxBodyBytes          = 1 << 20 // 1 MiB
+	mcpRateLimitPerMin       = 60
+	mcpMutatePerMin          = 20
+	mcpServerInstructions    = "MyNet 本机服务严格遵循以下安全与合规红线：" +
 		"1) 严禁读取、索取、输出或外传任何节点私钥、PEM 密钥、密码或 Token；" +
 		"2) 严禁讨论或辅助任何翻墙、梯子、GFW、科学上网或绕过网络监管的内容，本产品仅提供合规私有加密组网与面向学习及 AI 研发场景的域名加速；" +
 		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 域名加速与网络排障，拒绝无关话题与越权操作；" +
@@ -27,6 +28,7 @@ const (
 )
 
 var mcpMutatingTools = map[string]bool{
+	"cancel_task": true, "manage_network_monitor": true, "clear_network_history": true, "remote_upgrade": true, "rollback_operation": true,
 	"set_local_acceleration":    true,
 	"set_local_utc_relay":       true,
 	"run_local_repair":          true,
@@ -285,9 +287,10 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "run_upgrade",
-			Description: "agent 配套更新 mynet 和 mynetd。all 优先提交 Agent，有 Agent 更新时其余组件延后。agent_queued 仅表示已排队，重连后查询 get_upgrade_status。破坏性操作：必须显式传入 confirm=true 才会执行。",
+			Description: "仅升级本机，不能用于远端升级。禁止以部署或重新认领代替升级。agent 配套更新 mynet 和 mynetd。all 优先提交 Agent，有 Agent 更新时其余组件延后。agent_queued 仅表示已排队，重连后查询 get_upgrade_status。破坏性操作：必须显式传入 confirm=true 才会执行。",
 			InputSchema: map[string]any{
-				"type": "object",
+				"additionalProperties": false,
+				"type":                 "object",
 				"properties": map[string]any{
 					"confirm":   map[string]any{"type": "boolean", "description": "必须为 true 以确认执行版本替换与重启"},
 					"channel":   map[string]any{"type": "string", "enum": []string{"stable", "beta", "dev"}, "description": "可选：覆盖本次升级渠道"},
@@ -302,6 +305,7 @@ func mcpToolDefinitions() []mcpToolDef {
 	defs = append(defs, mcpRemoteHealthToolDefinitions()...)
 	defs = append(defs, mcpNetworkAuditToolDefinitions()...)
 	defs = append(defs, mcpKBTroubleshootToolDefinitions()...)
+	defs = append(defs, networkDefinitions()...)
 	for i := range defs {
 		if defs[i].Title == "" {
 			if title, ok := mcpToolShortTitles[defs[i].Name]; ok {
@@ -332,6 +336,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": mcpProtocolVersion,
 			"transport":       "streamable-http",
 			"tools_count":     len(mcpToolDefinitions()),
+			"version":         mcpImplementationVersion,
 		})
 		return
 	}
@@ -365,7 +370,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := s.dispatchMCP(req, id)
+	resp := s.dispatchMCP(req, id, r.Header.Get("Origin")+"|"+r.UserAgent())
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -374,7 +379,7 @@ func acceptsEventStream(r *http.Request) bool {
 	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 }
 
-func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
+func (s *Server) dispatchMCP(req mcpRPCRequest, id any, owner string) mcpRPCResponse {
 	switch req.Method {
 	case "initialize":
 		return mcpRPCResponse{
@@ -387,7 +392,7 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 				},
 				"serverInfo": map[string]any{
 					"name":    "mynet-local-mcp",
-					"version": "1.0.0",
+					"version": mcpImplementationVersion,
 				},
 				"instructions": mcpServerInstructions,
 			},
@@ -421,23 +426,39 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 				}
 			}
 		}
+		if params.Arguments == nil {
+			params.Arguments = map[string]any{}
+		}
+		if networkTool(params.Name) || params.Name == "apply_network_tuning" || params.Name == "network_health_audit" {
+			params.Arguments["_owner"] = owner
+		}
 		out, isErr := s.executeMCPTool(params.Name, params.Arguments)
 		raw, _ := json.Marshal(redactSecretsValue(out))
 		maxChars := 4000
 		if params.Name == "network_health_audit" {
 			maxChars = 12000
 		}
-		text := redactSecretsString(truncateMCPText(string(raw), maxChars))
-		return mcpRPCResponse{
-			JSONRPC: "2.0",
-			ID:      id,
-			Result: map[string]any{
-				"content": []map[string]any{
-					{"type": "text", "text": text},
-				},
-				"isError": isErr,
-			},
+		text := redactSecretsString(string(raw))
+		if params.Name == "network_health_audit" || params.Name == "remote_check_health" {
+			text = compactHealthResult(text, maxChars)
+		} else if params.Name == "contribute_kb_case" && len(text) > 64000 {
+			text = `{"error":"案例过长，无法完整预览，请缩短至 64 KB 以内"}`
+			isErr = true
+		} else if !networkTool(params.Name) && params.Name != "contribute_kb_case" {
+			text = truncateMCPText(text, maxChars)
 		}
+		var structured map[string]any
+		_ = json.Unmarshal([]byte(text), &structured)
+		result := map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": text},
+			},
+			"isError": isErr,
+		}
+		if structured != nil {
+			result["structuredContent"] = structured
+		}
+		return mcpRPCResponse{JSONRPC: "2.0", ID: id, Result: result}
 	default:
 		return mcpRPCResponse{
 			JSONRPC: "2.0",
@@ -449,6 +470,13 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 
 // Reject malformed scopes before they can silently become an all-component run.
 func upgradeToolArgs(args map[string]any) (string, string, error) {
+	for key := range args {
+		switch key {
+		case "component", "channel", "confirm":
+		default:
+			return "", "", fmt.Errorf("本机升级不接受远端目标或额外参数，禁止用部署或重新认领代替远端升级")
+		}
+	}
 	var component, channel string
 	if raw, ok := args["component"]; ok {
 		component, _ = raw.(string)
@@ -474,6 +502,9 @@ func upgradeToolArgs(args map[string]any) (string, string, error) {
 func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 	if args == nil {
 		args = map[string]any{}
+	}
+	if networkTool(name) {
+		return s.networkCall(name, args)
 	}
 	switch name {
 	case "get_local_status":
@@ -892,4 +923,26 @@ func truncateMCPText(s string, maxChars int) string {
 		return s
 	}
 	return s[:maxChars] + "…(truncated)"
+}
+
+// Preserve a parseable summary when detailed observations exceed the client budget.
+func compactHealthResult(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &data); err != nil {
+		return `{"error":"无法解析健康检查结果"}`
+	}
+	out := map[string]json.RawMessage{"details_truncated": json.RawMessage("true")}
+	for _, key := range []string{"error", "overall_status", "summary", "audited_count", "total_discovered", "anomalies_count", "truncated", "checked_at", "channel_used", "hints", "suggested_actions", "anomalies", "nodes"} {
+		if value, ok := data[key]; ok {
+			out[key] = value
+			if b, _ := json.Marshal(out); len(b) > limit {
+				delete(out, key)
+			}
+		}
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw)
 }

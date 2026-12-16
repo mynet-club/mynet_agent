@@ -371,6 +371,29 @@ func refreshAddress(env *domain.BundleEnvelope) int {
 	return 0
 }
 
+// Once the local identity has been validated, a configuration refresh must
+// not project the same identity back onto its own persistent files. The
+// driver's atomic rename would change their inodes even for equal content.
+func preserveRefreshIdentity(dir, id, public string) (bool, error) {
+	path := filepath.Join(dir, "security", id)
+	info, err := os.Lstat(path + ".private")
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 128 {
+		return false, fmt.Errorf("已有身份存储异常，停止刷新")
+	}
+	pub, err := os.Lstat(path + ".public")
+	if err != nil || !pub.Mode().IsRegular() || pub.Size() != 64 {
+		return false, fmt.Errorf("已有公钥存储异常，停止刷新")
+	}
+	data, err := os.ReadFile(path + ".public")
+	if err != nil || !strings.EqualFold(string(data), strings.TrimSpace(public)) {
+		return false, fmt.Errorf("现有公钥与节点身份不同，停止刷新")
+	}
+	return true, nil
+}
+
 func refreshConfig(env *domain.BundleEnvelope) int {
 	// 接口名的唯一权威是 node.interface（后端侧 = node_configs.config.ifname）。
 	// gnb 的渲染只读 Options.Ifname，所以投影前用权威值覆盖它：后端一旦停发那份
@@ -413,6 +436,7 @@ func refreshConfig(env *domain.BundleEnvelope) int {
 		}
 		d := driver.NewGNBDriver(nodeID)
 		d.ConfDir = gnbConfDir()
+		intent := *env.Gnb
 
 		// 后端 **不下发**节点私钥（P0-4 收口，bundle 里 private_key 恒为空），
 		// 而 gnb 必须有 security/<uuid>.private 才能起（gnb_keys.c:62-67 读不到就 exit）。
@@ -444,10 +468,18 @@ func refreshConfig(env *domain.BundleEnvelope) int {
 					return 1
 				}
 			}
-			env.Gnb.Identity.PrivateKey = priv
+			keep, err := preserveRefreshIdentity(d.ConfDir, env.Gnb.Identity.NodeID, kv["NODE_PUB_HEX"])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "refresh-config:", err)
+				return 1
+			}
+			if keep {
+				intent.Identity.PublicKey = ""
+			} else {
+				intent.Identity.PrivateKey = priv
+			}
 		}
-
-		if err := d.WriteIntent(env.Gnb); err != nil {
+		if err := d.WriteIntent(&intent); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

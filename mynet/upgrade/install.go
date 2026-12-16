@@ -673,3 +673,18 @@ func gnbHealthCheck(binDir string) error {
 	}
 	return nil
 }
+
+// VerifyReleaseMetadata checks the signed index entry before previewing an update.
+// InstallWith repeats verification against the actual bytes before unpacking.
+func (a Artifact) VerifyReleaseMetadata() error {
+	platform, arch := splitPlatformArch(a.Platform)
+	product := a.Product
+	if product == "" {
+		product = a.Component.ProductName()
+	}
+	file := a.Filename
+	if file == "" {
+		file = filepath.Base(a.URL)
+	}
+	return VerifyArtifactSignature(a.Signature, ArtifactSignMeta{Product: product, Version: a.Version, Platform: platform, Arch: arch, Filename: file, Size: a.Size, SHA256: normalizeChecksum(a.Checksum)}, TrustedReleasePublicKeys)
+}
