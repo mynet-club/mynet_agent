@@ -106,6 +106,7 @@ var mcpToolShortTitles = map[string]string{
 	"remote_set_gateway_dns":          "远程设置网关与 DNS",
 	"remote_deploy_openwrt":           "远程安装 OpenWrt 路由器",
 	"remote_check_health":             "检查远程节点健康",
+	"network_health_audit":            "批量巡检整网节点与延迟矩阵",
 	"diagnose_network_tuning":         "排查网络与调优建议",
 	"apply_network_tuning":            "执行网络调优与修复",
 	"contribute_kb_case":              "沉淀排障经验到知识库",
@@ -299,6 +300,7 @@ func mcpToolDefinitions() []mcpToolDef {
 	defs = append(defs, mcpLifecycleToolDefinitions()...)
 	defs = append(defs, mcpRemoteOpsToolDefinitions()...)
 	defs = append(defs, mcpRemoteHealthToolDefinitions()...)
+	defs = append(defs, mcpNetworkAuditToolDefinitions()...)
 	defs = append(defs, mcpKBTroubleshootToolDefinitions()...)
 	for i := range defs {
 		if defs[i].Title == "" {
@@ -421,7 +423,11 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any) mcpRPCResponse {
 		}
 		out, isErr := s.executeMCPTool(params.Name, params.Arguments)
 		raw, _ := json.Marshal(redactSecretsValue(out))
-		text := redactSecretsString(truncateMCPText(string(raw), 4000))
+		maxChars := 4000
+		if params.Name == "network_health_audit" {
+			maxChars = 12000
+		}
+		text := redactSecretsString(truncateMCPText(string(raw), maxChars))
 		return mcpRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
@@ -803,6 +809,9 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 			return out, isErr
 		}
 		if out, isErr, handled := s.executeMCPRemoteHealthTool(name, args); handled {
+			return out, isErr
+		}
+		if out, isErr, handled := s.executeMCPNetworkAuditTool(name, args); handled {
 			return out, isErr
 		}
 		if out, isErr, handled := s.executeMCPKBTroubleshootTool(name, args); handled {
