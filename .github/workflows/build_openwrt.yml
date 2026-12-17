@@ -1,20 +1,16 @@
 name: build-openwrt-sdk
 
-# OpenWrt 产物：官方 SDK 24.10 编 ipk（对齐 mynet_gnb/build_openwrt.yml + 0.32 本地 SDK 用法）
+# OpenWrt 产物：官方 SDK 24.10.8 编 .ipk + SDK 25.12.6 编 .apk
 #
-# 交付形态：opkg 用的 ipk —— 不是 linux tgz
-#   luci-app-mynet_*.ipk   JS + ucode（all）
-#   mynet-agent_*_*.ipk    mynetd + mynet（架构相关；mynetd 瘦，无 embed）
+# 交付形态：
+#   24.10.8 (opkg): luci_openwrt_all_{ver}.ipk + mynet-cli_openwrt_{arch}_{ver}.ipk
+#   25.12.6 (apk):  luci_openwrt_all_{ver}.apk + mynet-cli_openwrt_{arch}_{ver}.apk
 #
-# Go 侧 CGO_ENABLED=0 静态编译（musl 运行时可跑）；ipk 元数据/架构由 SDK 打出。
+# Go 侧 CGO_ENABLED=0 静态编译（musl 运行时可跑）；ipk/apk 元数据/架构由 SDK 打出。
 
-# ⚠️ 触发面：**只 tag + 手动**，不跟 push:main。
-# 理由：本工作流是 双架构 SDK 矩阵（每腿 ~3-4 分钟），而 GitHub Artifact 存储配额
-# 已耗尽（upload-artifact 报 "Artifact storage quota has been hit"），push:main
-# 触发的每次运行都**只烧分钟、拿不到产物**（红）。出包按需跑。
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', 'openwrt-v*']
   workflow_dispatch:
     inputs:
       openwrt_ref:
@@ -33,12 +29,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-env:
-  SDK_VERSION: "24.10.8"
-  SDK_GCC: "13.3.0"
-
 jobs:
-  # 腿选择：tag 或 legs=all → 双架构；否则只 amd64（手动验证单腿够，节省构建时间）。
+  # 腿选择：tag 或 legs=all → 双架构 × 双 SDK（24.10.8 .ipk + 25.12.6 .apk）；否则只 amd64 × 双 SDK。
   plan:
     runs-on: [self-hosted, linux, x64, mynet-build]
     outputs:
@@ -50,17 +42,19 @@ jobs:
           LEGS: ${{ github.event.inputs.legs }}
         run: |
           set -euo pipefail
-          # 192.168.0.2 = ImmortalWrt 24.10 x86_64 → x86/64
-          AMD='{"arch":"amd64","goarch":"amd64","sdk_target":"x86/64","sdk_name":"x86-64","sdk_libc":"musl"}'
-          ARM='{"arch":"arm64","goarch":"arm64","sdk_target":"armsr/armv8","sdk_name":"armsr-armv8","sdk_libc":"musl"}'
+          AMD_IPK='{"arch":"amd64","goarch":"amd64","sdk_target":"x86/64","sdk_name":"x86-64","sdk_libc":"musl","sdk_version":"24.10.8","sdk_gcc":"13.3.0","pkg_ext":"ipk"}'
+          AMD_APK='{"arch":"amd64","goarch":"amd64","sdk_target":"x86/64","sdk_name":"x86-64","sdk_libc":"musl","sdk_version":"25.12.6","sdk_gcc":"14.3.0","pkg_ext":"apk"}'
+          ARM_IPK='{"arch":"arm64","goarch":"arm64","sdk_target":"armsr/armv8","sdk_name":"armsr-armv8","sdk_libc":"musl","sdk_version":"24.10.8","sdk_gcc":"13.3.0","pkg_ext":"ipk"}'
+          ARM_APK='{"arch":"arm64","goarch":"arm64","sdk_target":"armsr/armv8","sdk_name":"armsr-armv8","sdk_libc":"musl","sdk_version":"25.12.6","sdk_gcc":"14.3.0","pkg_ext":"apk"}'
           if [ "$REF_TYPE" = "tag" ] || [ "${LEGS:-single}" = "all" ]; then
-            printf 'matrix={"include":[%s,%s]}\n' "$AMD" "$ARM" >> "$GITHUB_OUTPUT"
+            printf 'matrix={"include":[%s,%s,%s,%s]}\n' "$AMD_IPK" "$AMD_APK" "$ARM_IPK" "$ARM_APK" >> "$GITHUB_OUTPUT"
           else
-            printf 'matrix={"include":[%s]}\n' "$AMD" >> "$GITHUB_OUTPUT"
+            printf 'matrix={"include":[%s,%s]}\n' "$AMD_IPK" "$AMD_APK" >> "$GITHUB_OUTPUT"
           fi
           echo "legs=${LEGS:-single} ref_type=$REF_TYPE"
 
   ipk:
+    name: OpenWrt ${{ matrix.sdk_version }} ${{ matrix.arch }} (${{ matrix.pkg_ext }})
     needs: plan
     runs-on: [self-hosted, linux, x64, mynet-build]
     strategy:
@@ -73,8 +67,6 @@ jobs:
           fetch-depth: 0
 
       # 包树在 mynet_openwrt（私有）—— 用建仓账号 token（repo secret GH_PAT）。
-      # ⚠️ 仓名不带 -V2：2026-10 已去掉迁移期后缀（旧的 -V2 名靠 GitHub 重定向才不炸）。
-      # ref 留空=默认分支；workflow_dispatch 可 pin 具体 SHA/tag（O6：禁浮动 HEAD）。
       - uses: actions/checkout@v4
         with:
           repository: mynet-club/mynet_openwrt
@@ -89,12 +81,6 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
-          # 版本必须**同时**反映两个仓：产物 = agent 的 Go 二进制 + openwrt 仓的
-          # LuCI/脚本/postinst。只看 agent 的 sha 时，openwrt 仓单独改动不改版本
-          # ⇒ 发布探针判「已在下载面」而 SKIP —— 修了却不发，下载面静默停在旧件
-          # （2026-10-11 实测：luci postinst 的修复被 SKIP 掉）。
-          # ⚠️ 不要用 `git describe`：全历史下会给 v0.1.2-20-g<sha>（两个连字符），
-          # ctl 的 validateVersion 只允许一个 [.\-] 后缀段 ⇒ 500。
           OW=$(git -C "$GITHUB_WORKSPACE/mynet_openwrt" rev-parse --short HEAD)
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             V="${GITHUB_REF_NAME#openwrt-}"
@@ -111,14 +97,14 @@ jobs:
           set -euo pipefail
           SDK=$(mktemp -d "$RUNNER_TEMP/sdk.XXXXXX")
           echo "SDK=$SDK" >> "$GITHUB_ENV"
-          cache="/opt/openwrt-sdk/${{ env.SDK_VERSION }}/${{ matrix.sdk_name }}"
+          cache="/opt/openwrt-sdk/${{ matrix.sdk_version }}/${{ matrix.sdk_name }}"
           if [ -d "$cache/staging_dir" ]; then
             # SDK writes feeds, package links, tmp and .config during packaging.
             tar -C "$cache" --exclude=./tmp --exclude=./build_dir --exclude="./staging_dir/target-*/root-*" --exclude=./package/mynet_openwrt --exclude=./bin -cf - . | tar -C "$SDK" -xf -
             chmod -R u+rwX "$SDK"
           else
-            file="openwrt-sdk-${{ env.SDK_VERSION }}-${{ matrix.sdk_name }}_gcc-${{ env.SDK_GCC }}_${{ matrix.sdk_libc }}.Linux-x86_64.tar.zst"
-            base="https://downloads.openwrt.org/releases/${{ env.SDK_VERSION }}/targets/${{ matrix.sdk_target }}"
+            file="openwrt-sdk-${{ matrix.sdk_version }}-${{ matrix.sdk_name }}_gcc-${{ matrix.sdk_gcc }}_${{ matrix.sdk_libc }}.Linux-x86_64.tar.zst"
+            base="https://downloads.openwrt.org/releases/${{ matrix.sdk_version }}/targets/${{ matrix.sdk_target }}"
             cd "$RUNNER_TEMP"
             curl -fsSL --retry 3 -o "$file" "$base/$file"
             curl -fsSL --retry 3 "$base/sha256sums" | awk -v f="*$file" '$2 == f' | sha256sum -c -
@@ -143,17 +129,16 @@ jobs:
           strings "$PKG/files/mynet" | grep -F 'mynet.ApplyProxy' >/dev/null \
             || { echo "ERROR: 缺 proxy 能力"; exit 1; }
 
-      # OpenWrt 后端（linux && openwrt）只能在 linux 上跑测；本机 darwin 只能编译。
-      # 这里跑 openwrt 标签单测，覆盖 UCI 步骤首装/幂等（G-11）等。
       - name: Unit tests (openwrt backend)
         run: go test -count=1 -tags openwrt ./mynet/ ./mynet/driver/
 
-      - name: Test ipk collection
+      - name: Test package collection
         run: bash scripts/tests/stage-openwrt-ipks.sh
 
-      - name: Package via OpenWrt SDK (ipk)
+      - name: Package via OpenWrt SDK (${{ matrix.pkg_ext }})
         env:
           VER: ${{ steps.ver.outputs.version }}
+          PKG_EXT: ${{ matrix.pkg_ext }}
         run: |
           set -euo pipefail
           ln -sfn "$GITHUB_WORKSPACE/mynet_openwrt" "$SDK/package/mynet_openwrt"
@@ -161,36 +146,35 @@ jobs:
           cd "$SDK"
           mkdir -p tmp
 
-          # As in mynet_openwrt/scripts/tools/package_sdk.sh, package the
-          # prebuilt binaries without refreshing unrelated feeds on a configured SDK.
           if [ ! -s .config ]; then
             ./scripts/feeds update -a
             ./scripts/feeds install -a
             make defconfig
           fi
 
-          # opkg 按 version-release 判「是不是升级」：PKG_RELEASE 带上**提交计数**
-          # （单调递增、同提交可复现），否则同一产品版本下 opkg 永远判定「已是最新」，
-          # 升级只能靠 --force-reinstall（2026-10-11 升 .182 实测）。
+          # opkg/apk 按 version-release 判「是不是升级」：PKG_RELEASE 带上提交计数
           REL=$(git -C "$GITHUB_WORKSPACE" rev-list --count HEAD)
-          echo "PKG_RELEASE=$REL (mynet_agent 提交数)"
-          # Feed 和普通包的输出都放到本次构建的独立目录，避开 SDK 缓存里的旧 ipk。
-          output=$(mktemp -d "${RUNNER_TEMP}/mynet-ipk.XXXXXX")
+          echo "PKG_RELEASE=$REL (mynet_agent 提交数, ext=$PKG_EXT)"
+          output=$(mktemp -d "${RUNNER_TEMP}/mynet-pkg.XXXXXX")
           trap 'rm -rf "$output"' EXIT
-          # 直接组装本仓包，避免将 SDK 依赖也重建到临时输出目录。
           MYNET_PKG_RELEASE="$REL" make -C package/mynet_openwrt compile TOPDIR="$SDK" V=s \
             CONFIG_PACKAGE_luci-app-mynet=m CONFIG_PACKAGE_mynet-agent=m \
             CONFIG_PACKAGE_mynet-gnb= CONFIG_PACKAGE_mynet= \
-            OUTPUT_DIR="$output" PACKAGE_DIR="$output/targets"
+            OUTPUT_DIR="$output" PACKAGE_DIR="$output/targets" BIN_DIR="$output"
 
-          dist="$GITHUB_WORKSPACE/dist-ipk"
+          # OpenWrt 25.12 apk 可能落到 $SDK/bin，兜底并入 $output
+          if [ -z "$(find "$output" -type f -name "*.${PKG_EXT}" 2>/dev/null)" ] && [ -d "$SDK/bin" ]; then
+            find "$SDK/bin" -type f \( -name "mynet-agent*.${PKG_EXT}" -o -name "luci-app-mynet*.${PKG_EXT}" \) -exec cp -a {} "$output/" \;
+          fi
+
+          dist="$GITHUB_WORKSPACE/dist-openwrt"
           mkdir -p "$dist"
           # ctl 的 parseFilename 识别 {product}_{platform}_{arch}_{ver}.{ext}。
           bash "$GITHUB_WORKSPACE/scripts/stage-openwrt-ipks.sh" \
-            "$output" "$dist" "${{ matrix.arch }}" "$VER"
+            "$output" "$dist" "${{ matrix.arch }}" "$VER" "$PKG_EXT"
           cd "$dist"
-          sha256sum "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.ipk" \
-            "luci_openwrt_all_${VER}.ipk" | tee SHA256SUMS
+          sha256sum "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.${PKG_EXT}" \
+            "luci_openwrt_all_${VER}.${PKG_EXT}" | tee SHA256SUMS
           ls -la
 
       # 分发=ctl（不再用 upload-artifact：GitHub artifact 配额已耗尽）。
@@ -198,6 +182,7 @@ jobs:
       - name: Publish to ctl
         env:
           VER: ${{ steps.ver.outputs.version }}
+          PKG_EXT: ${{ matrix.pkg_ext }}
           CHANNEL: ${{ steps.ver.outputs.channel }}
           STABLE: ${{ steps.ver.outputs.stable }}
           CTL_URL: ${{ secrets.CTL_URL }}
@@ -207,14 +192,9 @@ jobs:
           [ -n "$CTL_URL" ]   || { echo "ERROR: 缺 secrets.CTL_URL（ctl 基址）"; exit 1; }
           [ -n "$CTL_TOKEN" ] || { echo "ERROR: 缺 secrets.CTL_RELEASE_TOKEN（scope=release:upload）"; exit 1; }
           stable="$STABLE"
-          cd "$GITHUB_WORKSPACE/dist-ipk"
-          # 幂等：ctl 的 upload 是裸 Release::create()，releases 表有
-          # unique(product,version,platform,arch,variant)；同版本重推不是「跳过」而是
-          # **500** —— 修好一条腿重跑整个作业，已发过的腿全撞键，publish 永久红。
-          # 发前先量公开下载面 /d/<product>/<file>：200 = 已发布 → SKIP。判据与 gnb 仓的
-          # .github/actions/ctl-publish 同源（那边还比了包内 MANIFEST 的来源指纹，因为 gnb 的
-          # 版本号是 tag 可被重发；这里版本号是 v0.0.0-<提交sha>，同一版本必然是同一提交，
-          # 所以只需「发过没发过」这一级）。
+          cd "$GITHUB_WORKSPACE/dist-openwrt"
+          # 幂等：releases 唯一键包含 kind（.ipk=installer 与 .apk=apk 可共存），
+          # 发前先量公开下载面 /d/<product>/<file>：200 = 已发布 → SKIP。
           pub() { # product platform arch file
             if [ "$(curl -sS --max-time 60 -o /dev/null -w '%{http_code}' "$CTL_URL/d/$1/$4" || echo 000)" = "200" ]; then
               echo "SKIP: $4 已在下载面（/d/$1/$4）"
@@ -227,25 +207,20 @@ jobs:
               -F "channel=$CHANNEL" -F "is_stable=$stable" -F "file=@$4"
             echo
           }
-          pub mynet-cli openwrt "${{ matrix.arch }}" "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.ipk"
-          # luci-app-mynet 是 all 架构，两个架构打出的 ipk 完全同名同内容。
-          # 只有 amd64 腿发布它：否则第二腿会撞 ctl 的唯一键
-          # (product,version,platform,arch,variant)，上传 500。
+          pub mynet-cli openwrt "${{ matrix.arch }}" "mynet-cli_openwrt_${{ matrix.arch }}_${VER}.${PKG_EXT}"
+          # luci-app-mynet 是 all 架构，同一 SDK 两个架构打出的包完全同名同内容。
+          # 只有 amd64 腿发布它（24.10 .ipk 与 25.12 .apk 各自通过 amd64 腿发布一次）。
           if [ "${{ matrix.arch }}" = "amd64" ]; then
-            pub luci openwrt "all" "luci_openwrt_all_${VER}.ipk"
+            pub luci openwrt "all" "luci_openwrt_all_${VER}.${PKG_EXT}"
           fi
 
-      # 只列 ctl 索引确认。曾单起一个 `summary` runner 干这一条 curl ——
-      # 空烧一分钟，且账户额度见底时「作业无法启动」会把它变成**假红**
-      # （2026-10-11：3 个 ipk 腿全绿，summary 因 spending limit 未启动 → 整轮红）。
-      # 折进 amd64 腿（lua 也只在该腿发），不另占 runner。
       - name: List ctl releases
-        if: matrix.arch == 'amd64'
+        if: matrix.arch == 'amd64' && matrix.pkg_ext == 'apk'
         env:
           CTL_URL: ${{ secrets.CTL_URL }}
         run: |
           {
-            echo "## OpenWrt ipk（SDK 24.10 → ctl）"
+            echo "## OpenWrt ipk/apk（SDK 24.10 + 25.12 → ctl）"
             if [ -n "$CTL_URL" ]; then
               curl -sS "$CTL_URL/api/v2/releases" | head -c 4000
             else
