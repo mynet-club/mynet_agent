@@ -80,10 +80,10 @@ func ResolveLegacyProduct(id string) (LegacyProductMapping, bool) {
 
 // SemVerV2 表示经 v2.1 规范解析并归一化后的版本号。
 type SemVerV2 struct {
-	Major      int
-	Minor      int
-	Patch      int
-	Fourth     int
+	Major      int64
+	Minor      int64
+	Patch      int64
+	Fourth     int64
 	HasFourth  bool
 	Prerelease []string
 	Build      string
@@ -130,14 +130,22 @@ func ParseVersionV2(raw string, allowLegacy bool) (SemVerV2, error) {
 		}
 	}
 
+	// Bound core fields consistently even on 32-bit devices.
+	for _, field := range strings.Split(strings.SplitN(s, "-", 2)[0], ".") {
+		if isDigitsOnly(field) {
+			if _, err := strconv.ParseInt(field, 10, 64); err != nil {
+				return SemVerV2{}, fmt.Errorf("version: core number out of range")
+			}
+		}
+	}
 	if m := reSemVerStrictV2.FindStringSubmatch(s); m != nil {
 		pre, err := parsePrereleaseV2(m[4], raw)
 		if err != nil {
 			return SemVerV2{}, err
 		}
-		maj, _ := strconv.Atoi(m[1])
-		min, _ := strconv.Atoi(m[2])
-		pat, _ := strconv.Atoi(m[3])
+		maj, _ := strconv.ParseInt(m[1], 10, 64)
+		min, _ := strconv.ParseInt(m[2], 10, 64)
+		pat, _ := strconv.ParseInt(m[3], 10, 64)
 		norm := fmt.Sprintf("%d.%d.%d", maj, min, pat)
 		if len(pre) > 0 {
 			norm += "-" + strings.Join(pre, ".")
@@ -157,9 +165,9 @@ func ParseVersionV2(raw string, allowLegacy bool) (SemVerV2, error) {
 	}
 
 	if m := reLegacyGNBV2.FindStringSubmatch(s); m != nil {
-		maj, _ := strconv.Atoi(m[1])
-		min, _ := strconv.Atoi(m[2])
-		pat, _ := strconv.Atoi(m[3])
+		maj, _ := strconv.ParseInt(m[1], 10, 64)
+		min, _ := strconv.ParseInt(m[2], 10, 64)
+		pat, _ := strconv.ParseInt(m[3], 10, 64)
 		return SemVerV2{
 			Major:      maj,
 			Minor:      min,
@@ -172,10 +180,10 @@ func ParseVersionV2(raw string, allowLegacy bool) (SemVerV2, error) {
 	}
 
 	if m := reLegacyFourV2.FindStringSubmatch(s); m != nil {
-		maj, _ := strconv.Atoi(m[1])
-		min, _ := strconv.Atoi(m[2])
-		pat, _ := strconv.Atoi(m[3])
-		fourth, _ := strconv.Atoi(m[4])
+		maj, _ := strconv.ParseInt(m[1], 10, 64)
+		min, _ := strconv.ParseInt(m[2], 10, 64)
+		pat, _ := strconv.ParseInt(m[3], 10, 64)
+		fourth, _ := strconv.ParseInt(m[4], 10, 64)
 		return SemVerV2{
 			Major:      maj,
 			Minor:      min,
@@ -189,8 +197,8 @@ func ParseVersionV2(raw string, allowLegacy bool) (SemVerV2, error) {
 	}
 
 	if m := reLegacyTwoV2.FindStringSubmatch(s); m != nil {
-		maj, _ := strconv.Atoi(m[1])
-		min, _ := strconv.Atoi(m[2])
+		maj, _ := strconv.ParseInt(m[1], 10, 64)
+		min, _ := strconv.ParseInt(m[2], 10, 64)
 		return SemVerV2{
 			Major:      maj,
 			Minor:      min,
@@ -246,7 +254,7 @@ func CompareVersionsV2(a, b string) (int, error) {
 }
 
 func compareSemVerV2(a, b SemVerV2) int {
-	for _, pair := range [][2]int{
+	for _, pair := range [][2]int64{
 		{a.Major, b.Major},
 		{a.Minor, b.Minor},
 		{a.Patch, b.Patch},
@@ -285,13 +293,14 @@ func compareSemVerV2(a, b SemVerV2) int {
 		xNum, yNum := isDigitsOnly(x), isDigitsOnly(y)
 		switch {
 		case xNum && yNum:
-			xi, _ := strconv.Atoi(x)
-			yi, _ := strconv.Atoi(y)
-			if xi != yi {
-				if xi < yi {
+			if len(x) != len(y) {
+				if len(x) < len(y) {
 					return -1
 				}
 				return 1
+			}
+			if x != y {
+				return strings.Compare(x, y)
 			}
 		case xNum && !yNum:
 			return -1
@@ -493,6 +502,42 @@ func checkJSONValueNoDup(dec *json.Decoder) error {
 	return nil
 }
 
+var contractBuildID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$`)
+var contractPath = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+// Decode exact keys before encoding/json can fold case or fill in missing zero values.
+func manifestShape(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return err
+	}
+	installRaw := top["install"]
+	for _, key := range []string{"schema", "package", "version", "build_id", "git_commit", "target", "provides", "requires", "install", "files"} {
+		if v := top[key]; v == nil || string(v) == "null" {
+			return fmt.Errorf("manifest: missing %s", key)
+		}
+		delete(top, key)
+	}
+	for key := range top {
+		if key != "external_assets" && key != "sources" {
+			return fmt.Errorf("manifest: unknown %s", key)
+		}
+	}
+	var install map[string]json.RawMessage
+	if err := json.Unmarshal(installRaw, &install); err != nil {
+		return err
+	}
+	if len(install) != 3 {
+		return fmt.Errorf("manifest: invalid install fields")
+	}
+	for _, key := range []string{"restart", "min_updater_version", "reboot_required"} {
+		if v := install[key]; v == nil || string(v) == "null" {
+			return fmt.Errorf("manifest: missing install.%s", key)
+		}
+	}
+	return nil
+}
+
 // ValidatePackageManifestV2Raw 对包内 MANIFEST.json 原始字节执行严格契约校验。
 func ValidatePackageManifestV2Raw(raw []byte) (*PackageManifestV2, error) {
 	if err := CheckNoDuplicateJSONKeys(raw); err != nil {
@@ -500,6 +545,9 @@ func ValidatePackageManifestV2Raw(raw []byte) (*PackageManifestV2, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
+	if err := manifestShape(raw); err != nil {
+		return nil, err
+	}
 	var m PackageManifestV2
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("manifest: 解码失败（可能包含未知字段）: %w", err)
@@ -513,11 +561,14 @@ func ValidatePackageManifestV2Raw(raw []byte) (*PackageManifestV2, error) {
 	if _, err := ParseVersionV2(m.Version, false); err != nil {
 		return nil, fmt.Errorf("manifest: version 非法: %w", err)
 	}
-	if strings.TrimSpace(m.BuildID) == "" {
-		return nil, fmt.Errorf("manifest: build_id 不能为空")
+	if !contractBuildID.MatchString(m.BuildID) {
+		return nil, fmt.Errorf("manifest: build_id 格式错误")
 	}
 	if !reCommit40V2.MatchString(m.GitCommit) {
 		return nil, fmt.Errorf("manifest: git_commit 必须为 40 位小写十六进制")
+	}
+	if m.Target.OS == "" || m.Target.Arch == "" {
+		return nil, fmt.Errorf("manifest: missing os/arch")
 	}
 	if m.Target.OS == "any" && (!m.Target.PlatformIndependent || m.Target.Arch != "all") {
 		return nil, fmt.Errorf("manifest: 平台无关包必须显式声明 os=any, arch=all, platform_independent=true")
@@ -535,7 +586,7 @@ func ValidatePackageManifestV2Raw(raw []byte) (*PackageManifestV2, error) {
 	}
 	lowerSeen := make(map[string]string, len(m.Files))
 	for p, sha := range m.Files {
-		if p == "" || strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') || p == "MANIFEST.json" || p == "MANIFEST.json.sig" {
+		if !contractPath.MatchString(p) || strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') || strings.EqualFold(p, "MANIFEST.json") || strings.EqualFold(p, "MANIFEST.json.sig") {
 			return nil, fmt.Errorf("manifest: files 路径非法 %q", p)
 		}
 		for _, seg := range strings.Split(p, "/") {

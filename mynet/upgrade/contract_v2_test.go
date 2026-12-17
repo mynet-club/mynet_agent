@@ -173,6 +173,7 @@ func TestPU01ManifestStrictnessAndDuplicateKeys(t *testing.T) {
 		"path-traversal.json",
 		"unknown-install-action.json",
 		"case-collision-files.json",
+		"missing-target.json", "missing-reboot.json", "windows-drive.json", "invalid-build.json", "case-alias.json",
 	} {
 		raw, err := os.ReadFile(filepath.Join(dir, "invalid", name))
 		if err != nil {
