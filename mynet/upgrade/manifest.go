@@ -576,3 +576,121 @@ func fileSHA256Hex(path string) (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
+
+// OpenWrtBundleManifest 对应 OpenWrt 元包落盘的 /usr/share/mynet/openwrt-bundle.json。
+type OpenWrtBundleManifest struct {
+	BundleVersion string `json:"bundle_version"`
+	LuciVersion   string `json:"luci_version"`
+	AgentVersion  string `json:"agent_version"`
+	GNBVersion    string `json:"gnb_version"`
+	MinAgentVer   string `json:"min_agent_version"`
+	MinGNBVer     string `json:"min_gnb_version"`
+}
+
+var openWrtBundlePath = "/usr/share/mynet/openwrt-bundle.json"
+
+// LoadOpenWrtBundleManifest 读取 OpenWrt 本机主包版本映射（不存在返回 nil, os.ErrNotExist）。
+func LoadOpenWrtBundleManifest() (*OpenWrtBundleManifest, error) {
+	raw, err := os.ReadFile(openWrtBundlePath)
+	if err != nil {
+		return nil, err
+	}
+	var b OpenWrtBundleManifest
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+// AlignTipsKB 将本机离线知识库 tips-kb.json 拉齐到主应用 release-manifest 指定的版本与 SHA-256。
+// 优先使用安装器随包基线（零网络依赖），不命中或缺失时再从 CTL 下载并强校验 SHA-256。
+func AlignTipsKB(m *ReleaseManifest, prefixDir, confLocalDir, indexURL string, hc HTTPDoer) (string, error) {
+	if confLocalDir == "" {
+		return "", fmt.Errorf("tips_kb: confLocalDir 为空")
+	}
+	wantVer := ""
+	wantSHA := ""
+	ctlPath := "/d/kb/tips-kb.json"
+	if m != nil {
+		wantVer = strings.TrimSpace(m.Components.TipsKB.Version)
+		wantSHA = strings.ToLower(strings.TrimSpace(m.Components.TipsKB.SHA256))
+		if p := strings.TrimSpace(m.Components.TipsKB.CTLPath); p != "" {
+			ctlPath = p
+		}
+	}
+	runtimePath := tipskb.Path(confLocalDir)
+
+	if wantSHA != "" {
+		if got, err := tipskb.VerifyFileSHA256(runtimePath, ""); err == nil && got == wantSHA {
+			return wantVer, nil
+		}
+	}
+
+	if prefixDir != "" {
+		bundled := tipskb.DefaultBundledPath(prefixDir)
+		if raw, err := os.ReadFile(bundled); err == nil {
+			h := sha256.Sum256(raw)
+			gotSHA := hex.EncodeToString(h[:])
+			if wantSHA == "" || gotSHA == wantSHA {
+				if err := writeAtomicFile(runtimePath, raw, 0o644); err != nil {
+					return "", fmt.Errorf("tips_kb: 写入运行态缓存失败: %w", err)
+				}
+				return extractTipsKBVersion(raw, wantVer), nil
+			}
+		}
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(indexURL), "/")
+	if base == "" {
+		return "", fmt.Errorf("tips_kb: 本地基线缺失且未配置 CTL 地址")
+	}
+	url := ctlPath
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		url = base + "/" + strings.TrimLeft(url, "/")
+	}
+	tmp, err := os.CreateTemp("", "mynet-tipskb-*.json")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpPath)
+
+	if err := download(url, tmpPath, hc); err != nil {
+		return "", fmt.Errorf("tips_kb: %w", err)
+	}
+	raw, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(raw)
+	gotSHA := hex.EncodeToString(h[:])
+	if wantSHA != "" && gotSHA != wantSHA {
+		return "", fmt.Errorf("tips_kb: sha256 不匹配（期望 %s，实际 %s）", wantSHA, gotSHA)
+	}
+	if err := writeAtomicFile(runtimePath, raw, 0o644); err != nil {
+		return "", fmt.Errorf("tips_kb: 落盘失败: %w", err)
+	}
+	return extractTipsKBVersion(raw, wantVer), nil
+}
+
+func extractTipsKBVersion(raw []byte, fallback string) string {
+	var doc struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &doc) == nil && strings.TrimSpace(doc.Version) != "" {
+		return strings.TrimSpace(doc.Version)
+	}
+	return fallback
+}
+
+func writeAtomicFile(path string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

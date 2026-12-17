@@ -168,19 +168,60 @@ type CandidateRequest struct {
 	Product        string
 	Component      Component
 	Platform       string
+	OpenWrtSeries  string // 可选：OpenWrt 系列（如 "25.12"），GNB 选包优先命中 -owrt<series>
 	CurrentVersion string
+	TargetVersion  string // 可选：主应用 manifest / bundle 锁定的目标版本（用于拉齐子工具）
+	ForceReinstall bool   // 为 true 时允许同版本重装/补齐缺件
 	Channel        string
 	NodeID         string
 	PinnedVersion  string
 	IsBlocked      func(comp Component, version string) bool
 }
 
-// SelectCandidate 按安全策略（渠道/熔断/防降级/拉黑/灰度/归档类型）挑选唯一最高合规版本。
+func artifactMatchesOpenWrtSeries(a *Artifact, series string) bool {
+	if series == "" {
+		return false
+	}
+	tag := "-owrt" + series
+	return strings.Contains(strings.ToLower(a.Version), tag) || strings.Contains(strings.ToLower(a.Filename), tag)
+}
+
+func artifactMatchesTargetVersion(a *Artifact, target string) bool {
+	want := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(target)), "v")
+	if want == "" {
+		return true
+	}
+	got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a.Version)), "v")
+	if got == want {
+		return true
+	}
+	// 兼容 OpenWrt 后缀（如目标 1.6.9 命中 1.6.9-owrt25.12 或 1.6.9-dev-owrt25.12）
+	return strings.HasPrefix(got, want+"-")
+}
+
+// SelectCandidate 按安全策略（渠道/熔断/防降级/拉黑/灰度/归档类型/OpenWrt系列）挑选唯一最高合规版本。
 // 若无合规升级目标，返回 nil 与人类可读原因。
 func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
-	if strings.TrimSpace(req.PinnedVersion) != "" {
+	if strings.TrimSpace(req.PinnedVersion) != "" && strings.TrimSpace(req.TargetVersion) == "" {
 		return nil, fmt.Sprintf("版本已锁定于 %s", req.PinnedVersion)
 	}
+	// 当 OpenWrt 宿主机指定了 SDK 系列（如 25.12）且索引中存在对应 -owrt25.12 的 GNB 包时，
+	// 仅在该系列中选包，避免把 23.05/24.10 包误装到 25.12 musl 设备上。
+	preferSeries := ""
+	if req.Component == ComponentGNB && strings.HasPrefix(req.Platform, "openwrt/") && strings.TrimSpace(req.OpenWrtSeries) != "" {
+		for i := range all {
+			a := &all[i]
+			if (req.Product == "" || a.Product == req.Product) &&
+				a.Component == req.Component &&
+				a.Platform == req.Platform &&
+				ChannelAllows(req.Channel, a.Channel) &&
+				artifactMatchesOpenWrtSeries(a, req.OpenWrtSeries) {
+				preferSeries = strings.TrimSpace(req.OpenWrtSeries)
+				break
+			}
+		}
+	}
+
 	var best *Artifact
 	var skipReason string
 	matchedPlatformChannel := false
@@ -192,8 +233,8 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 		if a.Component != req.Component || a.Platform != req.Platform {
 			continue
 		}
-		// 静默自更新只接受 archive（tgz/zip），绝不拿 installer（pkg/exe/ipk）覆盖二进制
-		if a.Kind == "installer" || (a.Kind == "" && a.IsInstaller()) {
+		// 静默自更新只接受 archive（tgz/zip），绝不拿 installer（pkg/exe/ipk/apk）覆盖二进制
+		if a.Kind == "installer" || a.Kind == "apk" || (a.Kind == "" && (a.IsInstaller() || strings.EqualFold(a.Ext, "apk"))) {
 			continue
 		}
 		if a.Paused {
@@ -203,15 +244,21 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 		if !ChannelAllows(req.Channel, a.Channel) {
 			continue
 		}
+		if preferSeries != "" && !artifactMatchesOpenWrtSeries(a, preferSeries) {
+			continue
+		}
+		if req.TargetVersion != "" && !artifactMatchesTargetVersion(a, req.TargetVersion) {
+			continue
+		}
 		matchedPlatformChannel = true
-		if CompareVersions(a.Version, req.CurrentVersion) <= 0 {
+		if !req.ForceReinstall && req.TargetVersion == "" && CompareVersions(a.Version, req.CurrentVersion) <= 0 {
 			continue
 		}
 		if req.IsBlocked != nil && req.IsBlocked(req.Component, a.Version) {
 			skipReason = fmt.Sprintf("版本 %s 曾升级失败并自动回滚，已拉黑跳过", a.Version)
 			continue
 		}
-		if a.MinVersion != "" && req.CurrentVersion != "" && req.CurrentVersion != "dev" {
+		if !req.ForceReinstall && a.MinVersion != "" && req.CurrentVersion != "" && req.CurrentVersion != "dev" {
 			if CompareVersions(req.CurrentVersion, a.MinVersion) < 0 {
 				skipReason = fmt.Sprintf("版本 %s 要求当前版本 >= %s", a.Version, a.MinVersion)
 				continue
@@ -234,6 +281,9 @@ func SelectCandidate(all []Artifact, req CandidateRequest) (*Artifact, string) {
 			return nil, skipReason
 		}
 		if !matchedPlatformChannel {
+			if req.TargetVersion != "" {
+				return nil, fmt.Sprintf("当前渠道未找到匹配目标版本 %s 的产物", req.TargetVersion)
+			}
 			return nil, "当前渠道无可用产物"
 		}
 		return nil, "已是最新"

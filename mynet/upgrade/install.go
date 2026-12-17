@@ -88,6 +88,36 @@ type InstallOptions struct {
 	FromVersion string
 }
 
+// DefaultGNBBinDir 返回本机 GNB 四件套默认安装目录。
+// OpenWrt 标准目录为 <MYNET_HOME>/driver/gnb/bin（通常 /etc/mynet/driver/gnb/bin），
+// 其余平台落在 <prefix>/bin。
+func DefaultGNBBinDir() string {
+	if IsOpenWrtHost() {
+		return filepath.Join(utils.GetMyNetHome(), "driver", "gnb", "bin")
+	}
+	return utils.PrefixBinDir()
+}
+
+// GNBSuiteStatus 检查指定目录中 GNB 四件套是否完整（gnb/gnb_ctl/gnb_es/gnb_crypto）。
+func GNBSuiteStatus(binDir string) (complete bool, missing []string) {
+	if strings.TrimSpace(binDir) == "" {
+		return false, append([]string(nil), gnbBinaryNames...)
+	}
+	for _, name := range gnbBinaryNames {
+		p := filepath.Join(binDir, name)
+		st, err := os.Stat(p)
+		if err == nil && !st.IsDir() {
+			continue
+		}
+		pExe := p + ".exe"
+		if st2, err2 := os.Stat(pExe); err2 == nil && !st2.IsDir() {
+			continue
+		}
+		missing = append(missing, name)
+	}
+	return len(missing) == 0, missing
+}
+
 // InstallWith 按给定选项安装一个产物。
 //
 // 顺序刻意如此：**先备份、再替换、自检失败即回滚**。任何一步失败都不允许留下
@@ -105,9 +135,12 @@ func InstallWith(a Artifact, opts InstallOptions) error {
 	names := binaryNamesFor(a.Component)
 	binDir := opts.BinDir
 	if binDir == "" {
-		if a.Component == ComponentGNB || a.Component == ComponentUTC {
+		switch a.Component {
+		case ComponentGNB:
+			binDir = DefaultGNBBinDir()
+		case ComponentUTC, ComponentTray:
 			binDir = utils.PrefixBinDir()
-		} else {
+		default:
 			var err error
 			binDir, err = currentBinDir()
 			if err != nil {

@@ -262,11 +262,11 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "check_upgrade",
-			Description: "立即向 ctl.mynet.club 检查本机组件是否有可用更新（只读探测，不替换二进制，可选指定 component=all|agent|mynet|gnb|utc）。",
+			Description: "立即向 ctl.mynet.club 检查本机组件是否有可用更新或缺失（只读探测，不替换二进制）。支持 component=all|align|agent|mynet|gnb|utc|tray|tips_kb；其中 gnb 会核对四件套完整性并在 OpenWrt 上自动匹配对应 SDK 系列（23.05/24.10/25.12），align 会按主应用清单检查各子工具是否需要拉齐。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"component": map[string]any{"type": "string", "enum": []string{"all", "agent", "mynet", "gnb", "utc"}, "description": "可选：检查范围（默认 all）"},
+					"component": map[string]any{"type": "string", "enum": []string{"all", "align", "agent", "mynet", "gnb", "utc", "tray", "tips_kb"}, "description": "可选：检查范围（默认 all；align 按主应用清单核对所有子工具）"},
 				},
 			},
 		},
@@ -287,14 +287,14 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "run_upgrade",
-			Description: "仅升级本机，不能用于远端升级。禁止以部署或重新认领代替升级。agent 配套更新 mynet 和 mynetd。all 优先提交 Agent，有 Agent 更新时其余组件延后。agent_queued 仅表示已排队，重连后查询 get_upgrade_status。破坏性操作：必须显式传入 confirm=true 才会执行。",
+			Description: "仅升级或补齐本机组件，不能用于远端升级。禁止以部署或重新认领代替升级。支持 component=all|align|agent|mynet|gnb|utc|tray|tips_kb：gnb 支持首次安装与四件套补齐（OpenWrt 自动匹配 musl 系列）；align 按主应用 release-manifest 或 openwrt-bundle 自动拉齐本机各子工具版本；agent 配套更新 mynet 和 mynetd；all 优先提交 Agent，有 Agent 更新时其余组件延后。agent_queued 仅表示已排队，重连后查询 get_upgrade_status。破坏性操作：必须显式传入 confirm=true 才会执行。",
 			InputSchema: map[string]any{
 				"additionalProperties": false,
 				"type":                 "object",
 				"properties": map[string]any{
 					"confirm":   map[string]any{"type": "boolean", "description": "必须为 true 以确认执行版本替换与重启"},
 					"channel":   map[string]any{"type": "string", "enum": []string{"stable", "beta", "dev"}, "description": "可选：覆盖本次升级渠道"},
-					"component": map[string]any{"type": "string", "enum": []string{"all", "agent", "mynet", "gnb", "utc"}, "description": "可选：目标组件（默认 all）"},
+					"component": map[string]any{"type": "string", "enum": []string{"all", "align", "agent", "mynet", "gnb", "utc", "tray", "tips_kb"}, "description": "可选：目标组件（默认 all；gnb 支持首次安装与缺件补齐；align 拉齐子工具到主应用版本）"},
 				},
 				"required": []string{"confirm"},
 			},
@@ -482,9 +482,9 @@ func upgradeToolArgs(args map[string]any) (string, string, error) {
 		component, _ = raw.(string)
 		component = strings.ToLower(strings.TrimSpace(component))
 		switch component {
-		case "agent", "mynet", "all", "gnb", "utc":
+		case "agent", "mynet", "all", "align", "gnb", "utc", "tray", "tips_kb":
 		default:
-			return "", "", fmt.Errorf("component 仅支持 all、agent、mynet、gnb、utc；Lite 和 Desktop 安装包不属于本机组件")
+			return "", "", fmt.Errorf("component 仅支持 all、align、agent、mynet、gnb、utc、tray、tips_kb；Lite 和 Desktop 安装包不属于本机组件")
 		}
 	}
 	if raw, ok := args["channel"]; ok {
@@ -781,8 +781,14 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 		if comp != "" {
 			path += "?component=" + comp
 		}
-		data, err := s.callLocalJSON(http.MethodPost, path, map[string]any{})
+		data, err := s.callLocalJSONWithData(http.MethodPost, path, map[string]any{})
 		if err != nil {
+			if m, ok := data.(map[string]any); ok && len(m) > 0 {
+				if states, has := m["component_states"].(map[string]any); has && len(states) > 0 {
+					m["partial_error"] = err.Error()
+					return m, false
+				}
+			}
 			return map[string]any{"error": err.Error()}, true
 		}
 		return data, false
@@ -865,6 +871,15 @@ func (s *Server) runMCPOps(argv []string) (any, bool) {
 
 // callLocalJSON reuses existing localapi handlers in-process (preserving configMutation & validation).
 func (s *Server) callLocalJSON(method, path string, body any) (any, error) {
+	data, err := s.callLocalJSONWithData(method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// callLocalJSONWithData 同时保留失败响应中附带的结构化 data（例如部分组件 source_error 时其余组件的检查结果）。
+func (s *Server) callLocalJSONWithData(method, path string, body any) (any, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -891,9 +906,12 @@ func (s *Server) callLocalJSON(method, path string, body any) (any, error) {
 	if okVal, has := env["success"].(bool); has && !okVal {
 		msg, _ := env["message"].(string)
 		if msg == "" {
+			msg, _ = env["error"].(string)
+		}
+		if msg == "" {
 			msg = fmt.Sprintf("localapi %s %s failed (%d)", method, path, rec.Code)
 		}
-		return nil, fmt.Errorf("%s", msg)
+		return env["data"], fmt.Errorf("%s", msg)
 	}
 	if data, has := env["data"]; has {
 		return data, nil

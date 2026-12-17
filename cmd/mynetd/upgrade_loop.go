@@ -294,9 +294,9 @@ func (m *upgradeManager) checkComponent(component string) (localapi.UpgradeStatu
 		comp = "all"
 	}
 	switch comp {
-	case "all", "agent", "mynet", "gnb", "utc":
+	case "all", "align", "agent", "mynet", "gnb", "utc", "tray", "tips_kb":
 	default:
-		return m.Status(), fmt.Errorf("invalid component %q (want all|agent|mynet|gnb|utc)", comp)
+		return m.Status(), fmt.Errorf("invalid component %q (want all|align|agent|mynet|gnb|utc|tray|tips_kb)", comp)
 	}
 	pol, _ := upgrade.LoadPolicy(m.confDir)
 	if m.ops == nil {
@@ -364,9 +364,9 @@ func (m *upgradeManager) RunNow(channel, component string) (localapi.UpgradeStat
 		comp = "all"
 	}
 	switch comp {
-	case "all", "agent", "mynet", "gnb", "utc":
+	case "all", "align", "agent", "mynet", "gnb", "utc", "tray", "tips_kb":
 	default:
-		return m.Status(), fmt.Errorf("invalid component %q (want all|agent|mynet|gnb|utc)", comp)
+		return m.Status(), fmt.Errorf("invalid component %q (want all|align|agent|mynet|gnb|utc|tray|tips_kb)", comp)
 	}
 	if m.ops == nil {
 		return m.Status(), fmt.Errorf("executor unavailable")

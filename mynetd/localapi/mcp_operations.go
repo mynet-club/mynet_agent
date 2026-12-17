@@ -26,6 +26,7 @@ type upgradeProof struct {
 }
 type networkOperation struct {
 	id, owner, target, kind, state, rollbackPlan string
+	component, channel                           string
 	port                                         int
 	expires                                      time.Time
 	busy                                         bool
@@ -106,6 +107,28 @@ func (n *networkService) acquire(args netArgs) (*networkOperation, func()) {
 	op.busy = true
 	return op, func() { n.mu.Lock(); op.busy = false; n.mu.Unlock() }
 }
+func (o *networkOperation) runRemoteSubtoolCmd(ctx context.Context, script string) (string, error) {
+	if mcpRemoteExecOverride != nil {
+		return mcpRemoteExecOverride(ctx, "ssh", o.target, o.port, "", "", script)
+	}
+	return runRemoteShellOutput(ctx, "ssh", o.target, o.port, "", "", script, false)
+}
+
+func remoteSubtoolScript(action, component, channel string) string {
+	chFlag := ""
+	if channel != "" {
+		chFlag = " --channel " + channel
+	}
+	switch action {
+	case "preview":
+		return fmt.Sprintf("mynet update --check --component %s%s; rc=$?; echo \"__MYNET_RC=$rc\"; [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 10 ]", component, chFlag)
+	case "apply":
+		return fmt.Sprintf("mynet update --component %s%s", component, chFlag)
+	default:
+		return "mynet update --status"
+	}
+}
+
 func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 	confirm := args["confirm"] == true
 	if name == "remote_upgrade" && !confirm {
@@ -116,6 +139,43 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 		port := intArg(args, "port", 22)
 		if validateSSHTarget(target) != nil || port < 1 || port > 65535 {
 			return netError("请核对升级目标和端口")
+		}
+		comp := strings.ToLower(strings.TrimSpace(strArg(args, "component")))
+		ch := strings.ToLower(strings.TrimSpace(strArg(args, "channel")))
+		if ch != "" && ch != "stable" && ch != "beta" && ch != "dev" {
+			return netError("channel 仅支持 stable、beta、dev")
+		}
+		if comp != "" && comp != "agent" {
+			switch comp {
+			case "gnb", "utc", "align":
+			default:
+				return netError("远端升级 component 仅支持 agent（默认）、gnb、utc、align")
+			}
+			op := &networkOperation{target: target, port: port, owner: strArg(args, "_owner"), kind: "subtool_upgrade", component: comp, channel: ch}
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			out, err := op.runRemoteSubtoolCmd(ctx, remoteSubtoolScript("preview", comp, ch))
+			if err != nil {
+				return netError(fmt.Sprintf("远端 %s 预检失败：%v", comp, err))
+			}
+			hasUpdate := strings.Contains(out, "__MYNET_RC=10") || strings.Contains(out, "update available:")
+			cleanOut := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(out, "__MYNET_RC=10", ""), "__MYNET_RC=0", ""))
+			if !hasUpdate {
+				return netArgs{"state": "current", "target": target, "component": comp, "details": cleanOut, "message": fmt.Sprintf("远端 %s 已对齐或为最新版本，未执行变更", comp)}, false
+			}
+			if !s.network.register(op) {
+				return netError("未能建立远端升级计划")
+			}
+			return netArgs{
+				"dry_run":      true,
+				"operation_id": op.id,
+				"target":       target,
+				"port":         port,
+				"component":    comp,
+				"channel":      ch,
+				"details":      cleanOut,
+				"message":      fmt.Sprintf("将通过远端 mynet update 验签安装/拉齐 %s（含备份与冷探针失败自动回滚，不修改节点身份与密钥）。10 分钟内确认。", comp),
+			}, false
 		}
 		op := &networkOperation{target: target, port: port, owner: strArg(args, "_owner"), kind: "upgrade"}
 		p, err := op.guard("preview", "")
@@ -150,6 +210,43 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 		s.network.tuningMu.Lock()
 		defer s.network.tuningMu.Unlock()
 		return op.tune(name, confirm)
+	}
+	if op.kind == "subtool_upgrade" {
+		switch name {
+		case "remote_upgrade":
+			if op.state != "preview" || (args["target"] != nil && args["target"] != op.target) || intArg(args, "port", op.port) != op.port {
+				return netError("目标不符或已提交，请查询原操作")
+			}
+			op.state = "running"
+			op.expires = time.Now().Add(30 * time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			out, err := op.runRemoteSubtoolCmd(ctx, remoteSubtoolScript("apply", op.component, op.channel))
+			if err != nil {
+				op.state = "failed"
+				return netError(fmt.Sprintf("远端 %s 升级失败（已触发远端回滚保护）：%v", op.component, err))
+			}
+			op.state = "verified"
+			return netArgs{
+				"operation_id": op.id,
+				"state":        "verified",
+				"completed":    true,
+				"component":    op.component,
+				"details":      strings.TrimSpace(out),
+				"next_tool":    "verify_operation",
+				"message":      fmt.Sprintf("远端 %s 已完成验签安装与自检。", op.component),
+			}, false
+		case "verify_operation":
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			out, err := op.runRemoteSubtoolCmd(ctx, remoteSubtoolScript("verify", op.component, op.channel))
+			if err != nil {
+				return netArgs{"operation_id": op.id, "state": "unknown", "component": op.component, "message": "暂未取得远端升级状态"}, false
+			}
+			return netArgs{"operation_id": op.id, "state": op.state, "component": op.component, "status": strings.TrimSpace(out)}, false
+		default:
+			return netError("子工具升级由设备端冷探针自动回滚，无需单独恢复快照")
+		}
 	}
 	if name == "remote_upgrade" {
 		if op.state != "preview" || (args["target"] != nil && args["target"] != op.target) || intArg(args, "port", op.port) != op.port {

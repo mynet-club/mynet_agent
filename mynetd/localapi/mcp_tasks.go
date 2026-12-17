@@ -271,7 +271,7 @@ var networkSpecs = []networkSpec{
 	{"manage_network_monitor", "定期巡检设置", "默认查询。修改需明确确认，间隔 15 至 10080 分钟，静默时间为本机小时。", "enabled:bool interval_minutes:int quiet_start:int quiet_end:int confirm:bool", nil},
 	{"clear_network_history", "清理巡检历史", "仅在确认后删除脱敏巡检记录和通知。", "confirm:bool", nil},
 	{"search_knowledge_base", "查询排障知识", "在本机离线知识库和已保存的经验中搜索。", "query", []string{"query"}},
-	{"remote_upgrade", "远端原位升级", "仅为指定 SSH 目标的 MyNet Agent 生成原位升级预览。仅在用户明确确认后以 operation_id 和 confirm=true 提交一次。禁止重装和重新认领。", "target port:int operation_id confirm:bool", nil},
+	{"remote_upgrade", "远端原位升级", "仅为指定 SSH 目标执行原位升级预览：默认 component=agent 走受保护 Agent 升级；传入 component=gnb|utc|align 可在远端（含 OpenWrt）安装/补齐 gnb 四件套、升级 utc 或按主应用清单拉齐子工具。仅在用户明确确认后以 operation_id 和 confirm=true 提交一次。禁止重装和重新认领。", "target port:int component channel operation_id confirm:bool", nil},
 	{"verify_operation", "核验变更结果", "只读复测原目标，核对版本、身份或调优效果。OpenWrt 可另传 receipt_only=true 与 target 查设备回执，不能代替原身份核验。", "operation_id receipt_only:bool target port:int", []string{"operation_id"}},
 	{"rollback_operation", "恢复变更", "核对当前状态与原快照后预览恢复，需再次确认。", "operation_id confirm:bool", []string{"operation_id"}},
 }

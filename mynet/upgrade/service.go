@@ -149,6 +149,54 @@ func (s *Service) Upgrade(comp Component) error {
 	return s.InstallDriver(comp)
 }
 
+var openWrtReleasePath = "/etc/openwrt_release"
+
+// IsOpenWrtHost 判断当前宿主机是否为 OpenWrt（存在 /etc/openwrt_release）。
+func IsOpenWrtHost() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, err := os.Stat(openWrtReleasePath)
+	return err == nil
+}
+
+// HostOpenWrtSeries 提取 OpenWrt 主次发行系列（如 "23.05"、"24.10"、"25.12"）。
+// 非 OpenWrt 或无法解析时返回空串。
+func HostOpenWrtSeries() string {
+	raw, err := os.ReadFile(openWrtReleasePath)
+	if err != nil {
+		return ""
+	}
+	return ParseOpenWrtSeries(string(raw))
+}
+
+// ParseOpenWrtSeries 从 /etc/openwrt_release 内容或版本号串中提取 major.minor（如 "25.12"）。
+func ParseOpenWrtSeries(releaseContent string) string {
+	val := strings.TrimSpace(releaseContent)
+	for _, line := range strings.Split(releaseContent, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "DISTRIB_RELEASE=") {
+			val = strings.TrimSpace(strings.TrimPrefix(line, "DISTRIB_RELEASE="))
+			val = strings.Trim(val, `"'`)
+			break
+		}
+	}
+	parts := strings.Split(val, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	major, minor := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if major == "" || minor == "" {
+		return ""
+	}
+	for _, ch := range major + minor {
+		if ch < '0' || ch > '9' {
+			return ""
+		}
+	}
+	return major + "." + minor
+}
+
 // HostPlatform 本机平台串（与 ctl 出包命名一致）：
 // openwrt/amd64、linux/arm64、darwin/arm64、windows/amd64…
 //
@@ -158,10 +206,8 @@ func (s *Service) Upgrade(comp Component) error {
 // 列候选指因（宁可不装，不装错）。
 func HostPlatform() string {
 	osName := runtime.GOOS
-	if runtime.GOOS == "linux" {
-		if _, err := os.Stat("/etc/openwrt_release"); err == nil {
-			osName = "openwrt"
-		}
+	if IsOpenWrtHost() {
+		osName = "openwrt"
 	}
 	return osName + "/" + indexArch(runtime.GOARCH)
 }

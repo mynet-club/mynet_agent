@@ -49,7 +49,7 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 			opts.channel = strings.ToLower(strings.TrimSpace(args[i]))
 		case "--component":
 			if i+1 >= len(args) {
-				return opts, fmt.Errorf("--component 缺少参数（agent|mynet|gnb|utc|all）")
+				return opts, fmt.Errorf("--component 缺少参数（agent|mynet|gnb|utc|tray|tips_kb|all|align）")
 			}
 			i++
 			opts.component = strings.ToLower(strings.TrimSpace(args[i]))
@@ -73,9 +73,9 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 		opts.component = "mynet"
 	}
 	switch opts.component {
-	case "mynet", "gnb", "utc", "all":
+	case "mynet", "gnb", "utc", "tray", "tips_kb", "all", "align":
 	default:
-		return opts, fmt.Errorf("非法 --component %q（只认 agent|mynet|gnb|utc|all）", opts.component)
+		return opts, fmt.Errorf("非法 --component %q（只认 agent|mynet|gnb|utc|tray|tips_kb|all|align）", opts.component)
 	}
 	return opts, nil
 }
@@ -87,6 +87,8 @@ func resolveUpdateComponents(spec string) []upgrade.Component {
 		return []upgrade.Component{upgrade.ComponentUTC}
 	case "gnb":
 		return []upgrade.Component{upgrade.ComponentGNB}
+	case "tray":
+		return []upgrade.Component{upgrade.ComponentTray}
 	case "all":
 		return []upgrade.Component{upgrade.ComponentMynet, upgrade.ComponentUTC, upgrade.ComponentGNB}
 	default:
@@ -187,6 +189,22 @@ func cmdUpdate(args []string) int {
 	if v := os.Getenv("MYNET_APPS_INDEX"); v != "" {
 		index = v
 	}
+	_, nodeID := utils.ActiveNodeInfo()
+	platform := upgrade.HostPlatform()
+
+	requireSig := pol.RequireSignature && !opts.allowUnsigned
+	if opts.silent {
+		// 静默自动升级一律强制验签，禁止绕过
+		requireSig = true
+	}
+
+	if opts.component == "tips_kb" {
+		return runTipsKBUpdate(opts, stateDir, index)
+	}
+	if opts.component == "align" {
+		return runAlignSubtools(opts, stateDir, index, channel, nodeID, platform, pol.PinnedVersion, requireSig)
+	}
+
 	comps := resolveUpdateComponents(opts.component)
 	products := make([]string, len(comps))
 	agentProduct := ""
@@ -207,15 +225,6 @@ func cmdUpdate(args []string) int {
 		return 1
 	}
 
-	_, nodeID := utils.ActiveNodeInfo()
-	platform := upgrade.HostPlatform()
-
-	requireSig := pol.RequireSignature && !opts.allowUnsigned
-	if opts.silent {
-		// 静默自动升级一律强制验签，禁止绕过
-		requireSig = true
-	}
-
 	hasUpdate := false
 	var sourceErrs []string
 	statusRec := upgrade.LoadStatus(stateDir)
@@ -229,6 +238,8 @@ func cmdUpdate(args []string) int {
 	if statusRec.ComponentStates == nil {
 		statusRec.ComponentStates = map[string]upgrade.ComponentStatus{}
 	}
+
+	openWrtSeries := upgrade.HostOpenWrtSeries()
 
 	for i, comp := range comps {
 		product := products[i]
@@ -272,6 +283,18 @@ func cmdUpdate(args []string) int {
 			continue
 		}
 
+		forceReinstall := false
+		var missingSuite []string
+		if comp == upgrade.ComponentGNB {
+			complete, missing := gnbSuiteStatusOnHost()
+			if !installed || !complete {
+				forceReinstall = true
+				missingSuite = missing
+				if !installed {
+					curVer = "0.0.0"
+				}
+			}
+		}
 		if curVer == "" {
 			curVer = "0.0.0"
 		}
@@ -279,7 +302,9 @@ func cmdUpdate(args []string) int {
 			Component:      comp,
 			Product:        product,
 			Platform:       platform,
+			OpenWrtSeries:  openWrtSeries,
 			CurrentVersion: curVer,
+			ForceReinstall: forceReinstall,
 			Channel:        channel,
 			NodeID:         nodeID,
 			PinnedVersion:  pol.PinnedVersion,
@@ -313,13 +338,19 @@ func cmdUpdate(args []string) int {
 		}
 
 		hasUpdate = true
+		availMsg := fmt.Sprintf("发现新版本 %s", cand.Version)
+		if !installed {
+			availMsg = fmt.Sprintf("未安装，可安装 %s", cand.Version)
+		} else if len(missingSuite) > 0 {
+			availMsg = fmt.Sprintf("套件缺件(%s)，需补齐至 %s", strings.Join(missingSuite, "/"), cand.Version)
+		}
 		statusRec.ComponentStates[string(comp)] = upgrade.ComponentStatus{
 			Component:        string(comp),
 			Product:          product,
 			State:            "update_available",
 			CurrentVersion:   curVer,
 			AvailableVersion: cand.Version,
-			Message:          fmt.Sprintf("发现新版本 %s", cand.Version),
+			Message:          availMsg,
 		}
 		if opts.checkOnly {
 			fmt.Printf("update available: %s %s -> %s\n", comp, curVer, cand.Version)
@@ -414,6 +445,431 @@ func cmdUpdate(args []string) int {
 	return 0
 }
 
+func runTipsKBUpdate(opts updateCLIOptions, stateDir, index string) int {
+	statusRec := upgrade.LoadStatus(stateDir)
+	statusRec.CurrentVersion = Version
+	if statusRec.Components == nil {
+		statusRec.Components = map[string]string{}
+	}
+	if statusRec.ComponentStates == nil {
+		statusRec.ComponentStates = map[string]upgrade.ComponentStatus{}
+	}
+	manifest, _ := upgrade.LoadInstalledReleaseManifest(utils.PrefixDir(), upgrade.TrustedReleasePublicKeys)
+	if opts.checkOnly || opts.dryRun {
+		align := upgrade.VerifyManifestAlignment(manifest, upgrade.AlignmentOptions{
+			PrefixDir:    utils.PrefixDir(),
+			ConfLocalDir: utils.LocalConfDir(),
+			AgentVersion: Version,
+		})
+		for _, c := range align.Components {
+			if c.Name != "tips_kb" {
+				continue
+			}
+			if c.Aligned {
+				statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+					Component:      "tips_kb",
+					Product:        "tips_kb",
+					State:          "up_to_date",
+					CurrentVersion: c.ActualVersion,
+					Message:        "知识库已对齐",
+				}
+				statusRec.LastCheckAt = time.Now().Unix()
+				_ = upgrade.SaveStatus(stateDir, statusRec)
+				if !opts.silent {
+					fmt.Printf("tips_kb: 已对齐（当前 %s）\n", c.ActualVersion)
+				}
+				return 0
+			}
+			statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+				Component:        "tips_kb",
+				Product:          "tips_kb",
+				State:            "update_available",
+				CurrentVersion:   c.ActualVersion,
+				AvailableVersion: c.ExpectedVersion,
+				Message:          c.Reason,
+			}
+			statusRec.LastCheckAt = time.Now().Unix()
+			_ = upgrade.SaveStatus(stateDir, statusRec)
+			fmt.Printf("update available: tips_kb %s -> %s\n", c.ActualVersion, c.ExpectedVersion)
+			if opts.checkOnly {
+				return 10
+			}
+			return 0
+		}
+		return 0
+	}
+
+	ver, err := upgrade.AlignTipsKB(manifest, utils.PrefixDir(), utils.LocalConfDir(), index, nil)
+	if err != nil {
+		statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+			Component: "tips_kb",
+			Product:   "tips_kb",
+			State:     "upgrade_failed",
+			Message:   "知识库拉齐失败",
+			Error:     err.Error(),
+		}
+		statusRec.LastCheckAt = time.Now().Unix()
+		statusRec.LastResult = "upgrade_failed"
+		statusRec.LastError = err.Error()
+		_ = upgrade.SaveStatus(stateDir, statusRec)
+		fmt.Fprintf(os.Stderr, "update (tips_kb): %v\n", err)
+		return 1
+	}
+	statusRec.Components["tips_kb"] = ver
+	statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+		Component:      "tips_kb",
+		Product:        "tips_kb",
+		State:          "installed",
+		CurrentVersion: ver,
+		Message:        fmt.Sprintf("已拉齐至 %s", ver),
+	}
+	statusRec.LastCheckAt = time.Now().Unix()
+	statusRec.LastResult = "installed"
+	statusRec.LastError = ""
+	_ = upgrade.SaveStatus(stateDir, statusRec)
+	if !opts.silent {
+		fmt.Printf("upgraded tips_kb -> %s\n", ver)
+	}
+	return 0
+}
+
+type alignSubtoolSpec struct {
+	comp          upgrade.Component
+	product       string
+	targetVersion string
+	forceInstall  bool
+}
+
+// runAlignSubtools 按主应用清单（Desktop/Lite/CLI 的 release-manifest.json 或 OpenWrt 的 openwrt-bundle.json）
+// 拉齐本机各子工具版本（gnb 四件套安装/补齐、utc、tray、tips_kb），使子工具与主应用版本保持一致。
+func runAlignSubtools(opts updateCLIOptions, stateDir, index, channel, nodeID, platform, pinned string, requireSig bool) int {
+	statusRec := upgrade.LoadStatus(stateDir)
+	statusRec.CurrentVersion = Version
+	if statusRec.Components == nil {
+		statusRec.Components = map[string]string{}
+	}
+	if statusRec.ComponentStates == nil {
+		statusRec.ComponentStates = map[string]upgrade.ComponentStatus{}
+	}
+
+	var specs []alignSubtoolSpec
+	hasUpdate := false
+	var sourceErrs []string
+	openWrtSeries := upgrade.HostOpenWrtSeries()
+	isOpenWrt := upgrade.IsOpenWrtHost()
+
+	var manifest *upgrade.ReleaseManifest
+	if isOpenWrt {
+		bundle, _ := upgrade.LoadOpenWrtBundleManifest()
+		gnbTarget := ""
+		if bundle != nil {
+			gnbTarget = strings.TrimSpace(bundle.GNBVersion)
+		}
+		specs = append(specs, alignSubtoolSpec{
+			comp:          upgrade.ComponentGNB,
+			product:       upgrade.ComponentGNB.ProductName(),
+			targetVersion: gnbTarget,
+			forceInstall:  true,
+		})
+		if _, utcInstalled := detectInstalledComponentVersion(upgrade.ComponentUTC, statusRec.Components); utcInstalled {
+			specs = append(specs, alignSubtoolSpec{
+				comp:    upgrade.ComponentUTC,
+				product: upgrade.ComponentUTC.ProductName(),
+			})
+		}
+	} else {
+		manifest, _ = upgrade.LoadInstalledReleaseManifest(utils.PrefixDir(), upgrade.TrustedReleasePublicKeys)
+		platKey := upgrade.DefaultPlatformKey()
+		agentProd, _ := upgrade.InstalledAgentProduct()
+
+		// 1. 先检查/拉齐 tips_kb
+		if manifest != nil {
+			align := upgrade.VerifyManifestAlignment(manifest, upgrade.AlignmentOptions{
+				PrefixDir:    utils.PrefixDir(),
+				ConfLocalDir: utils.LocalConfDir(),
+				AgentProduct: agentProd,
+				AgentVersion: Version,
+			})
+			for _, c := range align.Components {
+				if c.Name != "tips_kb" {
+					continue
+				}
+				if c.Aligned {
+					statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+						Component:      "tips_kb",
+						Product:        "tips_kb",
+						State:          "up_to_date",
+						CurrentVersion: c.ActualVersion,
+						Message:        "已对齐主应用清单",
+					}
+					break
+				}
+				hasUpdate = true
+				if opts.checkOnly || opts.dryRun {
+					statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+						Component:        "tips_kb",
+						Product:          "tips_kb",
+						State:            "update_available",
+						CurrentVersion:   c.ActualVersion,
+						AvailableVersion: c.ExpectedVersion,
+						Message:          c.Reason,
+					}
+					fmt.Printf("update available: tips_kb %s -> %s\n", c.ActualVersion, c.ExpectedVersion)
+				} else {
+					ver, err := upgrade.AlignTipsKB(manifest, utils.PrefixDir(), utils.LocalConfDir(), index, nil)
+					if err != nil {
+						sourceErrs = append(sourceErrs, "tips_kb: "+err.Error())
+						statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+							Component: "tips_kb",
+							Product:   "tips_kb",
+							State:     "upgrade_failed",
+							Message:   "知识库拉齐失败",
+							Error:     err.Error(),
+						}
+					} else {
+						statusRec.Components["tips_kb"] = ver
+						statusRec.ComponentStates["tips_kb"] = upgrade.ComponentStatus{
+							Component:      "tips_kb",
+							Product:        "tips_kb",
+							State:          "installed",
+							CurrentVersion: ver,
+							Message:        fmt.Sprintf("已拉齐至 %s", ver),
+						}
+					}
+				}
+				break
+			}
+		}
+
+		// 2. 确定需要拉齐的二进制子工具（gnb / utc / tray）
+		gnbTarget := ""
+		utcTarget := ""
+		trayTarget := ""
+		if manifest != nil {
+			gnbTarget = strings.TrimSpace(manifest.Components.GNB.Version)
+			if _, ok := manifest.Components.UTC.Platforms[platKey]; ok {
+				utcTarget = strings.TrimSpace(manifest.Components.UTC.Version)
+			}
+			if agentProd == "mynet-lite" {
+				if _, ok := manifest.Components.Tray.LitePlatforms[platKey]; ok {
+					trayTarget = strings.TrimSpace(manifest.Components.Tray.Version)
+				}
+			}
+		}
+		specs = append(specs, alignSubtoolSpec{
+			comp:          upgrade.ComponentGNB,
+			product:       upgrade.ComponentGNB.ProductName(),
+			targetVersion: gnbTarget,
+			forceInstall:  true,
+		})
+		if utcTarget != "" {
+			specs = append(specs, alignSubtoolSpec{
+				comp:          upgrade.ComponentUTC,
+				product:       upgrade.ComponentUTC.ProductName(),
+				targetVersion: utcTarget,
+				forceInstall:  true,
+			})
+		} else if _, utcInstalled := detectInstalledComponentVersion(upgrade.ComponentUTC, statusRec.Components); utcInstalled {
+			specs = append(specs, alignSubtoolSpec{
+				comp:    upgrade.ComponentUTC,
+				product: upgrade.ComponentUTC.ProductName(),
+			})
+		}
+		if trayTarget != "" {
+			specs = append(specs, alignSubtoolSpec{
+				comp:          upgrade.ComponentTray,
+				product:       upgrade.ComponentTray.ProductName(),
+				targetVersion: trayTarget,
+				forceInstall:  true,
+			})
+		}
+	}
+
+	products := make([]string, 0, len(specs))
+	for _, sp := range specs {
+		products = append(products, sp.product)
+	}
+	var all []upgrade.Artifact
+	var prodErrs map[string]error
+	if len(products) > 0 {
+		var err error
+		all, prodErrs, err = upgrade.FetchProductsPartial(index, products)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "update: 拉索引失败: %v\n", err)
+			return 1
+		}
+	}
+
+	for _, sp := range specs {
+		curVer, installed := detectInstalledComponentVersion(sp.comp, statusRec.Components)
+		if pErr := prodErrs[sp.product]; pErr != nil {
+			errMsg := fmt.Sprintf("%s: %v", sp.product, pErr)
+			statusRec.ComponentStates[string(sp.comp)] = upgrade.ComponentStatus{
+				Component:      string(sp.comp),
+				Product:        sp.product,
+				State:          "source_error",
+				CurrentVersion: curVer,
+				Message:        "升级源异常",
+				Error:          pErr.Error(),
+			}
+			sourceErrs = append(sourceErrs, errMsg)
+			continue
+		}
+
+		needReinstall := false
+		var missingSuite []string
+		if sp.comp == upgrade.ComponentGNB {
+			complete, missing := gnbSuiteStatusOnHost()
+			if !installed || !complete {
+				needReinstall = true
+				missingSuite = missing
+			}
+		} else if !installed && sp.forceInstall {
+			needReinstall = true
+		}
+
+		// 若已安装、四件套完整，且版本已与主应用清单锁定目标一致，则跳过
+		if installed && !needReinstall && sp.targetVersion != "" && sameAlignVersion(curVer, sp.targetVersion) {
+			statusRec.ComponentStates[string(sp.comp)] = upgrade.ComponentStatus{
+				Component:      string(sp.comp),
+				Product:        sp.product,
+				State:          "up_to_date",
+				CurrentVersion: curVer,
+				Message:        "已对齐主应用清单",
+			}
+			continue
+		}
+		if curVer == "" {
+			curVer = "0.0.0"
+		}
+		cand, reason := upgrade.SelectCandidate(all, upgrade.CandidateRequest{
+			Component:      sp.comp,
+			Product:        sp.product,
+			Platform:       platform,
+			OpenWrtSeries:  openWrtSeries,
+			CurrentVersion: curVer,
+			TargetVersion:  sp.targetVersion,
+			ForceReinstall: needReinstall || sp.targetVersion != "",
+			Channel:        channel,
+			NodeID:         nodeID,
+			PinnedVersion:  pinned,
+			IsBlocked: func(c upgrade.Component, v string) bool {
+				return upgrade.IsBlocked(stateDir, c, v)
+			},
+		})
+		if cand == nil {
+			state := "up_to_date"
+			if reason == "当前渠道无可用产物" || strings.Contains(reason, "未找到匹配目标版本") {
+				state = "no_channel_artifact"
+			}
+			statusRec.ComponentStates[string(sp.comp)] = upgrade.ComponentStatus{
+				Component:      string(sp.comp),
+				Product:        sp.product,
+				State:          state,
+				CurrentVersion: curVer,
+				Message:        reason,
+			}
+			continue
+		}
+
+		hasUpdate = true
+		availMsg := fmt.Sprintf("需拉齐至 %s", cand.Version)
+		if !installed {
+			availMsg = fmt.Sprintf("未安装，将安装 %s", cand.Version)
+		} else if len(missingSuite) > 0 {
+			availMsg = fmt.Sprintf("套件缺件(%s)，将补齐至 %s", strings.Join(missingSuite, "/"), cand.Version)
+		}
+		statusRec.ComponentStates[string(sp.comp)] = upgrade.ComponentStatus{
+			Component:        string(sp.comp),
+			Product:          sp.product,
+			State:            "update_available",
+			CurrentVersion:   curVer,
+			AvailableVersion: cand.Version,
+			Message:          availMsg,
+		}
+		if opts.checkOnly {
+			fmt.Printf("update available: %s %s -> %s\n", sp.comp, curVer, cand.Version)
+			continue
+		}
+		if opts.dryRun {
+			printUpdatePlan(curVer, *cand, upgrade.CompareVersions(cand.Version, curVer))
+			continue
+		}
+		if err := upgrade.InstallWith(*cand, upgrade.InstallOptions{
+			RequireSignature: requireSig,
+			FromVersion:      curVer,
+		}); err != nil {
+			statusRec.ComponentStates[string(sp.comp)] = upgrade.ComponentStatus{
+				Component:        string(sp.comp),
+				Product:          sp.product,
+				State:            "upgrade_failed",
+				CurrentVersion:   curVer,
+				AvailableVersion: cand.Version,
+				Message:          "拉齐失败",
+				Error:            err.Error(),
+			}
+			sourceErrs = append(sourceErrs, fmt.Sprintf("%s: %v", sp.comp, err))
+			continue
+		}
+		statusRec.Components[string(sp.comp)] = cand.Version
+		statusRec.ComponentStates[string(sp.comp)] = upgrade.ComponentStatus{
+			Component:      string(sp.comp),
+			Product:        sp.product,
+			State:          "installed",
+			CurrentVersion: cand.Version,
+			Message:        fmt.Sprintf("已拉齐至 %s", cand.Version),
+		}
+		if !opts.silent {
+			fmt.Printf("aligned %s -> %s\n", sp.comp, cand.Version)
+		}
+	}
+
+	statusRec.LastCheckAt = time.Now().Unix()
+	if len(sourceErrs) > 0 {
+		statusRec.LastError = strings.Join(sourceErrs, "; ")
+	} else {
+		statusRec.LastError = ""
+		if !opts.checkOnly && !opts.dryRun && hasUpdate {
+			statusRec.LastResult = "installed"
+		}
+	}
+	_ = upgrade.SaveStatus(stateDir, statusRec)
+
+	if opts.checkOnly {
+		if hasUpdate {
+			return 10
+		}
+		if len(sourceErrs) > 0 {
+			return 1
+		}
+		return 0
+	}
+	if len(sourceErrs) > 0 && !hasUpdate {
+		return 1
+	}
+	return 0
+}
+
+func sameAlignVersion(cur, target string) bool {
+	c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cur)), "v")
+	t := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(target)), "v")
+	if c == "" || t == "" {
+		return false
+	}
+	return c == t || strings.HasPrefix(c, t+"-")
+}
+
+func gnbSuiteStatusOnHost() (bool, []string) {
+	binName := "gnb"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	if p := findInstalledBinary(binName); p != "" {
+		return upgrade.GNBSuiteStatus(filepath.Dir(p))
+	}
+	return upgrade.GNBSuiteStatus(upgrade.DefaultGNBBinDir())
+}
+
 func currentComponentVersion(comp upgrade.Component, recorded map[string]string) string {
 	v, _ := detectInstalledComponentVersion(comp, recorded)
 	if v == "" {
@@ -435,6 +891,8 @@ func detectInstalledComponentVersion(comp upgrade.Component, recorded map[string
 		binName = "gnb"
 	case upgrade.ComponentUTC:
 		binName = "utcd"
+	case upgrade.ComponentTray:
+		binName = "mynet_tray"
 	default:
 		if v := strings.TrimSpace(recorded[string(comp)]); v != "" {
 			return v, true
@@ -459,6 +917,9 @@ func detectInstalledComponentVersion(comp upgrade.Component, recorded map[string
 
 func findInstalledBinary(name string) string {
 	candidates := []string{}
+	if name == "gnb" || name == "gnb.exe" {
+		candidates = append(candidates, filepath.Join(upgrade.DefaultGNBBinDir(), name))
+	}
 	if exe, err := os.Executable(); err == nil {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
