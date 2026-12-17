@@ -416,3 +416,42 @@ func TestNormalizeBSDDest(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyRouteStats(t *testing.T) {
+	plan := &ApplyPlan{Routes: []RouteOp{
+		{Destination: "192.168.0.5/32", Action: "add"},
+		{Destination: "10.150.14.227/32", Action: "replace"},
+		{Destination: "10.0.0.1/32", Action: "replace"},
+		{Destination: "10.0.0.2/32", Action: "del"},
+		{Destination: "10.0.0.3/32", Action: "add"},
+	}}
+	for _, dry := range []bool{false, true} {
+		var journal applyJournal
+		queries, calls := 0, 0
+		lookup := func(dest string) routeOwner {
+			queries++
+			if dest == "10.150.14.227/32" {
+				return routeOwner{dev: "en0"}
+			}
+			return routeOwner{}
+		}
+		run := func(preview bool, argv []string) error {
+			calls++
+			if preview != dry {
+				t.Fatal("wrong dry-run mode")
+			}
+			if !preview && (calls == 1 || calls == 4) {
+				return os.ErrPermission
+			} // 可选删除失败，最后一条添加失败
+			return nil
+		}
+		got := applyRoutes(snapNoIP(), plan, dry, &journal, []*net.IPNet{parseDestNet("192.168.0.0/24")}, lookup, run)
+		want := routeStats{installed: 1, deleted: 1, skipped: 2, failed: 1}
+		if dry {
+			want = routeStats{previewed: 3, skipped: 2}
+		}
+		if got != want || len(journal.routes) != want.installed+want.deleted || queries != 4 || calls != 4 {
+			t.Fatalf("dry=%v stats=%+v journal=%d queries=%d calls=%d", dry, got, len(journal.routes), queries, calls)
+		}
+	}
+}

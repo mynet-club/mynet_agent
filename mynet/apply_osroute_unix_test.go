@@ -39,7 +39,7 @@ func TestProcRouteOwnerExactPrefix(t *testing.T) {
 		{"not-an-ip", "", "脏输入"},
 	}
 	for _, c := range cases {
-		if got := procRouteOwner(procRouteFixture, parseDestNet(c.dest)); got != c.want {
+		if got := procRouteOwner(procRouteFixture, parseDestNet(c.dest)).dev; got != c.want {
 			t.Fatalf("procRouteOwner(%q)=%q want %q（%s）", c.dest, got, c.want, c.why)
 		}
 	}
@@ -52,11 +52,11 @@ func TestProcRouteOwnerIgnoresDefaultRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dev := procRouteOwner(procRouteFixture, want); dev != "" {
+	if dev := procRouteOwner(procRouteFixture, want).dev; dev != "" {
 		t.Fatalf("默认路由不该算 owner，got %q", dev)
 	}
 	// 只有显式装了 0.0.0.0/0 的查询才承认那条默认路由本身
-	if dev := procRouteOwner(procRouteFixture, parseDestNet("0.0.0.0/0")); dev != "br-lan" {
+	if dev := procRouteOwner(procRouteFixture, parseDestNet("0.0.0.0/0")).dev; dev != "br-lan" {
 		t.Fatalf("默认路由本尊应命中 br-lan，got %q", dev)
 	}
 }
@@ -111,13 +111,13 @@ destination: default
 		{hostOut, "not-an-ip", "", "脏输入"},
 	}
 	for _, c := range cases {
-		if got := bsdExactOwner(c.out, parseDestNet(c.dest)); got != c.want {
+		if got := bsdExactOwner(c.out, parseDestNet(c.dest)).dev; got != c.want {
 			t.Fatalf("bsdExactOwner(%q)=%q want %q（%s）", c.dest, got, c.want, c.why)
 		}
 	}
 }
 
-// routeLookupDev 与 destOwnerDev 是两个问题，前者的解析器必须能吃下
+// routeLookupDev 与 lookupRouteOwner 是两个问题，前者的解析器必须能吃下
 // `ip route get` 的形状（转发路径查询），这是钉默认网关的依据。
 func TestAfterTokenMatchesIPRouteGet(t *testing.T) {
 	out := strings.Fields("192.168.100.1 via 192.168.0.1 dev br-lan src 192.168.0.2 uid 0")
@@ -129,5 +129,15 @@ func TestAfterTokenMatchesIPRouteGet(t *testing.T) {
 	}
 	if got := afterToken(strings.Fields("10.0.0.1 dev"), "dev"); got != "" {
 		t.Fatalf("残缺输出应返回空，got %q", got)
+	}
+}
+
+func TestRouteOwnerDiagnostics(t *testing.T) {
+	out := "destination: 10.150.14.227\n gateway: 192.168.0.1\n interface: en0\n flags: <UP,HOST,WASCLONED>\n"
+	if got := bsdExactOwner(out, parseDestNet("10.150.14.227/32")); got != (routeOwner{"en0", "192.168.0.1", "UP,HOST,WASCLONED"}) {
+		t.Fatalf("BSD: %+v", got)
+	}
+	if got := procRouteOwner(procRouteFixture, parseDestNet("0.0.0.0/0")); got != (routeOwner{"br-lan", "192.168.0.1", "0003"}) {
+		t.Fatalf("Linux: %+v", got)
 	}
 }

@@ -8,11 +8,11 @@ import (
 	"strings"
 )
 
-// destOwnerDev 目的地当前挂在哪块网卡上；查不到返回 ""。
+// lookupRouteOwner 目的地当前挂在哪块网卡上；查不到返回零值。
 // Windows：解析 `route print -4` 的 Interface 列。
-func destOwnerDev(dest string) string {
+func lookupRouteOwner(dest string) routeOwner {
 	if dest == "" {
-		return ""
+		return routeOwner{}
 	}
 	wantHost := dest
 	wantNet := dest
@@ -39,15 +39,15 @@ func destOwnerDev(dest string) string {
 		if len(f) >= 5 {
 			iface = f[len(f)-2]
 		}
-		return iface
+		return routeOwner{dev: iface, gateway: f[2]}
 	}
-	return ""
+	return routeOwner{}
 }
 
 // routeLookupDev Windows 没有 route get 那样的查询命令，
-// 网关是否被隧道盖住按 FIB 现挂的接口判（语义同 destOwnerDev）。
+// 网关是否被隧道盖住按 FIB 现挂的接口判（语义同 lookupRouteOwner）。
 func routeLookupDev(dest string) string {
-	return destOwnerDev(dest)
+	return lookupRouteOwner(dest).dev
 }
 
 // routesOnDevice 列出 dev 上的 IPv4 目的地。Windows：route print 扫 Interface 列。

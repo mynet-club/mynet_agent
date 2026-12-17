@@ -173,7 +173,7 @@ func (j *applyJournal) empty() bool {
 //  1. 滤掉与本机直连网段冲突的条目（防路由劫持）
 //  2. **只删自己装的**：replace 的「先删后加」前先查目的地现挂在谁的设备上，
 //     不是我们的隧道口就整条跳过 —— 系统直连/别人的静态路由碰都不碰。
-//     查的是 FIB 里**前缀完全相等**那条（destOwnerDev），不是路由查询结果：
+//     查的是 FIB 里**前缀完全相等**那条（lookupRouteOwner），不是路由查询结果：
 //     隧道路由被清空后默认路由会替任何目的地答一个物理口，那不算别人占有，
 //     否则我们自己的路由永远装不回去（见 apply_osroute_unix.go）
 //  3. 网关被隧道盖住时才钉回物理口（fix_wan_gateway_route 同款，先查再钉）
@@ -195,39 +195,9 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 		"execs", len(plan.ExtraExec), "dry", dry)
 	fail := 0
 	var applied applyJournal
-	localNets := localConnectedNets()
-	var routes []RouteOp
-	for _, r := range plan.Routes {
-		if n := parseDestNet(r.Destination); n != nil && overlapsAny(n, localNets) {
-			fmt.Fprintf(os.Stderr, "skip route %s: 与本机直连网段冲突（防路由劫持）\n", r.Destination)
-			log.Warn("跳过路由（与直连网段冲突）", "dest", r.Destination)
-			continue
-		}
-		routes = append(routes, r)
-	}
-	for _, r := range routes {
-		r.Device = resolveDevice(r.Device, plan.LocalAddresses)
-		if destOwnerDev(r.Destination) != "" && !destOwnedBy(r.Destination, r.Device) {
-			fmt.Fprintf(os.Stderr, "skip route %s: 现挂在 %s，不是我们装的（只删自己配置的）\n",
-				r.Destination, destOwnerDev(r.Destination))
-			log.Warn("跳过路由（非本配置安装）", "dest", r.Destination, "owner", destOwnerDev(r.Destination))
-			continue
-		}
-		ok := true
-		for _, c := range routeCmds(snap, r) {
-			if err := runOp(dry, c.argv); err != nil {
-				if c.optional {
-					continue
-				}
-				fmt.Fprintf(os.Stderr, "route %s %s: %v\n", r.Action, r.Destination, err)
-				log.Error("路由失败", "action", r.Action, "dest", r.Destination, "err", err)
-				fail = 1
-				ok = false
-			}
-		}
-		if ok && !dry {
-			applied.recordRoute(r)
-		}
+	stats := applyRoutes(snap, plan, dry, &applied, localConnectedNets(), lookupRouteOwner, runOp)
+	if stats.failed > 0 {
+		fail = 1
 	}
 	if !plan.ProxyOnly {
 		if err := pinDefaultGateway(snap, dry); err != nil {
@@ -992,16 +962,66 @@ func gatewayHijacked(gw string) bool {
 		strings.HasPrefix(dev, "gnb") || strings.HasPrefix(dev, "wg")
 }
 
-// destOwnedBy 目的地是否允许我们动：
-//
-//   - 空闲（查不到现路由）→ 可以装
-//   - 已挂在**我们的**隧道口 → 是我们装的，可以 replace/del
-//   - 挂在别人（直连口、别的隧道、静态路由）→ 不碰
-//
-// 「只删自己配置的」的落点。对齐 openwrt node.lua:clear_routes
-// （`ip route show dev $tun` 再删，绝不按目的地盲删）。
-func destOwnedBy(dest, ourDev string) bool {
-	return routeTouchedWithExists(destOwnerDev(dest), ourDev, ifaceExistsByName)
+// 判断和日志共用同一次查询，避免重载期间多次查询得到不同接口。
+type routeOwner struct{ dev, gateway, flags string }
+type routeStats struct{ installed, deleted, skipped, failed, previewed int }
+
+// 按计划项计数，replace 的可选删除和添加合计一次。统计发生在后续回滚之前。
+func applyRoutes(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool, applied *applyJournal, localNets []*net.IPNet, lookup func(string) routeOwner, run func(bool, []string) error) routeStats {
+	log := logger.Comp("apply")
+	var stats routeStats
+	var routes []RouteOp
+	for _, r := range plan.Routes {
+		if n := parseDestNet(r.Destination); n != nil && overlapsAny(n, localNets) {
+			fmt.Fprintf(os.Stderr, "skip route %s: 与本机直连网段冲突（防路由劫持）\n", r.Destination)
+			stats.skipped++
+			log.Warn("跳过路由（与直连网段冲突）", "dest", r.Destination, "reason", "connected_overlap", "expected_dev", r.Device)
+			continue
+		}
+		routes = append(routes, r)
+	}
+	for _, r := range routes {
+		r.Device = resolveDevice(r.Device, plan.LocalAddresses)
+		owner := lookup(r.Destination)
+		if !routeTouchedWithExists(owner.dev, r.Device, ifaceExistsByName) {
+			stats.skipped++
+			fmt.Fprintf(os.Stderr, "skip route %s: 现挂在 %s，保留已有路由 expected_dev=%s gateway=%s flags=%s reason=foreign_route\n", r.Destination, owner.dev, r.Device, owner.gateway, owner.flags)
+			log.Warn("跳过路由（其他接口占用）", "dest", r.Destination, "owner", owner.dev, "expected_dev", r.Device, "gateway", owner.gateway, "flags", owner.flags, "reason", "foreign_route")
+			continue
+		}
+		ok := true
+		for _, c := range routeCmds(snap, r) {
+			if err := run(dry, c.argv); err != nil {
+				if c.optional {
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "route %s %s: %v\n", r.Action, r.Destination, err)
+				log.Error("路由失败", "action", r.Action, "dest", r.Destination, "err", err)
+				ok = false
+			}
+		}
+		if !ok {
+			stats.failed++
+		} else if dry {
+			stats.previewed++
+		} else {
+			if r.Action == "del" {
+				stats.deleted++
+			} else {
+				stats.installed++
+			}
+			applied.recordRoute(r)
+		}
+	}
+
+	report := log.Info
+	if stats.failed > 0 {
+		report = log.Error
+	} else if stats.skipped > 0 {
+		report = log.Warn
+	}
+	report("apply 路由执行统计", "routes", len(plan.Routes), "installed", stats.installed, "deleted", stats.deleted, "skipped", stats.skipped, "failed", stats.failed, "previewed", stats.previewed, "dry", dry)
+	return stats
 }
 
 // routeTouched 纯策略：owner 是目的地现挂设备（"" = 空闲），

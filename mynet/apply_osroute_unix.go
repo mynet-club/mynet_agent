@@ -14,7 +14,7 @@ import (
 // procRouteFile 内核 IPv4 主路由表，Linux（含 busybox/OpenWrt）由 procfs 提供。
 const procRouteFile = "/proc/net/route"
 
-// destOwnerDev 目的地**这条路由本身**挂在哪块网卡上；无主返回 ""。
+// lookupRouteOwner 目的地**这条路由本身**挂在哪块网卡上；无主返回零值。
 //
 // 判定必须是「前缀完全相等的 FIB 条目」，不能是路由查询的结果。
 // `ip route get` / `route -n get` 做的是最长前缀匹配、默认路由兜底，
@@ -27,9 +27,9 @@ const procRouteFile = "/proc/net/route"
 //
 // Linux 读 /proc/net/route（精确、免子进程，busybox 的 route(8) 不支持 -n get）；
 // BSD 用 `route -n get`，但要求输出的 destination/mask 与本尊相等才算。
-func destOwnerDev(dest string) string {
+func lookupRouteOwner(dest string) routeOwner {
 	if dest == "" {
-		return ""
+		return routeOwner{}
 	}
 	want := parseDestNet(dest)
 	if want != nil {
@@ -42,14 +42,14 @@ func destOwnerDev(dest string) string {
 	// IPv6：仍按查询结果判（apply 只装 IPv4 站点路由，此处保守沿用旧语义）
 	out := bsdRouteGet(dest)
 	if strings.Contains(out, "destination: default") {
-		return ""
+		return routeOwner{}
 	}
-	return bsdRouteInterface(out)
+	return parseBSDOwner(out, nil)
 }
 
 // routeLookupDev 目的地此刻实际从哪块网卡出去（最长前缀匹配 + 默认路由兜底）。
 //
-// 与 destOwnerDev 是两个问题，别混用：这里问**转发路径**，用于判断默认网关
+// 与 lookupRouteOwner 是两个问题，别混用：这里问**转发路径**，用于判断默认网关
 // 有没有被隧道的覆盖路由盖住（gatewayHijacked）。网关通常没有自己的 /32，
 // 只能靠覆盖路由看出来，所以这里要的正是「谁替我转发」。
 func routeLookupDev(dest string) string {
@@ -102,11 +102,17 @@ func bsdRouteInterface(out string) string {
 // bsdExactOwner 把 route get 的输出当 FIB 条目来核：destination(+mask) 必须
 // 与 want 完全相等，否则视为无主。默认路由、别人的覆盖路由、直连口替答
 // 都在这里被挡掉（busybox 无 route get 时输出为空 → 无主）。
-func bsdExactOwner(out string, want *net.IPNet) string {
-	if out == "" || want == nil {
-		return ""
+func bsdExactOwner(out string, want *net.IPNet) routeOwner {
+	if want == nil {
+		return routeOwner{}
 	}
-	var dest, mask, iface string
+	return parseBSDOwner(out, want)
+}
+
+// IPv6 沿用原查询语义，只有 IPv4 要求精确前缀。flags 仅供诊断。
+func parseBSDOwner(out string, want *net.IPNet) routeOwner {
+	var owner routeOwner
+	var dest, mask string
 	for _, line := range strings.Split(out, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -119,16 +125,17 @@ func bsdExactOwner(out string, want *net.IPNet) string {
 		case "mask":
 			mask = value
 		case "interface":
-			iface = value
+			owner.dev = value
+		case "gateway":
+			owner.gateway = value
+		case "flags":
+			owner.flags = strings.Trim(value, "<>")
 		}
 	}
-	if iface == "" {
-		return ""
+	if owner.dev == "" || (want != nil && !samePrefix(dest, mask, want)) {
+		return routeOwner{}
 	}
-	if !samePrefix(dest, mask, want) {
-		return ""
-	}
-	return iface
+	return owner
 }
 
 // samePrefix dest/mask 两行拼出的前缀是否就是 want。
@@ -165,9 +172,9 @@ func samePrefix(dest, mask string, want *net.IPNet) bool {
 // 行格式：Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
 // Destination/Mask 是**小端 hex**：10.182.236.184 → B8ECB60A。
 // 默认路由的掩码是 00000000，与任何 want 都不相等，天然不会被算成 owner。
-func procRouteOwner(text string, want *net.IPNet) string {
+func procRouteOwner(text string, want *net.IPNet) routeOwner {
 	if want == nil {
-		return ""
+		return routeOwner{}
 	}
 	for _, line := range strings.Split(text, "\n") {
 		f := strings.Fields(line)
@@ -179,10 +186,14 @@ func procRouteOwner(text string, want *net.IPNet) string {
 			continue
 		}
 		if net.IP(dest).Mask(net.IPMask(mask)).Equal(want.IP) {
-			return f[0]
+			owner := routeOwner{dev: f[0], flags: f[3]}
+			if gw := unhexLE(f[2]); gw != nil {
+				owner.gateway = net.IP(gw).String()
+			}
+			return owner
 		}
 	}
-	return ""
+	return routeOwner{}
 }
 
 // unhexLE 小端 hex（内核按 host u32 打印）→ 4 字节 IPv4；非法返回 nil。
