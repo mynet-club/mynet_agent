@@ -505,7 +505,7 @@ func runTipsKBUpdate(opts updateCLIOptions, stateDir, index string) int {
 			Component: "tips_kb",
 			Product:   "tips_kb",
 			State:     "upgrade_failed",
-			Message:   "知识库拉齐失败",
+			Message:   "知识库更新失败",
 			Error:     err.Error(),
 		}
 		statusRec.LastCheckAt = time.Now().Unix()
@@ -521,7 +521,7 @@ func runTipsKBUpdate(opts updateCLIOptions, stateDir, index string) int {
 		Product:        "tips_kb",
 		State:          "installed",
 		CurrentVersion: ver,
-		Message:        fmt.Sprintf("已拉齐至 %s", ver),
+		Message:        fmt.Sprintf("已更新至 %s", ver),
 	}
 	statusRec.LastCheckAt = time.Now().Unix()
 	statusRec.LastResult = "installed"
@@ -623,7 +623,7 @@ func runAlignSubtools(opts updateCLIOptions, stateDir, index, channel, nodeID, p
 							Component: "tips_kb",
 							Product:   "tips_kb",
 							State:     "upgrade_failed",
-							Message:   "知识库拉齐失败",
+							Message:   "知识库更新失败",
 							Error:     err.Error(),
 						}
 					} else {
@@ -633,7 +633,7 @@ func runAlignSubtools(opts updateCLIOptions, stateDir, index, channel, nodeID, p
 							Product:        "tips_kb",
 							State:          "installed",
 							CurrentVersion: ver,
-							Message:        fmt.Sprintf("已拉齐至 %s", ver),
+							Message:        fmt.Sprintf("已更新至 %s", ver),
 						}
 					}
 				}
@@ -773,7 +773,7 @@ func runAlignSubtools(opts updateCLIOptions, stateDir, index, channel, nodeID, p
 		}
 
 		hasUpdate = true
-		availMsg := fmt.Sprintf("需拉齐至 %s", cand.Version)
+		availMsg := fmt.Sprintf("可更新至 %s", cand.Version)
 		if !installed {
 			availMsg = fmt.Sprintf("未安装，将安装 %s", cand.Version)
 		} else if len(missingSuite) > 0 {
@@ -805,7 +805,7 @@ func runAlignSubtools(opts updateCLIOptions, stateDir, index, channel, nodeID, p
 				State:            "upgrade_failed",
 				CurrentVersion:   curVer,
 				AvailableVersion: cand.Version,
-				Message:          "拉齐失败",
+				Message:          "更新失败",
 				Error:            err.Error(),
 			}
 			sourceErrs = append(sourceErrs, fmt.Sprintf("%s: %v", sp.comp, err))
@@ -817,7 +817,7 @@ func runAlignSubtools(opts updateCLIOptions, stateDir, index, channel, nodeID, p
 			Product:        sp.product,
 			State:          "installed",
 			CurrentVersion: cand.Version,
-			Message:        fmt.Sprintf("已拉齐至 %s", cand.Version),
+			Message:        fmt.Sprintf("已更新至 %s", cand.Version),
 		}
 		if !opts.silent {
 			fmt.Printf("aligned %s -> %s\n", sp.comp, cand.Version)
