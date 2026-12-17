@@ -3,6 +3,7 @@ package upgrade
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
@@ -219,6 +220,9 @@ func ValidatePackageProvenanceV2(m *PackageManifestV2) error {
 	if m == nil {
 		return fmt.Errorf("provenance: manifest 为空")
 	}
+	if (m.Target.PlatformIndependent || m.Target.Arch == "all") && m.Package != "mynet-gui" && m.Package != "luci-app-mynet" {
+		return fmt.Errorf("target: %s 需要具体平台与架构", m.Package)
+	}
 	if !contractBuildID.MatchString(m.BuildID) {
 		return fmt.Errorf("provenance: build_id 格式非法 %q", m.BuildID)
 	}
@@ -242,6 +246,49 @@ func ValidatePackageProvenanceV2(m *PackageManifestV2) error {
 				return fmt.Errorf("provenance: provides.%s 包含重复能力 %q", iface, feat)
 			}
 			seenFeat[feat] = struct{}{}
+		}
+	}
+	// requires 中的嵌套对象经 JSON 解码为 any，需要在信任前检查类型。
+	for dep, req := range m.Requires {
+		if req == nil {
+			return fmt.Errorf("requires.%s 必须为对象", dep)
+		}
+		for k, v := range req {
+			switch k {
+			case "optional":
+				if _, ok := v.(bool); !ok {
+					return fmt.Errorf("requires.%s.optional 必须为布尔值", dep)
+				}
+			case "condition":
+				if val, ok := v.(string); !ok || !reFeatureNameV2.MatchString(val) {
+					return fmt.Errorf("requires.%s.condition 非法", dep)
+				}
+			default:
+				obj, ok := v.(map[string]any)
+				if !ok {
+					return fmt.Errorf("requires.%s.%s 必须为对象", dep, k)
+				}
+				for field, value := range obj {
+					if field == "range" {
+						continue
+					}
+					if field != "features" {
+						return fmt.Errorf("requires.%s.%s 未知字段 %s", dep, k, field)
+					}
+					features, ok := value.([]any)
+					if !ok {
+						return fmt.Errorf("requires.%s.%s.features 必须为数组", dep, k)
+					}
+					seen := map[string]bool{}
+					for _, item := range features {
+						name, ok := item.(string)
+						if !ok || !reFeatureNameV2.MatchString(name) || seen[name] {
+							return fmt.Errorf("requires.%s.%s 非法或重复能力", dep, k)
+						}
+						seen[name] = true
+					}
+				}
+			}
 		}
 	}
 	// 校验 install.restart 无重复
@@ -297,22 +344,24 @@ func ValidateInstallRequirementsV2(m *PackageManifestV2, currentUpdaterVersion s
 	if m == nil {
 		return fmt.Errorf("install: manifest 为空")
 	}
-	if _, err := ParseVersionV2(m.Install.MinUpdaterVersion, false); err != nil {
+	minVer, err := ParseVersionV2(m.Install.MinUpdaterVersion, false)
+	if err != nil {
 		return fmt.Errorf("install: min_updater_version 非法: %w", err)
 	}
-	if strings.TrimSpace(currentUpdaterVersion) != "" {
-		cur, err := ParseVersionV2(currentUpdaterVersion, false)
-		if err != nil {
-			return fmt.Errorf("install: 当前 updater 版本非法 %q: %w", currentUpdaterVersion, err)
-		}
-		minVer, _ := ParseVersionV2(m.Install.MinUpdaterVersion, false)
-		if compareSemVerV2(cur, minVer) < 0 {
-			return fmt.Errorf("install: 当前 updater 版本 %s 低于包要求 min_updater_version %s",
-				cur.Normalized, minVer.Normalized)
-		}
+	if strings.TrimSpace(currentUpdaterVersion) == "" {
+		return fmt.Errorf("install: 需要提供当前 updater 版本")
+	}
+	cur, err := ParseVersionV2(currentUpdaterVersion, false)
+	if err != nil {
+		return fmt.Errorf("install: 当前 updater 版本非法 %q: %w", currentUpdaterVersion, err)
+	}
+
+	if compareSemVerV2(cur, minVer) < 0 {
+		return fmt.Errorf("install: 当前 updater 版本 %s 低于包要求 min_updater_version %s",
+			cur.Normalized, minVer.Normalized)
 	}
 	var allowedSet map[string]bool
-	if len(allowedRestartServices) > 0 {
+	if allowedRestartServices != nil {
 		allowedSet = make(map[string]bool, len(allowedRestartServices))
 		for _, svc := range allowedRestartServices {
 			allowedSet[svc] = true
@@ -511,11 +560,11 @@ func BuildSignedPackageV2(payloadDir, archivePath string, spec PackageBuildSpecV
 	lower := strings.ToLower(archivePath)
 	switch {
 	case strings.HasSuffix(lower, ".tgz"), strings.HasSuffix(lower, ".tar.gz"):
-		if err := writeSignedTarGzV2(tmpPath, payloadDir, relPaths, manifest.Package, manifestRaw, []byte(sig+"\n")); err != nil {
+		if err := writeSignedTarGzV2(tmpPath, payloadDir, relPaths, manifest, manifestRaw, []byte(sig+"\n")); err != nil {
 			return nil, err
 		}
 	case strings.HasSuffix(lower, ".zip"):
-		if err := writeSignedZipV2(tmpPath, payloadDir, relPaths, manifest.Package, manifestRaw, []byte(sig+"\n")); err != nil {
+		if err := writeSignedZipV2(tmpPath, payloadDir, relPaths, manifest, manifestRaw, []byte(sig+"\n")); err != nil {
 			return nil, err
 		}
 	default:
@@ -546,7 +595,19 @@ func BuildSignedPackageV2(payloadDir, archivePath string, spec PackageBuildSpecV
 	}, nil
 }
 
-func writeSignedTarGzV2(destPath, payloadDir string, relPaths []string, pkg string, manifestRaw, sigRaw []byte) error {
+// 验证写入归档的实际内容与生成清单时一致，输出目录只接收通过校验的归档。
+func copyBuildPayloadV2(dst io.Writer, src *os.File, want string) error {
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(dst, h), src); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != want {
+		return fmt.Errorf("归档过程中载荷已改变")
+	}
+	return nil
+}
+
+func writeSignedTarGzV2(destPath, payloadDir string, relPaths []string, manifest *PackageManifestV2, manifestRaw, sigRaw []byte) error {
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -580,7 +641,7 @@ func writeSignedTarGzV2(destPath, payloadDir string, relPaths []string, pkg stri
 		return err
 	}
 
-	execWL := executableWhitelistByPackageV2[pkg]
+	execWL := executableWhitelistByPackageV2[manifest.Package]
 	for _, rel := range relPaths {
 		full := filepath.Join(payloadDir, filepath.FromSlash(rel))
 		info, err := os.Lstat(full)
@@ -612,7 +673,7 @@ func writeSignedTarGzV2(destPath, payloadDir string, relPaths []string, pkg stri
 			f.Close()
 			return err
 		}
-		_, copyErr := io.Copy(tw, src)
+		copyErr := copyBuildPayloadV2(tw, src, manifest.Files[rel])
 		src.Close()
 		if copyErr != nil {
 			tw.Close()
@@ -634,7 +695,7 @@ func writeSignedTarGzV2(destPath, payloadDir string, relPaths []string, pkg stri
 	return f.Close()
 }
 
-func writeSignedZipV2(destPath, payloadDir string, relPaths []string, pkg string, manifestRaw, sigRaw []byte) error {
+func writeSignedZipV2(destPath, payloadDir string, relPaths []string, manifest *PackageManifestV2, manifestRaw, sigRaw []byte) error {
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -666,7 +727,7 @@ func writeSignedZipV2(destPath, payloadDir string, relPaths []string, pkg string
 		return err
 	}
 
-	execWL := executableWhitelistByPackageV2[pkg]
+	execWL := executableWhitelistByPackageV2[manifest.Package]
 	for _, rel := range relPaths {
 		full := filepath.Join(payloadDir, filepath.FromSlash(rel))
 		mode := os.FileMode(0o644)
@@ -690,7 +751,7 @@ func writeSignedZipV2(destPath, payloadDir string, relPaths []string, pkg string
 			f.Close()
 			return err
 		}
-		_, copyErr := io.Copy(w, src)
+		copyErr := copyBuildPayloadV2(w, src, manifest.Files[rel])
 		src.Close()
 		if copyErr != nil {
 			zw.Close()
@@ -709,7 +770,7 @@ func writeSignedZipV2(destPath, payloadDir string, relPaths []string, pkg string
 // UnpackLimitsV2 限制解包阶段的资源上限，防止压缩炸弹、超多文件与超额写入。
 type UnpackLimitsV2 struct {
 	MaxArchiveBytes       int64
-	MaxFiles              int
+	MaxFiles              int // 载荷文件数及目录数分别不得超过此值。
 	MaxTotalUnpackedBytes int64
 	MaxSingleFileBytes    int64
 	MaxManifestBytes      int64
@@ -754,9 +815,9 @@ type StagePackageOptionsV2 struct {
 	ExpectedBuildID string
 	// ExpectedManifestSHA256 可选：若非空则要求原始 MANIFEST.json 字节摘要完全一致（用于索引-包内绑定）。
 	ExpectedManifestSHA256 string
-	// CurrentUpdaterVersion 可选：若非空则校验当前 updater 版本 >= install.min_updater_version。
+	// CurrentUpdaterVersion 必填：校验当前 updater 版本 >= install.min_updater_version。
 	CurrentUpdaterVersion string
-	// AllowedRestartServices 可选：收窄允许的 install.restart 服务范围；空则使用 AllowedRestartServicesV2。
+	// AllowedRestartServices 可选：收窄允许的 install.restart 服务范围；nil 使用全局白名单，显式空列表禁止所有重启。
 	AllowedRestartServices []string
 	// TrustedPublicKeys 受信任发布公钥列表；为空时回退 TrustedReleasePublicKeys（不含测试公钥）。
 	TrustedPublicKeys []string
@@ -788,8 +849,8 @@ func (s *StagedPackageV2) Cleanup() error {
 
 // VerifyAndStagePackageV2 执行 v2.1 安全解包与暂存校验事务：
 //  1. 校验选项与受信任目标/预期包体摘要；
-//  2. 先验归档大小与包体 SHA-256（失败直接返回，不解包）；
-//  3. 在 StagingRoot 下建立独立隔离暂存目录（任一步骤失败自动彻底清理）；
+//  2. 先验归档大小，创建私有事务目录；
+//  3. 限长复制并核验包体 SHA-256（失败清理整个事务，不解包）；
 //  4. 受限解包（拒绝越界、重复路径、大小写碰撞、软硬链接、特殊文件与超额解压）；
 //  5. 先对原始 MANIFEST.json 字节执行 mynet-pkg-manifest-v2 域 Ed25519 验签（禁止重序列化验签）；
 //  6. 严格校验清单 Schema、重复键、目标平台、安装要求、构建来源与外部资产；
@@ -823,7 +884,7 @@ func VerifyAndStagePackageV2(archivePath string, opts StagePackageOptionsV2) (*S
 
 	limits := opts.Limits.withDefaults()
 
-	// 1. 解包前先检查归档类型、大小上限与包体 SHA-256
+	// 1. 解包前先检查归档类型和大小上限
 	archInfo, err := os.Lstat(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("stage-v2: 读取归档失败: %w", err)
@@ -834,17 +895,15 @@ func VerifyAndStagePackageV2(archivePath string, opts StagePackageOptionsV2) (*S
 	if archInfo.Size() <= 0 || archInfo.Size() > limits.MaxArchiveBytes {
 		return nil, fmt.Errorf("stage-v2: 归档大小 %d 超出允许范围 (1..%d)", archInfo.Size(), limits.MaxArchiveBytes)
 	}
-	gotArchiveSHA, err := sha256File(archivePath)
-	if err != nil {
-		return nil, fmt.Errorf("stage-v2: 计算归档 SHA-256 失败: %w", err)
-	}
-	if gotArchiveSHA != wantArchiveSHA {
-		return nil, fmt.Errorf("stage-v2: 包体 SHA-256 不匹配（期望 %s，实际 %s）", wantArchiveSHA, gotArchiveSHA)
-	}
+	// 在私有事务目录中生成限长快照，解包只读取实际计算摘要的字节。
 
 	// 2. 创建独立隔离暂存目录，失败路径统一彻底清理
 	if err := os.MkdirAll(opts.StagingRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("stage-v2: 创建暂存根目录失败: %w", err)
+	}
+	rootInfo, err := os.Lstat(opts.StagingRoot)
+	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("stage-v2: 暂存根必须为真实目录")
 	}
 	txDir, err := os.MkdirTemp(opts.StagingRoot, "tx-v2-*")
 	if err != nil {
@@ -857,15 +916,22 @@ func VerifyAndStagePackageV2(archivePath string, opts StagePackageOptionsV2) (*S
 		}
 	}()
 
+	snapshot, err := snapshotArchiveV2(archivePath, txDir, archInfo, wantArchiveSHA)
+	if err != nil {
+		return nil, fmt.Errorf("stage-v2: %w", err)
+	}
 	payloadDir := filepath.Join(txDir, "payload")
 	if err := os.MkdirAll(payloadDir, 0o755); err != nil {
 		return nil, fmt.Errorf("stage-v2: 创建载荷暂存目录失败: %w", err)
 	}
 
 	// 3. 安全解包（仅解出普通文件与目录，记录原始清单/签名与每个文件实时 SHA-256）
-	unpacked, err := unpackArchiveIsolatedV2(archivePath, payloadDir, limits)
+	unpacked, err := unpackArchiveIsolatedV2(snapshot, payloadDir, limits)
 	if err != nil {
 		return nil, fmt.Errorf("stage-v2: %w", err)
+	}
+	if err := os.Remove(snapshot); err != nil {
+		return nil, fmt.Errorf("stage-v2: 清除包体快照失败: %w", err)
 	}
 	if !unpacked.hasManifest {
 		return nil, fmt.Errorf("stage-v2: 包内缺少 %s", PackageManifestFilenameV2)
@@ -944,7 +1010,7 @@ func VerifyAndStagePackageV2(archivePath string, opts StagePackageOptionsV2) (*S
 	return &StagedPackageV2{
 		StageDir:           txDir,
 		PayloadDir:         payloadDir,
-		ArchiveSHA256:      gotArchiveSHA,
+		ArchiveSHA256:      wantArchiveSHA,
 		ArchiveSize:        archInfo.Size(),
 		ManifestSHA256:     gotManifestSHA,
 		ManifestRaw:        unpacked.manifestRaw,
@@ -953,6 +1019,52 @@ func VerifyAndStagePackageV2(archivePath string, opts StagePackageOptionsV2) (*S
 		FileCount:          len(unpacked.fileHashes),
 		TotalUnpackedBytes: unpacked.totalBytes,
 	}, nil
+}
+
+// snapshotArchiveV2 仅在私有事务目录内使用。调用方负责清除整个失败事务。
+// 峰值空间需计入一份压缩包。校验时不重开来源，不接受读取期间变长或缩短的归档。
+func snapshotArchiveV2(src, dir string, before os.FileInfo, want string) (string, error) {
+	suffix := ".tgz"
+	switch name := strings.ToLower(src); {
+	case strings.HasSuffix(name, ".zip"):
+		suffix = ".zip"
+	case strings.HasSuffix(name, ".tgz"), strings.HasSuffix(name, ".tar.gz"):
+	default:
+		return "", fmt.Errorf("不支持的归档格式")
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	st, err := in.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(before, st) || st.Size() != before.Size() {
+		return "", fmt.Errorf("归档已变化")
+	}
+	out, err := os.CreateTemp(dir, "verified-*"+suffix)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, copyErr := io.CopyN(io.MultiWriter(out, h), in, before.Size())
+	closeErr := out.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	var tail [1]byte
+	if n, err := in.Read(tail[:]); n != 0 || err != io.EOF {
+		return "", fmt.Errorf("归档长度变化或读取失败")
+	}
+	if hex.EncodeToString(h.Sum(nil)) != want {
+		return "", fmt.Errorf("包体 SHA-256 不匹配")
+	}
+	return out.Name(), nil
 }
 
 type unpackedArchiveStateV2 struct {
@@ -998,6 +1110,15 @@ func unpackTarGzIsolatedV2(archivePath, payloadDir string, limits UnpackLimitsV2
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			// tar 终止标记早于 gzip 校验尾部，继续读到 EOF。容许有限的 tar 零填充。
+			const maxPadding = 1 << 20
+			rest, err := io.ReadAll(io.LimitReader(gz, maxPadding+1))
+			if err != nil {
+				return nil, fmt.Errorf("gzip 尾部校验失败: %w", err)
+			}
+			if len(rest) > maxPadding || len(bytes.Trim(rest, "\x00")) != 0 {
+				return nil, fmt.Errorf("tar 尾部数据非法")
+			}
 			return state, nil
 		}
 		if err != nil {
@@ -1030,6 +1151,9 @@ func unpackTarGzIsolatedV2(archivePath, payloadDir string, limits UnpackLimitsV2
 			return nil, err
 		}
 
+		if len(seenDirs) > limits.MaxFiles {
+			return nil, fmt.Errorf("解包目录数超过上限 %d", limits.MaxFiles)
+		}
 		if isDir {
 			if strings.EqualFold(cleanPath, PackageManifestFilenameV2) || strings.EqualFold(cleanPath, PackageManifestSigFilenameV2) {
 				return nil, fmt.Errorf("清单或签名路径不得为目录 %q", cleanPath)
@@ -1083,6 +1207,9 @@ func unpackZipIsolatedV2(archivePath, payloadDir string, limits UnpackLimitsV2) 
 			return nil, err
 		}
 
+		if len(seenDirs) > limits.MaxFiles {
+			return nil, fmt.Errorf("解包目录数超过上限 %d", limits.MaxFiles)
+		}
 		if isDir {
 			if strings.EqualFold(cleanPath, PackageManifestFilenameV2) || strings.EqualFold(cleanPath, PackageManifestSigFilenameV2) {
 				return nil, fmt.Errorf("清单或签名路径不得为目录 %q", cleanPath)
@@ -1146,7 +1273,7 @@ func extractSingleEntryV2(cleanPath string, declaredSize int64, r io.Reader, pay
 	}
 
 	// 2. 校验文件数量、单文件与总解压上限
-	if len(state.fileHashes)+1 > limits.MaxFiles {
+	if len(state.fileHashes) >= limits.MaxFiles {
 		return fmt.Errorf("解包文件数超过上限 %d", limits.MaxFiles)
 	}
 	if declaredSize > limits.MaxSingleFileBytes {
@@ -1240,7 +1367,7 @@ func validateRelativeContractPathV2(p string) error {
 		return fmt.Errorf("包含未允许字符")
 	}
 	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || strings.HasSuffix(seg, ".") || !filepath.IsLocal(seg) {
 			return fmt.Errorf("包含非法路径段 %q", seg)
 		}
 	}

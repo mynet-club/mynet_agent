@@ -528,6 +528,7 @@ func TestPU02SigningDomainSeparationAndTamperRejection(t *testing.T) {
 			}
 			stageRoot := t.TempDir()
 			if _, err := VerifyAndStagePackageV2(arch, StagePackageOptionsV2{
+				CurrentUpdaterVersion: "1.2.0",
 				StagingRoot:           stageRoot,
 				ExpectedArchiveSHA256: wantSHA,
 				ExpectedTarget:        &hostTarget,
@@ -581,6 +582,7 @@ func TestPU02TargetInstallAndProvenanceValidation(t *testing.T) {
 			stageRoot := t.TempDir()
 			host := tc.host
 			if _, err := VerifyAndStagePackageV2(built.ArchivePath, StagePackageOptionsV2{
+				CurrentUpdaterVersion: "1.2.0",
 				StagingRoot:           stageRoot,
 				ExpectedArchiveSHA256: built.ArchiveSHA256,
 				ExpectedTarget:        &host,
@@ -611,6 +613,7 @@ func TestPU02TargetInstallAndProvenanceValidation(t *testing.T) {
 	t.Run("restart_service_narrowed_out", func(t *testing.T) {
 		stageRoot := t.TempDir()
 		if _, err := VerifyAndStagePackageV2(built.ArchivePath, StagePackageOptionsV2{
+			CurrentUpdaterVersion:  "1.2.0",
 			StagingRoot:            stageRoot,
 			ExpectedArchiveSHA256:  built.ArchiveSHA256,
 			ExpectedTarget:         &pkgTarget,
@@ -626,6 +629,7 @@ func TestPU02TargetInstallAndProvenanceValidation(t *testing.T) {
 	t.Run("expected_bindings_mismatch", func(t *testing.T) {
 		stageRoot := t.TempDir()
 		if _, err := VerifyAndStagePackageV2(built.ArchivePath, StagePackageOptionsV2{
+			CurrentUpdaterVersion:  "1.2.0",
 			StagingRoot:            stageRoot,
 			ExpectedArchiveSHA256:  built.ArchiveSHA256,
 			ExpectedTarget:         &pkgTarget,
@@ -780,6 +784,7 @@ func TestPU02ArchiveSecurityFileSetAndResourceLimits(t *testing.T) {
 			archSHA := writeCustomTarGzPU02(t, arch, tc.entries)
 			stageRoot := t.TempDir()
 			if _, err := VerifyAndStagePackageV2(arch, StagePackageOptionsV2{
+				CurrentUpdaterVersion: "1.2.0",
 				StagingRoot:           stageRoot,
 				ExpectedArchiveSHA256: archSHA,
 				ExpectedTarget:        &hostTarget,
@@ -804,6 +809,7 @@ func TestPU02ArchiveSecurityFileSetAndResourceLimits(t *testing.T) {
 		})
 		stageRoot := t.TempDir()
 		if _, err := VerifyAndStagePackageV2(arch, StagePackageOptionsV2{
+			CurrentUpdaterVersion: "1.2.0",
 			StagingRoot:           stageRoot,
 			ExpectedArchiveSHA256: archSHA,
 			ExpectedTarget:        &hostTarget,
@@ -824,6 +830,7 @@ func TestPU02ArchiveSecurityFileSetAndResourceLimits(t *testing.T) {
 		})
 		stageRoot := t.TempDir()
 		if _, err := VerifyAndStagePackageV2(arch, StagePackageOptionsV2{
+			CurrentUpdaterVersion: "1.2.0",
 			StagingRoot:           stageRoot,
 			ExpectedArchiveSHA256: archSHA,
 			ExpectedTarget:        &hostTarget,
@@ -927,6 +934,7 @@ func TestPU02FailureCleanupActiveDirUntouchedAndZeroPayloadExecution(t *testing.
 		arch := filepath.Join(t.TempDir(), f.name+".tgz")
 		archSHA := writeCustomTarGzPU02(t, arch, f.entries)
 		if _, err := VerifyAndStagePackageV2(arch, StagePackageOptionsV2{
+			CurrentUpdaterVersion: "1.2.0",
 			StagingRoot:           stagingRoot,
 			ExpectedArchiveSHA256: archSHA,
 			ExpectedTarget:        &hostTarget,
