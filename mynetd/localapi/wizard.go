@@ -18,6 +18,11 @@ import (
 
 // relayToBack 经 gateway /v1/relay 打后端路径（本机 WebUI 的唯一出网方式）。
 func relayToBack(ctx context.Context, method, backPath string, body []byte) ([]byte, int, error) {
+	return relayToBackForTenant(ctx, method, backPath, body, "")
+}
+
+// tenantID 只选择登录网络区。凭据始终发往本机配置的网关。
+func relayToBackForTenant(ctx context.Context, method, backPath string, body []byte, tenantID string) ([]byte, int, error) {
 	gw := firstGateway()
 	if gw == "" {
 		return nil, 0, fmt.Errorf("网关未配置（$MYNET_GATEWAYS / conf/gateways.json / conf/agent.json.gateway 均无），无法中继到后端")
@@ -33,6 +38,9 @@ func relayToBack(ctx context.Context, method, backPath string, body []byte) ([]b
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if tenantID != "" {
+		req.Header.Set("X-Tenant-ID", tenantID)
+	}
 	if req.URL != nil && req.URL.Host != "" {
 		req.Header.Set("X-Original-Host", req.URL.Host)
 	}
@@ -202,6 +210,7 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
+		TenantID string `json:"tenant_id"`
 		// 旧字段 api_base_url 已取消：后端地址不下发、不入参（未知键静默忽略）。
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -213,6 +222,14 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if body.TenantID != "" {
+		id, err := strconv.ParseUint(body.TenantID, 10, 63)
+		if err != nil || id == 0 || strconv.FormatUint(id, 10) != body.TenantID {
+			writeJSON(w, 400, map[string]any{"success": false, "message": "网络区 ID 无效"})
+			return
+		}
+	}
+
 	payload, _ := json.Marshal(map[string]string{
 		"email":              body.Email,
 		"password":           body.Password,
@@ -221,7 +238,9 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 	})
 	relayFn := s.Relay
 	if relayFn == nil {
-		relayFn = relayToBack
+		relayFn = func(ctx context.Context, method, path string, data []byte) ([]byte, int, error) {
+			return relayToBackForTenant(ctx, method, path, data, body.TenantID)
+		}
 	}
 	raw, code, err := relayFn(r.Context(), "POST", "/api/v1/auth/login", payload)
 	if err != nil {

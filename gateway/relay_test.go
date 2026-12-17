@@ -15,12 +15,13 @@ import (
 // fakeBack 起一个假后端，记录收到的请求以便断言透传是否正确。
 type fakeBack struct {
 	*httptest.Server
-	mu       chan struct{}
-	lastPath string
-	lastBody string
-	lastAuth string
-	lastTen  string
-	lastMeth string
+	mu          chan struct{}
+	lastPath    string
+	lastBody    string
+	lastAuth    string
+	lastTen     string
+	lastGateway string
+	lastMeth    string
 }
 
 func newFakeBack(t *testing.T, status int, body string, extraHeaders http.Header) *fakeBack {
@@ -32,6 +33,7 @@ func newFakeBack(t *testing.T, status int, body string, extraHeaders http.Header
 		fb.lastBody = string(raw)
 		fb.lastAuth = r.Header.Get("Authorization")
 		fb.lastTen = r.Header.Get("X-Tenant-ID")
+		fb.lastGateway = r.Header.Get("X-MyNet-Gateway-Host")
 		fb.lastMeth = r.Method
 		for k, vs := range extraHeaders {
 			for _, v := range vs {
@@ -105,6 +107,11 @@ func TestRelayPassesThroughMethodBodyAndHeaders(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer tok-123")
 	req.Header.Set("X-Tenant-ID", "1000000000000001")
+	req.Host = "gw-company-a.mynet.club"
+	req.Header.Set("X-Original-Host", "unregistered.example")
+	req.Header.Set("X-Forwarded-Host", "gw-company-b.mynet.club")
+	req.Header.Set("X-MyNet-Gateway-Host", "gw-company-b.mynet.club")
+	req.Header.Set("Connection", "X-MyNet-Gateway-Host")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -114,6 +121,9 @@ func TestRelayPassesThroughMethodBodyAndHeaders(t *testing.T) {
 
 	if !fb.waitHit(t) {
 		t.Fatal("上游没被打到")
+	}
+	if fb.lastGateway != req.Host {
+		t.Errorf("gateway host=%q, want %q", fb.lastGateway, req.Host)
 	}
 	if fb.lastMeth != http.MethodPost {
 		t.Errorf("上游收到 method = %q, want POST", fb.lastMeth)

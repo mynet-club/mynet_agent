@@ -327,3 +327,31 @@ func TestGUIAssetsStripPrefix(t *testing.T) {
 		t.Fatalf("asset body=%s", rec.Body.String())
 	}
 }
+
+func TestWizardLoginGatewayTenant(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"success":false}`))
+	}))
+	defer gw.Close()
+	t.Setenv("MYNET_GATEWAYS", gw.URL)
+	s := newTestServer(t)
+	login := func(id string) int {
+		return wizardReq(t, s, http.MethodPost, "/api/v1/wizard/login",
+			`{"email":"demo@example.invalid","password":"test-only","tenant_id":"`+id+`"}`).Code
+	}
+	if login("invalid") != http.StatusBadRequest || len(seen) != 0 {
+		t.Fatal("invalid tenant must not reach relay")
+	}
+	for _, id := range []string{"1000000000000123", ""} {
+		if got := login(id); got != http.StatusUnauthorized {
+			t.Fatalf("unexpected status: %d", got)
+		}
+		h := <-seen
+		if h.Get("X-Tenant-ID") != id || h.Get("X-Original-Host") != gw.Listener.Addr().String() {
+			t.Fatal("login did not preserve gateway and tenant selection")
+		}
+	}
+}
