@@ -116,8 +116,10 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 	case "native-apply":
 		dir := opts.String("from-dir", "", "signed packages directory bundled by native installer")
 		key := opts.String("key", "", "idempotency key")
-		edition := opts.String("edition", "", "edition identifier (mynet|mynet-lite)")
+		edition := opts.String("edition", "", "edition identifier (mynet|mynet-lite|mynet-openwrt)")
 		nativeVer := opts.String("native-version", "", "native installer version")
+		installMode := opts.String("install-mode", "", "install mode recorded in receipt")
+		owner := opts.String("owner", "", "ownership label (native-installer|opkg|apk)")
 		allowDowngrade := opts.Bool("allow-downgrade", false, "explicitly allow downgrading newer packages")
 		if err := opts.Parse(args[1:]); err != nil || opts.NArg() != 0 || *dir == "" {
 			return tx, errors.New("native-apply requires --from-dir")
@@ -130,6 +132,8 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 			AllowDowngrade: *allowDowngrade,
 			Edition:        *edition,
 			NativeVersion:  *nativeVer,
+			InstallMode:    *installMode,
+			Owner:          *owner,
 		})
 	case "install":
 		file := opts.String("from-file", "", "signed package or packages directory")

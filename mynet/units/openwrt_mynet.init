@@ -247,10 +247,18 @@ start_gnb_instance() {
 	# 两层目录模型：gnb -c 直接打开唯一节点配置目录 conf/<form>/<nodeId>
 	confdir=$(gnb_confdir)
 	legacydir=$(legacy_gnb_rundir)
-	bin="${MYNET_HOME}/driver/gnb/bin/gnb"
-	[ -x "$bin" ] || bin="$(command -v gnb)"
-	launcher="$(command -v mynet)"
-	[ -n "$launcher" ] || launcher="/usr/sbin/mynet"
+	if [ -f /usr/lib/mynet/active ] && [ -x /usr/lib/mynet/bin/gnb ]; then
+		bin="/usr/lib/mynet/bin/gnb"
+	else
+		bin="${MYNET_HOME}/driver/gnb/bin/gnb"
+		[ -x "$bin" ] || bin="$(command -v gnb)"
+	fi
+	if [ -f /usr/lib/mynet/active ] && [ -x /usr/lib/mynet/bin/mynet ]; then
+		launcher="/usr/lib/mynet/bin/mynet"
+	else
+		launcher="$(command -v mynet)"
+		[ -n "$launcher" ] || launcher="/usr/sbin/mynet"
+	fi
 	[ -x "$launcher" ] || { log "ERROR: mynet UTC-aware launcher missing"; return 1; }
 	if [ -z "$nid" ] || [ -z "$bin" ]; then
 		log "ERROR: gnb not ready (nid=$nid conf=$confdir bin=$bin)"
@@ -268,7 +276,7 @@ start_gnb_instance() {
 	# MYNET_UTC_LAUNCH_V1。--systemd = gnb 前台运行，生命周期归 procd（E-2）——
 	# 不再 sed 改 node.conf：daemon off 由 --systemd 承担，配置文件保持只读。
 	procd_set_param command "$launcher" utc driver-run --binary "$bin" -c "$confdir" --systemd
-	procd_set_param env MYNET_HOME="$MYNET_HOME"
+	procd_set_param env MYNET_HOME="$MYNET_HOME" MYNET_INSTALL_ROOT=/usr/lib/mynet
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -444,8 +452,12 @@ stop_wg_interface() {
 # 30s 内内核路由自动恢复，无需人工补跑 mynet apply --auto）。
 apply_routes_with_retry() {
 	local mynet_bin delay attempt=1
-	mynet_bin="$(command -v mynet 2>/dev/null || true)"
-	[ -n "$mynet_bin" ] || mynet_bin="/usr/sbin/mynet"
+	if [ -f /usr/lib/mynet/active ] && [ -x /usr/lib/mynet/bin/mynet ]; then
+		mynet_bin="/usr/lib/mynet/bin/mynet"
+	else
+		mynet_bin="$(command -v mynet 2>/dev/null || true)"
+		[ -n "$mynet_bin" ] || mynet_bin="/usr/sbin/mynet"
+	fi
 	if [ ! -x "$mynet_bin" ]; then
 		log "WARNING: 未找到 mynet 可执行文件，跳过 post_start 自动装路由"
 		return 1

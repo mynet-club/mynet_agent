@@ -14,6 +14,8 @@ type NativeApplyOptionsV2 struct {
 	AllowDowngrade bool
 	Edition        string
 	NativeVersion  string
+	InstallMode    string
+	Owner          string
 }
 
 // ApplyNativeBundle integrates a native installer's bundled signed packages
@@ -26,6 +28,9 @@ type NativeApplyOptionsV2 struct {
 //     newer package cannot be preserved compatibly, the operation fails closed
 //     without modifying the active generation (preventing downgrade bypass).
 func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApplyOptionsV2) (tx TransactionV2, err error) {
+	if err := preflightOpenWrtWriteV2(e.Root, e.Target, 0, 0, opts.Owner); err != nil {
+		return tx, err
+	}
 	layout, err := DetectLegacyLayoutV2(e.Root)
 	if err != nil {
 		return tx, err
@@ -157,11 +162,19 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 	if edition == "" {
 		edition = inferEditionFromPackages(next.Packages)
 	}
+	installMode := opts.InstallMode
+	if installMode == "" {
+		installMode = "native-v2"
+	}
+	owner := opts.Owner
+	if owner == "" {
+		owner = "native-installer"
+	}
 	_ = SaveInstallReceiptV2(e.Root, InstallReceiptV2{
 		Schema:        2,
 		Edition:       edition,
-		InstallMode:   "native-v2",
-		Owner:         "native-installer",
+		InstallMode:   installMode,
+		Owner:         owner,
 		Target:        e.Target,
 		Generation:    next.ID,
 		NativeVersion: opts.NativeVersion,

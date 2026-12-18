@@ -7,17 +7,31 @@
 USE_PROCD=1
 START=95
 STOP=10
+INSTALL_ROOT=/usr/lib/mynet
 PROG=/usr/sbin/mynetd
 
+resolve_mynetd_prog() {
+	if [ -f "$INSTALL_ROOT/active" ] && [ -x "$INSTALL_ROOT/bin/mynetd" ]; then
+		echo "$INSTALL_ROOT/bin/mynetd"
+		return 0
+	fi
+	echo "$PROG"
+}
+
 start_service() {
+	if [ -x "$INSTALL_ROOT/bin/mynet-updater" ] && [ -f "$INSTALL_ROOT/transaction.json" ]; then
+		MYNET_OPENWRT=1 "$INSTALL_ROOT/bin/mynet-updater" --root "$INSTALL_ROOT" recover --boot >/dev/null 2>&1 || true
+	fi
+	local prog
+	prog=$(resolve_mynetd_prog)
 	procd_open_instance mynetd
-	procd_set_param command "$PROG" -listen 127.0.0.1:8096
+	procd_set_param command "$prog" -listen 127.0.0.1:8096
 	# ⚠️ env 必须**一次设完**：`procd_set_param env` 是「设置」语义，再调一次会把
 	# 前一次整份**替换**掉 —— MYNET_HOME 丢失会导致 mynetd 按 exe 目录推 home。
 	#
 	# MYNET_HOME 由 install 写进本行（不再有 mynetd.env —— 见 spec/paths.md §2.1）；
 	# 网关列表归 $MYNET_HOME/conf/gateways.json，由 mynetd 自己读。
-	procd_set_param env MYNET_HOME=__MYNET_HOME__
+	procd_set_param env MYNET_HOME=__MYNET_HOME__ MYNET_INSTALL_ROOT="$INSTALL_ROOT"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
