@@ -127,6 +127,11 @@ case "$kind" in
             esac
         else
             programs=mynet-updater
+            actual_updater=$(awk -F'"' '/^const UpdaterVersionV2 = / {print $2}' mynet/upgrade/generation_v2.go)
+            if [ -z "$actual_updater" ] || [ "$version" != "$actual_updater" ]; then
+                echo "mynet-updater 版本 ($version) 与源码 UpdaterVersionV2 ($actual_updater) 不一致，禁止用 Bundle 版本覆盖独立组件版本" >&2
+                exit 1
+            fi
         fi
         module=github.com/mynet-club/mynet_agent
         for name in $programs; do
@@ -145,6 +150,13 @@ case "$kind" in
         ;;
     gnb)
         [ -f scripts/gnb-dist.sh ] || { echo "请从 mynet_gnb 仓库运行" >&2; exit 1; }
+        if [ -f version ]; then
+            gnb_base=$(tr -d '[:space:]' < version)
+            case "$version" in
+                "$gnb_base"|"$gnb_base"-*) ;;
+                *) echo "gnb 版本 ($version) 与源码 version ($gnb_base) 不一致，禁止用 Bundle 版本覆盖独立组件版本" >&2; exit 1 ;;
+            esac
+        fi
         gnb_os=$os
         [ "$os" != windows ] || gnb_os=mingw
         set --
@@ -236,6 +248,13 @@ case "$kind" in
         ;;
     utc-client)
         [ -f apps/utcd/main.c ] || { echo "请从 mynet_utc 仓库运行" >&2; exit 1; }
+        if [ -f VERSION ]; then
+            utc_base=$(tr -d '[:space:]' < VERSION)
+            case "$version" in
+                "$utc_base"|"$utc_base"-*) ;;
+                *) echo "utc-client 版本 ($version) 与源码 VERSION ($utc_base) 不一致，禁止用 Bundle 版本覆盖独立组件版本" >&2; exit 1 ;;
+            esac
+        fi
         check_source
         utc_platform=$os
         [ "$os" != darwin ] || utc_platform=macos

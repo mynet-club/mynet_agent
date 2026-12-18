@@ -93,3 +93,126 @@ func TestPU12NativeShellsRouteToBundleOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestRC15ToRC16VersionContinuityAndLuciSemVer(t *testing.T) {
+	// 1. UpdaterVersionV2 must remain on its own >=1.0.0 version track, never stamped with 0.5.0-rc.x.
+	updVer, err := ParseVersionV2(UpdaterVersionV2, false)
+	if err != nil {
+		t.Fatalf("parse UpdaterVersionV2: %v", err)
+	}
+	minUpd, _ := ParseVersionV2("1.0.0", false)
+	if compareSemVerV2(updVer, minUpd) < 0 {
+		t.Fatalf("UpdaterVersionV2 %s must satisfy min_updater_version 1.0.0", UpdaterVersionV2)
+	}
+
+	// 2. Native OpenWrt revision 2.2.0-r26121811 is a SemVer prerelease and sorts < 2.2.0.
+	// Release mapping must therefore use 2.2.0 (not 2.2.0-r<N>) for V2 SemVer continuity.
+	vLuciStable, _ := ParseVersionV2("2.2.0", false)
+	vLuciRev, _ := ParseVersionV2("2.2.0-r26121811", false)
+	if compareSemVerV2(vLuciRev, vLuciStable) >= 0 {
+		t.Fatalf("expected SemVer 2.2.0-r26121811 < 2.2.0")
+	}
+
+	// 3. Upgrade from rc.15 installed state to rc.16 candidates on linux/amd64:
+	//    - mynet-agent: 0.5.0-rc.15 -> 0.5.0-rc.16
+	//    - mynet-updater: 1.1.0 -> UpdaterVersionV2 (1.1.1)
+	//    - gnb: 1.6.9-rc.15 -> 1.6.9
+	//    - utc-client: 1.3.0-rc.15 -> 1.3.0-rc.16
+	//    - mynet-gui: 0.5.0-rc.15 (unchanged, must NOT be forced to update)
+	target := PackageTargetV2{OS: "linux", Arch: "amd64", Libc: "glibc"}
+	guiTarget := PackageTargetV2{OS: "any", Arch: "all", PlatformIndependent: true}
+	agentReq := map[string]map[string]any{
+		"gnb":        {"gnb_proto": map[string]any{"range": ">=1.6.0,<2.0.0", "features": []any{"p2_proxy"}}},
+		"utc-client": {"optional": true, "utc_proto": map[string]any{"range": ">=2.0.0,<3.0.0"}},
+	}
+	guiReq := map[string]map[string]any{
+		"mynet-agent": {"localapi": map[string]any{"range": ">=1.0.0,<2.0.0"}},
+	}
+	installed := map[string]InstalledPackageV2{
+		"mynet-agent":   {Version: "0.5.0-rc.15", Manifest: &PackageManifestV2{Package: "mynet-agent", Version: "0.5.0-rc.15", Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.3.0"}}, Requires: agentReq}},
+		"mynet-updater": {Version: "1.1.0", Manifest: &PackageManifestV2{Package: "mynet-updater", Version: "1.1.0"}},
+		"gnb":           {Version: "1.6.9-rc.15", Manifest: &PackageManifestV2{Package: "gnb", Version: "1.6.9-rc.15", Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.6.0", Features: []string{"p2_proxy"}}}}},
+		"utc-client":    {Version: "1.3.0-rc.15", Manifest: &PackageManifestV2{Package: "utc-client", Version: "1.3.0-rc.15", Provides: map[string]ProvidedInterfaceV2{"utc_proto": {Version: "2.0.0"}}}},
+		"mynet-gui":     {Version: "0.5.0-rc.15", Manifest: &PackageManifestV2{Package: "mynet-gui", Version: "0.5.0-rc.15", Requires: guiReq}},
+	}
+	rc16Cands := map[string][]CandidateV2{
+		"mynet-agent":   {{Version: "0.5.0-rc.16", BuildID: "agent-rc16", Target: target, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}, Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.3.0"}}, Requires: agentReq}},
+		"mynet-updater": {{Version: UpdaterVersionV2, BuildID: "upd-111", Target: target, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}}},
+		"gnb":           {{Version: "1.6.9", BuildID: "gnb-169", Target: target, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}, Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.6.0", Features: []string{"p2_proxy"}}}}},
+		"utc-client":    {{Version: "1.3.0-rc.16", BuildID: "utc-rc16", Target: target, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}, Provides: map[string]ProvidedInterfaceV2{"utc_proto": {Version: "2.0.0"}}}},
+		"mynet-gui":     {{Version: "0.5.0-rc.15", BuildID: "gui-rc15", Target: guiTarget, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}, Requires: guiReq}},
+	}
+	rc16Bundle := &BundleBaselineV2{Recommended: map[string]CandidateV2{
+		"mynet-agent":   rc16Cands["mynet-agent"][0],
+		"mynet-updater": rc16Cands["mynet-updater"][0],
+		"gnb":           rc16Cands["gnb"][0],
+		"utc-client":    rc16Cands["utc-client"][0],
+		"mynet-gui":     rc16Cands["mynet-gui"][0],
+	}}
+	// Per-component upgrades from rc.15 -> rc.16:
+	for pkg, wantVer := range map[string]string{
+		"mynet-agent": "0.5.0-rc.16",
+		"gnb":         "1.6.9",
+		"utc-client":  "1.3.0-rc.16",
+	} {
+		plan := PlanUpgradeV2(PlanInputV2{
+			Request:        PlanRequestV2{Package: pkg, Channel: "beta"},
+			Installed:      installed,
+			Target:         target,
+			UpdaterVersion: "1.1.0",
+			IndexAvailable: true,
+			Candidates:     rc16Cands,
+			Bundle:         rc16Bundle,
+		})
+		if plan.Strategy != "components" || plan.Health != "healthy" || len(plan.Changes) != 1 || plan.Changes[0].Package != pkg || plan.Changes[0].To != wantVer {
+			t.Fatalf("%s upgrade plan mismatch: %+v", pkg, plan)
+		}
+		if plan.Baseline != "behind" {
+			t.Fatalf("expected rc.15 installed baseline=behind against rc.16 bundle, got %q", plan.Baseline)
+		}
+	}
+	// Unchanged mynet-gui (0.5.0-rc.15) must report availability=current and zero changes.
+	guiPlan := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Package: "mynet-gui", Channel: "beta"},
+		Installed:      installed,
+		Target:         target,
+		UpdaterVersion: "1.1.0",
+		IndexAvailable: true,
+		Candidates:     rc16Cands,
+		Bundle:         rc16Bundle,
+	})
+	if guiPlan.Availability != "current" || len(guiPlan.Changes) != 0 {
+		t.Fatalf("unchanged mynet-gui must not be scheduled for update, got %+v", guiPlan)
+	}
+	// mynet-updater (1.1.0 -> 1.1.1) routes cleanly to bundle without any implicit downgrade in rc16Bundle.
+	updPlan := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Package: "mynet-updater", Channel: "beta"},
+		Installed:      installed,
+		Target:         target,
+		UpdaterVersion: "1.1.0",
+		IndexAvailable: true,
+		Candidates:     rc16Cands,
+		Bundle:         rc16Bundle,
+	})
+	if updPlan.Strategy != "bundle" || updPlan.Availability != "updates_available" {
+		t.Fatalf("mynet-updater 1.1.0 -> %s must route cleanly to bundle, got %+v", UpdaterVersionV2, updPlan)
+	}
+
+	// 4. On darwin/arm64 where gnb is already 1.6.9, gnb must NOT be downgraded or re-updated.
+	macTarget := PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}
+	macPlan := PlanUpgradeV2(PlanInputV2{
+		Request: PlanRequestV2{Package: "gnb", Channel: "beta"},
+		Installed: map[string]InstalledPackageV2{
+			"gnb": {Version: "1.6.9", Manifest: &PackageManifestV2{Package: "gnb", Version: "1.6.9", Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.6.0", Features: []string{"p2_proxy"}}}}},
+		},
+		Target:         macTarget,
+		UpdaterVersion: "1.1.0",
+		IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{
+			"gnb": {{Version: "1.6.9", BuildID: "gnb-mac-169", Target: macTarget, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}, Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.6.0", Features: []string{"p2_proxy"}}}}},
+		},
+	})
+	if macPlan.Availability != "current" || len(macPlan.Changes) != 0 {
+		t.Fatalf("unchanged darwin/arm64 gnb 1.6.9 must not produce changes, got %+v", macPlan.Changes)
+	}
+}
