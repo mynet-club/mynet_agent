@@ -68,10 +68,19 @@ type mcpRPCError struct {
 }
 
 type mcpToolDef struct {
-	Name        string         `json:"name"`
-	Title       string         `json:"title,omitempty"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name               string         `json:"name"`
+	Title              string         `json:"title,omitempty"`
+	Description        string         `json:"description"`
+	InputSchema        map[string]any `json:"inputSchema"`
+	ActionID           string         `json:"action_id,omitempty"`
+	ActionVersion      string         `json:"action_version,omitempty"`
+	Access             string         `json:"access,omitempty"`
+	RiskLevel          string         `json:"risk_level,omitempty"`
+	Scope              string         `json:"scope,omitempty"`
+	TargetBinding      string         `json:"target_binding,omitempty"`
+	ConfirmationPolicy string         `json:"confirmation_policy,omitempty"`
+	ReadActionID       string         `json:"read_action_id,omitempty"`
+	WriteActionID      string         `json:"write_action_id,omitempty"`
 }
 
 // mcpToolShortTitles 为全部工具定义统一短中文名（对外展示与描述组织均使用短中文名，不向用户暴露英文函数名）。
@@ -307,7 +316,27 @@ func mcpToolDefinitions() []mcpToolDef {
 	defs = append(defs, mcpKBTroubleshootToolDefinitions()...)
 	defs = append(defs, networkDefinitions()...)
 	for i := range defs {
-		if defs[i].Title == "" {
+		if def, ok := lookupMCPActionByTool(defs[i].Name); ok {
+			if defs[i].Title == "" {
+				defs[i].Title = def.TitleZH
+			}
+			defs[i].ActionID = def.ActionID
+			defs[i].ActionVersion = def.ActionVersion
+			defs[i].Access = string(def.Access)
+			defs[i].RiskLevel = string(def.RiskLevel)
+			defs[i].Scope = string(def.Scope)
+			defs[i].TargetBinding = def.TargetBinding
+			defs[i].ConfirmationPolicy = string(def.ConfirmationPolicy)
+			if defs[i].Name == "mynet_manage_exit_domains" {
+				defs[i].Access = string(ActionAccessHybrid)
+				defs[i].ReadActionID = "local.accel.domains.list"
+				defs[i].WriteActionID = "local.accel.domains.manage"
+			} else if defs[i].Name == "manage_network_monitor" {
+				defs[i].Access = string(ActionAccessHybrid)
+				defs[i].ReadActionID = "network.monitor.get"
+				defs[i].WriteActionID = "network.monitor.configure"
+			}
+		} else if defs[i].Title == "" {
 			if title, ok := mcpToolShortTitles[defs[i].Name]; ok {
 				defs[i].Title = title
 			}
@@ -332,11 +361,13 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"name":            "mynet-local-mcp",
-			"protocolVersion": mcpProtocolVersion,
-			"transport":       "streamable-http",
-			"tools_count":     len(mcpToolDefinitions()),
-			"version":         mcpImplementationVersion,
+			"name":                    "mynet-local-mcp",
+			"protocolVersion":         mcpProtocolVersion,
+			"transport":               "streamable-http",
+			"tools_count":             len(mcpToolDefinitions()),
+			"version":                 mcpImplementationVersion,
+			"action_registry_version": mcpActionRegistryVersion,
+			"actions_count":           len(mcpActionRegistry),
 		})
 		return
 	}
@@ -405,6 +436,16 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any, owner string) mcpRPCResp
 			ID:      id,
 			Result:  map[string]any{"tools": mcpToolDefinitions()},
 		}
+	case "actions/list":
+		return mcpRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"schema_version":   mcpActionSchemaVersion,
+				"registry_version": mcpActionRegistryVersion,
+				"actions":          projectMCPActionRegistry(),
+			},
+		}
 	case "tools/call":
 		var params struct {
 			Name      string         `json:"name"`
@@ -417,7 +458,34 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any, owner string) mcpRPCResp
 				Error:   &mcpRPCError{Code: -32602, Message: "tool name required"},
 			}
 		}
-		if mcpMutatingTools[params.Name] {
+		if params.Arguments == nil {
+			params.Arguments = map[string]any{}
+		}
+		resolved, resolveErr := resolveMCPAction(params.Name, params.Arguments)
+		if resolveErr != nil {
+			raw, _ := json.Marshal(map[string]any{
+				"error":     resolveErr.Message,
+				"code":      resolveErr.Code,
+				"action_id": params.Name,
+			})
+			text := redactSecretsString(string(raw))
+			return mcpRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: map[string]any{
+					"content": []map[string]any{
+						{"type": "text", "text": text},
+					},
+					"structuredContent": map[string]any{
+						"error":     resolveErr.Message,
+						"code":      resolveErr.Code,
+						"action_id": params.Name,
+					},
+					"isError": true,
+				},
+			}
+		}
+		if resolved.IsMutating {
 			if ok, retry := s.rateLimiter().Allow("mcp:mutate", mcpMutatePerMin, time.Minute); !ok {
 				return mcpRPCResponse{
 					JSONRPC: "2.0",
@@ -426,25 +494,22 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any, owner string) mcpRPCResp
 				}
 			}
 		}
-		if params.Arguments == nil {
-			params.Arguments = map[string]any{}
+		if networkTool(resolved.ToolName) || resolved.ToolName == "apply_network_tuning" || resolved.ToolName == "network_health_audit" {
+			resolved.Args["_owner"] = owner
 		}
-		if networkTool(params.Name) || params.Name == "apply_network_tuning" || params.Name == "network_health_audit" {
-			params.Arguments["_owner"] = owner
-		}
-		out, isErr := s.executeMCPTool(params.Name, params.Arguments)
+		out, isErr := s.executeMCPToolResolved(resolved.ToolName, resolved.Args)
 		raw, _ := json.Marshal(redactSecretsValue(out))
 		maxChars := 4000
-		if params.Name == "network_health_audit" {
+		if resolved.ToolName == "network_health_audit" {
 			maxChars = 12000
 		}
 		text := redactSecretsString(string(raw))
-		if params.Name == "network_health_audit" || params.Name == "remote_check_health" {
+		if resolved.ToolName == "network_health_audit" || resolved.ToolName == "remote_check_health" {
 			text = compactHealthResult(text, maxChars)
-		} else if params.Name == "contribute_kb_case" && len(text) > 64000 {
+		} else if resolved.ToolName == "contribute_kb_case" && len(text) > 64000 {
 			text = `{"error":"案例过长，无法完整预览，请缩短至 64 KB 以内"}`
 			isErr = true
-		} else if !networkTool(params.Name) && params.Name != "contribute_kb_case" {
+		} else if !networkTool(resolved.ToolName) && resolved.ToolName != "contribute_kb_case" {
 			text = truncateMCPText(text, maxChars)
 		}
 		var structured map[string]any
@@ -500,6 +565,18 @@ func upgradeToolArgs(args map[string]any) (string, string, error) {
 }
 
 func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
+	resolved, resolveErr := resolveMCPAction(name, args)
+	if resolveErr != nil {
+		return map[string]any{
+			"error":     resolveErr.Message,
+			"code":      resolveErr.Code,
+			"action_id": name,
+		}, true
+	}
+	return s.executeMCPToolResolved(resolved.ToolName, resolved.Args)
+}
+
+func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, bool) {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -854,7 +931,7 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 		if out, isErr, handled := s.executeMCPKBTroubleshootTool(name, args); handled {
 			return out, isErr
 		}
-		return map[string]any{"error": "unknown tool: " + name}, true
+		return map[string]any{"error": "unknown tool: " + name, "code": "unknown_action", "action_id": name}, true
 	}
 }
 
