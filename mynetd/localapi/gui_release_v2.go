@@ -34,7 +34,11 @@ func serveManagedGUI(w http.ResponseWriter, r *http.Request, requestPath string)
 
 func serveManagedGUIAt(w http.ResponseWriter, r *http.Request, requestPath, root, state string, keys []string) bool {
 	if _, err := os.Lstat(filepath.Join(root, "active")); errors.Is(err, fs.ErrNotExist) {
-		return false // Legacy installation still uses its embedded GUI.
+		if hasEmbeddedGUI() {
+			return false // Legacy installation still uses its embedded GUI.
+		}
+		serveGUIRescue(w, r)
+		return true
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
