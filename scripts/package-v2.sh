@@ -182,6 +182,23 @@ case "$kind" in
                     fi
                     [ -n "$_gnb_cc" ] || { echo "跨平台构建 Darwin GNB ($arch) 需设置 PACKAGE_CC（如 oa64-clang/o64-clang）" >&2; exit 1; }
                     set -- --make-var "CC=$_gnb_cc"
+                    # Makefile.Darwin 硬编码调用 `strip`；Linux 宿主 GNU strip 无法识别 Mach-O，
+                    # 为本轮 gnb-dist.sh 临时将对应 osxcross Mach-O strip 挂到 PATH 最前。
+                    _darwin_strip=${PACKAGE_STRIP:-}
+                    if [ -z "$_darwin_strip" ]; then
+                        _cc_dir=$(dirname "$(command -v "$_gnb_cc")")
+                        for _cand in "$_cc_dir/${_apple_arch}-apple-darwin"*-strip "$_cc_dir/"*-apple-darwin*-strip; do
+                            if [ -x "$_cand" ]; then
+                                _darwin_strip="$_cand"
+                                break
+                            fi
+                        done
+                    fi
+                    if [ -n "$_darwin_strip" ]; then
+                        mkdir -p "$stage/darwin-bin"
+                        ln -sf "$_darwin_strip" "$stage/darwin-bin/strip"
+                        _gnb_path="$stage/darwin-bin:$PATH"
+                    fi
                 fi
                 [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP" ;;
             windows)
@@ -204,7 +221,7 @@ case "$kind" in
                 [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP" ;;
             *) echo "不支持的 GNB 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
-        sh scripts/gnb-dist.sh --channel main --os "$gnb_os" --arch "$arch" \
+        PATH="${_gnb_path:-$PATH}" sh scripts/gnb-dist.sh --channel main --os "$gnb_os" --arch "$arch" \
             --sdk-series "${PACKAGE_SDK_SERIES:-}" --tag "v$version" --out "$stage/gnb" "$@"
         commit=$(sed -n 's/^release_source_commit=//p' "$stage/gnb/MANIFEST")
         for name in gnb gnb_ctl gnb_es gnb_crypto; do
