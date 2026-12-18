@@ -124,9 +124,13 @@ case "$kind" in
     mynet-gui)
         [ -f dev-tools/build-embed.mjs ] || { echo "请从 mynet_gui 仓库运行" >&2; exit 1; }
         check_source
-        npm run build:embed
-        check_source
-        sh "$tool_root/scripts/prepare-gui.sh" dist/spa "$payload/gui"
+        [ -d node_modules ] || { echo "请先安装 GUI 已锁定的构建依赖" >&2; exit 1; }
+        mkdir "$stage/gui-src"
+        git archive --format=tar -o "$stage/gui-source.tar" "$commit"
+        tar -xf "$stage/gui-source.tar" -C "$stage/gui-src"
+        ln -s "$repo/node_modules" "$stage/gui-src/node_modules"
+        (cd "$stage/gui-src" && npm run build:embed)
+        sh "$tool_root/scripts/prepare-gui.sh" "$stage/gui-src/dist/spa" "$payload/gui"
         ;;
     *) echo "未知分包：$kind" >&2; exit 1 ;;
 esac
