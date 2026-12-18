@@ -123,6 +123,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	if err != nil {
 		return tx, err
 	}
+	var dlNeed, unpNeed int64
 	if p != nil {
 		if key == "" || s == nil || p.Generation != old.ID || !time.Now().Before(p.ExpiresAt) || len(p.Changes) != len(files) || (p.Strategy != "components" && p.Strategy != "repair") {
 			return tx, errors.New("stale or ineligible plan")
@@ -130,6 +131,21 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 		if err = checkDiskSpace(e.Root, p.PeakSpace); err != nil {
 			return tx, err
 		}
+		dlNeed = p.DownloadSize
+		unpNeed = p.PeakSpace - p.DownloadSize
+		if unpNeed < 0 {
+			unpNeed = p.PeakSpace
+		}
+	} else {
+		for _, f := range files {
+			if st, serr := os.Stat(f); serr == nil {
+				dlNeed += st.Size()
+				unpNeed += st.Size() * 2
+			}
+		}
+	}
+	if err = preflightOpenWrtWriteV2(e.Root, e.Target, dlNeed, unpNeed, ""); err != nil {
+		return tx, err
 	}
 	id := fmt.Sprintf("tx-%x", randomID())
 	next := GenerationV2{ID: id, Packages: maps.Clone(old.Packages)}
@@ -275,6 +291,7 @@ func (e ExecutorV2) finalize(tx TransactionV2) error {
 			os.RemoveAll(ReleaseDirV2(e.Root, name, r.BuildID))
 		}
 	}
+	finalizeOpenWrtV2(e.Root, e.Target, tx.Next, tx.Old)
 	return nil
 }
 func (e ExecutorV2) restore(tx *TransactionV2) error {

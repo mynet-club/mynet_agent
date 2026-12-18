@@ -130,3 +130,66 @@ func TestOpenWrtCompactFlashPruning(t *testing.T) {
 		t.Fatal("rollback generation gen-2 should be preserved")
 	}
 }
+
+func TestOpenWrtRealApplyOwnershipAndSpaceGuards(t *testing.T) {
+	pub, priv, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := PackageTargetV2{OS: "openwrt", Arch: "arm64", Libc: "musl", SDKSeries: "24.10"}
+	files := buildSignedTestBundlePU17(t, priv, target, "0.5.0-rc.15")
+
+	t.Run("rejects_mixed_ownership_before_stopping_services", func(t *testing.T) {
+		root := t.TempDir()
+		if err := SaveInstallReceiptV2(root, InstallReceiptV2{
+			Schema:      2,
+			InstallMode: "openwrt",
+			Owner:       OpenWrtOwnerOpkg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MYNET_OPENWRT_OWNER", OpenWrtOwnerStandaloneTgz)
+
+		stopped := false
+		rt := &openWrtGuardTestRuntime{onStop: func() { stopped = true }}
+		e := ExecutorV2{Root: root, State: t.TempDir(), Keys: []string{pub}, Target: target, Runtime: rt}
+		if _, err := e.Apply(files, nil, nil, "owrt-conflict"); !errors.Is(err, ErrOpenWrtOwnershipConflictV2) {
+			t.Fatalf("expected ErrOpenWrtOwnershipConflictV2, got %v", err)
+		}
+		if stopped {
+			t.Fatal("services must not be stopped when ownership check fails")
+		}
+	})
+
+	t.Run("rejects_low_tmpfs_or_overlay_before_stopping_services", func(t *testing.T) {
+		orig := statfsAvailableBytesV2
+		t.Cleanup(func() { statfsAvailableBytesV2 = orig })
+		statfsAvailableBytesV2 = func(string) (uint64, error) { return 512 * 1024, nil }
+
+		root := t.TempDir()
+		t.Setenv("MYNET_OPENWRT_OWNER", OpenWrtOwnerOpkg)
+		stopped := false
+		rt := &openWrtGuardTestRuntime{onStop: func() { stopped = true }}
+		e := ExecutorV2{Root: root, State: t.TempDir(), Keys: []string{pub}, Target: target, Runtime: rt}
+		if _, err := e.Apply(files, nil, nil, "owrt-lowspace"); !errors.Is(err, ErrOpenWrtInsufficientSpaceV2) {
+			t.Fatalf("expected ErrOpenWrtInsufficientSpaceV2, got %v", err)
+		}
+		if stopped {
+			t.Fatal("services must not be stopped when space check fails")
+		}
+	})
+}
+
+type openWrtGuardTestRuntime struct {
+	onStop func()
+}
+
+func (r *openWrtGuardTestRuntime) Running([]string) ([]string, error) { return []string{"mynetd"}, nil }
+func (r *openWrtGuardTestRuntime) Stop([]string) error {
+	if r.onStop != nil {
+		r.onStop()
+	}
+	return nil
+}
+func (r *openWrtGuardTestRuntime) StartAndCheck(GenerationV2, []string) error { return nil }
+func (r *openWrtGuardTestRuntime) Preflight(GenerationV2, []string) error     { return nil }

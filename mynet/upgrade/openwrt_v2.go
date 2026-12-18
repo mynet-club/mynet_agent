@@ -278,3 +278,35 @@ func PruneOpenWrtGenerationsV2(root string, keepIDs ...string) ([]string, error)
 	}
 	return removed, nil
 }
+
+func preflightOpenWrtWriteV2(root string, target PackageTargetV2, downloadBytes, unpackedBytes int64, incomingOwner string) error {
+	if !IsOpenWrtV2() && target.OS != "openwrt" {
+		return nil
+	}
+	owner := strings.TrimSpace(incomingOwner)
+	if owner == "" {
+		owner = strings.TrimSpace(os.Getenv("MYNET_OPENWRT_OWNER"))
+	}
+	if owner == "" {
+		owner = DetectOpenWrtPackageManagerV2(nil)
+	}
+	if err := CheckOpenWrtOwnershipV2(root, owner); err != nil {
+		return err
+	}
+	var dl, unp uint64
+	if downloadBytes > 0 {
+		dl = uint64(downloadBytes)
+	}
+	if unpackedBytes > 0 {
+		unp = uint64(unpackedBytes)
+	}
+	_, err := CheckOpenWrtSpaceV2("/tmp", root, dl, unp)
+	return err
+}
+
+func finalizeOpenWrtV2(root string, target PackageTargetV2, keepIDs ...string) {
+	if !IsOpenWrtV2() && target.OS != "openwrt" {
+		return
+	}
+	_, _ = PruneOpenWrtGenerationsV2(root, keepIDs...)
+}

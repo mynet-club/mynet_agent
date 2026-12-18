@@ -31,13 +31,7 @@ func InstallRootV2() string {
 	if p := os.Getenv("MYNET_INSTALL_ROOT"); filepath.IsAbs(p) {
 		return p
 	}
-	switch runtime.GOOS {
-	case "windows":
-		return filepath.Join(os.Getenv("ProgramData"), "MyNet")
-	case "darwin":
-		return "/Library/Application Support/MyNet"
-	}
-	return "/opt/mynet"
+	return defaultManagedRootV2()
 }
 
 func HostTargetV2() PackageTargetV2 {

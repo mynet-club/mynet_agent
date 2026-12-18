@@ -170,6 +170,15 @@ func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx Transactio
 	if len(files) == 0 {
 		return tx, errors.New("empty migration package set")
 	}
+	var migSize int64
+	for _, f := range files {
+		if st, serr := os.Stat(f); serr == nil {
+			migSize += st.Size()
+		}
+	}
+	if err = preflightOpenWrtWriteV2(e.Root, e.Target, migSize, migSize*2, ""); err != nil {
+		return tx, err
+	}
 
 	id := fmt.Sprintf("tx-%x", randomID())
 	next := GenerationV2{ID: id, Packages: map[string]ReleaseV2{}}
