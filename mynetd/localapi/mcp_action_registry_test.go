@@ -361,3 +361,13 @@ func TestMCPExistingGuardsPreservedThroughActionRegistry(t *testing.T) {
 		t.Fatalf("expected mcp:mutate rate limit to trigger on canonical action_id local.accel.toggle")
 	}
 }
+
+func TestMonitorBranchRejectsNonBoolean(t *testing.T) {
+	for _, name := range []string{"manage_network_monitor", "network.monitor.configure"} {
+		for _, enabled := range []any{"false", 0, nil} {
+			if _, err := resolveMCPAction(name, map[string]any{"enabled": enabled}); err == nil {
+				t.Fatalf("%s accepted %v", name, enabled)
+			}
+		}
+	}
+}
