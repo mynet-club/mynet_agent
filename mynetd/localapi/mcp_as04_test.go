@@ -98,6 +98,11 @@ func previewMCPViaHTTP(t *testing.T, s *Server, name string, args map[string]any
 	return out, rpcResp.Result.IsError, rec
 }
 
+func newTrustedTestServer() *Server {
+	s := NewServer(Config{})
+	s.SetAssistantToken("strong-local-token-as04-0123456789")
+	return s
+}
 func confirmAndExecutePreview(t *testing.T, s *Server, preview map[string]any, idemKey string) (map[string]any, int, string) {
 	t.Helper()
 	opID := anyToString(preview["operation_id"])
@@ -115,9 +120,9 @@ func confirmAndExecutePreview(t *testing.T, s *Server, preview map[string]any, i
 	targetID := anyToString(preview["target_identity"])
 	digest := anyToString(preview["normalized_params_digest"])
 	preState := anyToString(preview["pre_state_version"])
-	token := s.Token()
+	token := s.assistantToken
 	if token == "" {
-		token = s.RotateLocalToken()
+		token = s.RotateAssistantToken()
 	}
 
 	confirmRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", token, trustedConfirmRequest{
@@ -182,7 +187,7 @@ func TestAS04ExternalMCPWritePreviewOnlyAndNoCredentialLeak(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("MYNET_HOME", home)
 	writeTestCred(t, home, 0o600)
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-as04-local" }
 
 	var opsCalls int32
@@ -202,6 +207,9 @@ func TestAS04ExternalMCPWritePreviewOnlyAndNoCredentialLeak(t *testing.T) {
 	}
 
 	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") == "config identity --json" {
+			return map[string]any{}, nil
+		}
 		if len(argv) >= 2 && argv[0] == "config" && argv[1] == "identity" {
 			return map[string]any{"stdout": `{"mode":"online","tenant_id":"9007199254740991","node_id":"1001"}`}, nil
 		}
@@ -246,7 +254,14 @@ func TestAS04ExternalMCPWritePreviewOnlyAndNoCredentialLeak(t *testing.T) {
 		mcpRemoteExecOverride = origRemote
 		localDiagExecOverride = origLocalDiag
 	})
-	mcpRemoteExecOverride = func(_ context.Context, _, _ string, _ int, _, _, _ string) (string, error) {
+	mcpRemoteExecOverride = func(_ context.Context, _, _ string, _ int, _, _, script string) (string, error) {
+		if strings.Contains(script, "--guarded preview") || strings.Contains(script, "--guarded inspect") {
+			raw, _ := json.Marshal(upgradeProof{Node: "17", Storage: strings.Repeat("a", 64), Public: strings.Repeat("b", 64), Version: "1.0.0", Channel: "stable", Platform: "linux/amd64", Healthy: true, Target: "1.0.1", Plan: strings.Repeat("c", 64)})
+			return string(raw), nil
+		}
+		if strings.HasPrefix(script, "set -eu\necho ") && strings.Contains(script, "ARCH=$(uname -m)") {
+			return "OS=Linux\nARCH=x86_64\n", nil
+		}
 		atomic.AddInt32(&remoteExecCalls, 1)
 		return "OS=Linux\nARCH=x86_64\n", nil
 	}
@@ -316,7 +331,7 @@ func TestAS04ExternalMCPWritePreviewOnlyAndNoCredentialLeak(t *testing.T) {
 			s.mu.Unlock()
 			out, isErr, rec := previewMCPViaHTTP(t, s, tc.name, tc.args, nil)
 			body := rec.Body.String()
-			if strings.Contains(body, s.Token()) {
+			if strings.Contains(body, s.assistantToken) {
 				t.Fatalf("%s leaked local auth token in /mcp response", tc.name)
 			}
 			if strings.Contains(body, "confirmation_nonce") {
@@ -385,11 +400,14 @@ func TestAS04ExternalMCPWritePreviewOnlyAndNoCredentialLeak(t *testing.T) {
 
 func TestAS04TrustedConfirmRequiresStrongAuthAndUserEvent(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-auth-test" }
 
 	var repairCalls int32
 	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") == "config identity --json" {
+			return map[string]any{}, nil
+		}
 		atomic.AddInt32(&repairCalls, 1)
 		return map[string]any{"stdout": "ok"}, nil
 	}
@@ -433,7 +451,7 @@ func TestAS04TrustedConfirmRequiresStrongAuthAndUserEvent(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8096/api/v1/assistant/operations/confirm", bytes.NewReader(raw))
 		req.Host = "127.0.0.1:8096"
 		req.Header.Set("Content-Type", "application/json")
-		req.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
+		req.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.assistantToken})
 		rec := httptest.NewRecorder()
 		s.mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -444,7 +462,7 @@ func TestAS04TrustedConfirmRequiresStrongAuthAndUserEvent(t *testing.T) {
 	for _, badType := range []string{"tool_call", "model_output", "chat_text", "auto", "silent", ""} {
 		bad := baseConfirm
 		bad.UserEventType = badType
-		if rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), bad, nil); rec.Code != http.StatusForbidden {
+		if rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, bad, nil); rec.Code != http.StatusForbidden {
 			t.Fatalf("bad user_event_type=%q got %d body=%s", badType, rec.Code, rec.Body.String())
 		}
 	}
@@ -452,19 +470,19 @@ func TestAS04TrustedConfirmRequiresStrongAuthAndUserEvent(t *testing.T) {
 	{
 		bad := baseConfirm
 		bad.UserConfirmed = false
-		if rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), bad, nil); rec.Code != http.StatusForbidden {
+		if rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, bad, nil); rec.Code != http.StatusForbidden {
 			t.Fatalf("user_confirmed=false got %d", rec.Code)
 		}
 	}
 	// 7. X-Mynet-Client-Source: mcp / model -> 403
 	for _, src := range []string{"mcp", "model", "llm"} {
-		if rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), baseConfirm, map[string]string{"X-Mynet-Client-Source": src}); rec.Code != http.StatusForbidden {
+		if rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, baseConfirm, map[string]string{"X-Mynet-Client-Source": src}); rec.Code != http.StatusForbidden {
 			t.Fatalf("client source %q got %d", src, rec.Code)
 		}
 	}
 
 	// 8. 合法强鉴权 + 用户事件 -> 200 签发一次性 nonce
-	rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), baseConfirm, nil)
+	rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, baseConfirm, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid confirm got %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -494,7 +512,7 @@ func TestAS04TrustedConfirmRequiresStrongAuthAndUserEvent(t *testing.T) {
 	}
 
 	// 10. 强鉴权执行 -> 200 执行一次并回读验证
-	execRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), execReq, nil)
+	execRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, execReq, nil)
 	if execRec.Code != http.StatusOK {
 		t.Fatalf("valid execute got %d body=%s", execRec.Code, execRec.Body.String())
 	}
@@ -509,7 +527,7 @@ func TestAS04TrustedConfirmRequiresStrongAuthAndUserEvent(t *testing.T) {
 
 func TestAS04ForgedAndTamperedConfirmationZeroWrite(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-forged" }
 
 	savedState := &domain.ProxyIntentState{
@@ -537,7 +555,7 @@ func TestAS04ForgedAndTamperedConfirmationZeroWrite(t *testing.T) {
 	}
 
 	// 1. 伪造 nonce -> 403 零写
-	forgedRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+	forgedRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 		OperationID:            anyToString(preview["operation_id"]),
 		ConfirmationNonce:      strings.Repeat("f", 64),
 		ActorID:                "local-user",
@@ -553,7 +571,7 @@ func TestAS04ForgedAndTamperedConfirmationZeroWrite(t *testing.T) {
 	}
 
 	// 2. 合法确认后篡改参数 -> 409 零写
-	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(preview["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -569,7 +587,7 @@ func TestAS04ForgedAndTamperedConfirmationZeroWrite(t *testing.T) {
 	}
 	nonce := anyToString(decodeJSONMap(t, confRec.Body.Bytes())["confirmation_nonce"])
 
-	tamperRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+	tamperRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 		OperationID:       anyToString(preview["operation_id"]),
 		ConfirmationNonce: nonce,
 		ActorID:           "local-user",
@@ -592,7 +610,7 @@ func TestAS04ForgedAndTamperedConfirmationZeroWrite(t *testing.T) {
 	if isErr {
 		t.Fatalf("preview2 failed: %+v", preview2)
 	}
-	replayEvtRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	replayEvtRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(preview2["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -613,7 +631,7 @@ func TestAS04ForgedAndTamperedConfirmationZeroWrite(t *testing.T) {
 
 func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	fp := "fp-device-A"
 	s.DeviceFingerprint = func() string { return fp }
 
@@ -641,7 +659,7 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 	if isErr {
 		t.Fatalf("remote preview failed: %+v", remotePrev)
 	}
-	crossDevRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	crossDevRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(remotePrev["operation_id"]),
 		ActorID:                "alice",
 		SessionID:              "sess-A",
@@ -657,7 +675,7 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 	}
 
 	// 2. 跨主体 / 跨会话确认 -> 403 零写
-	crossActorRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	crossActorRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(remotePrev["operation_id"]),
 		ActorID:                "bob",
 		SessionID:              "sess-A",
@@ -671,7 +689,7 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 	if crossActorRec.Code != http.StatusForbidden {
 		t.Fatalf("cross-actor confirm got %d", crossActorRec.Code)
 	}
-	crossSessRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	crossSessRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(remotePrev["operation_id"]),
 		ActorID:                "alice",
 		SessionID:              "sess-B",
@@ -689,6 +707,9 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 	// 3. 本机设备指纹在确认后变化 -> 执行前重新核对目标设备，409 零写
 	var localWrites int32
 	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") == "config identity --json" {
+			return map[string]any{}, nil
+		}
 		atomic.AddInt32(&localWrites, 1)
 		return map[string]any{"stdout": "ok"}, nil
 	}
@@ -696,7 +717,7 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 	if isErr {
 		t.Fatalf("local preview failed: %+v", localPrev)
 	}
-	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(localPrev["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -714,7 +735,7 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 
 	// 模拟设备切换/重认领导致指纹变化
 	fp = "fp-device-B"
-	execRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+	execRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 		OperationID:            anyToString(localPrev["operation_id"]),
 		ConfirmationNonce:      nonce,
 		ActorID:                "local-user",
@@ -732,7 +753,7 @@ func TestAS04CrossDeviceAndCrossActorSessionZeroWrite(t *testing.T) {
 
 func TestAS04ExpiredConfirmationZeroWrite(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-expiry" }
 
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
@@ -740,6 +761,9 @@ func TestAS04ExpiredConfirmationZeroWrite(t *testing.T) {
 
 	var writes int32
 	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") == "config identity --json" {
+			return map[string]any{}, nil
+		}
 		atomic.AddInt32(&writes, 1)
 		return map[string]any{"stdout": "ok"}, nil
 	}
@@ -750,7 +774,7 @@ func TestAS04ExpiredConfirmationZeroWrite(t *testing.T) {
 		t.Fatalf("previewA failed: %+v", prevA)
 	}
 	now = now.Add(defaultPreviewTTL + time.Second)
-	confARec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	confARec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(prevA["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -770,7 +794,7 @@ func TestAS04ExpiredConfirmationZeroWrite(t *testing.T) {
 	if isErr {
 		t.Fatalf("previewB failed: %+v", prevB)
 	}
-	confBRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	confBRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(prevB["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -788,7 +812,7 @@ func TestAS04ExpiredConfirmationZeroWrite(t *testing.T) {
 	nonceB := anyToString(decodeJSONMap(t, confBRec.Body.Bytes())["confirmation_nonce"])
 
 	now = now.Add(31 * time.Second)
-	execBRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+	execBRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 		OperationID:            anyToString(prevB["operation_id"]),
 		ConfirmationNonce:      nonceB,
 		ActorID:                "local-user",
@@ -807,7 +831,7 @@ func TestAS04ExpiredConfirmationZeroWrite(t *testing.T) {
 func TestAS04StateVersionChangedZeroWrite(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("MYNET_HOME", home)
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-statever" }
 
 	shareDir := t.TempDir()
@@ -827,7 +851,7 @@ func TestAS04StateVersionChangedZeroWrite(t *testing.T) {
 	if isErr {
 		t.Fatalf("share preview failed: %+v", prev)
 	}
-	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(prev["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -846,7 +870,7 @@ func TestAS04StateVersionChangedZeroWrite(t *testing.T) {
 	// 并发外部修改目标文件
 	_ = os.WriteFile(targetFile, []byte("v1-external-edit"), 0o600)
 
-	execRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+	execRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 		OperationID:            anyToString(prev["operation_id"]),
 		ConfirmationNonce:      nonce,
 		ActorID:                "local-user",
@@ -883,7 +907,7 @@ func TestAS04StateVersionChangedZeroWrite(t *testing.T) {
 		t.Fatalf("accel preview failed: %+v", prev2)
 	}
 	accelState.Desktop.CustomDomains = append(accelState.Desktop.CustomDomains, "b.com")
-	conf2Rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	conf2Rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(prev2["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -910,46 +934,54 @@ func TestAS04RevocationAndReauthBeforeExecuteZeroWrite(t *testing.T) {
 	}{
 		{
 			name:   "revoke_local_auth",
-			revoke: func(s *Server) { s.RevokeLocalAuth() },
+			revoke: func(s *Server) { s.RevokeAssistantAuth() },
 			token:  func(s *Server) string { return "strong-local-token-as04-0123456789" },
 		},
 		{
 			name:   "rotate_local_token",
-			revoke: func(s *Server) { _ = s.RotateLocalToken() },
+			revoke: func(s *Server) { _ = s.RotateAssistantToken() },
 			token:  func(s *Server) string { return "strong-local-token-as04-0123456789" },
+		},
+		{
+			name:   "rotated_host_cannot_consume_old_nonce",
+			revoke: func(s *Server) { s.RotateAssistantToken() },
+			token:  func(s *Server) string { return s.assistantToken },
 		},
 		{
 			name:   "revoke_actor",
 			revoke: func(s *Server) { s.RevokeActor("local-user") },
-			token:  func(s *Server) string { return s.Token() },
+			token:  func(s *Server) string { return s.assistantToken },
 		},
 		{
 			name:   "revoke_session",
 			revoke: func(s *Server) { s.RevokeSession("local-session") },
-			token:  func(s *Server) string { return s.Token() },
+			token:  func(s *Server) string { return s.assistantToken },
 		},
 		{
 			name:   "revoke_permission",
 			revoke: func(s *Server) { s.RevokePermission("local-user", "mynet.local.write") },
-			token:  func(s *Server) string { return s.Token() },
+			token:  func(s *Server) string { return s.assistantToken },
 		},
 		{
 			name: "authorize_hook_denied",
 			revoke: func(s *Server) {
 				s.AuthorizeAction = func(ctx ActionAuthContext) error { return errAuthRevoked }
 			},
-			token: func(s *Server) string { return s.Token() },
+			token: func(s *Server) string { return s.assistantToken },
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("MYNET_HOME", t.TempDir())
-			s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+			s := newTrustedTestServer()
 			s.DeviceFingerprint = func() string { return "fp-revoke" }
 
 			var writes int32
 			s.Ops = func(argv []string) (any, error) {
+				if strings.Join(argv, " ") == "config identity --json" {
+					return map[string]any{}, nil
+				}
 				atomic.AddInt32(&writes, 1)
 				return map[string]any{"stdout": "ok"}, nil
 			}
@@ -958,7 +990,7 @@ func TestAS04RevocationAndReauthBeforeExecuteZeroWrite(t *testing.T) {
 			if isErr {
 				t.Fatalf("preview failed: %+v", prev)
 			}
-			confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+			confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 				OperationID:            anyToString(prev["operation_id"]),
 				ActorID:                "local-user",
 				SessionID:              "local-session",
@@ -997,7 +1029,7 @@ func TestAS04RevocationAndReauthBeforeExecuteZeroWrite(t *testing.T) {
 
 func TestAS04ConcurrentDoubleClickExecutesOnceAndIdempotentResult(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-concurrent" }
 
 	savedState := &domain.ProxyIntentState{
@@ -1024,7 +1056,7 @@ func TestAS04ConcurrentDoubleClickExecutesOnceAndIdempotentResult(t *testing.T) 
 	if isErr {
 		t.Fatalf("preview failed: %+v", prev)
 	}
-	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.Token(), trustedConfirmRequest{
+	confRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/confirm", s.assistantToken, trustedConfirmRequest{
 		OperationID:            anyToString(prev["operation_id"]),
 		ActorID:                "local-user",
 		SessionID:              "local-session",
@@ -1050,7 +1082,7 @@ func TestAS04ConcurrentDoubleClickExecutesOnceAndIdempotentResult(t *testing.T) 
 		go func() {
 			defer wg.Done()
 			<-startCh
-			rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+			rec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 				OperationID:            anyToString(prev["operation_id"]),
 				ConfirmationNonce:      nonce,
 				ActorID:                "local-user",
@@ -1060,9 +1092,9 @@ func TestAS04ConcurrentDoubleClickExecutesOnceAndIdempotentResult(t *testing.T) 
 				IdempotencyKey:         "idem-double-click-1",
 			}, nil)
 			if rec.Code == http.StatusOK {
-				succeededOrReplayed++
+				atomic.AddInt32(&succeededOrReplayed, 1)
 			} else if rec.Code == http.StatusConflict {
-				inProgress++
+				atomic.AddInt32(&inProgress, 1)
 			} else {
 				t.Errorf("unexpected status %d body=%s", rec.Code, rec.Body.String())
 			}
@@ -1079,7 +1111,7 @@ func TestAS04ConcurrentDoubleClickExecutesOnceAndIdempotentResult(t *testing.T) 
 	}
 
 	// 后续幂等重放必须返回已记录结果且零二次写入。
-	replayRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.Token(), trustedExecuteRequest{
+	replayRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/execute", s.assistantToken, trustedExecuteRequest{
 		OperationID:            anyToString(prev["operation_id"]),
 		ConfirmationNonce:      nonce,
 		ActorID:                "local-user",
@@ -1102,7 +1134,7 @@ func TestAS04ConcurrentDoubleClickExecutesOnceAndIdempotentResult(t *testing.T) 
 
 func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	s := NewServer(Config{Token: "strong-local-token-as04-0123456789"})
+	s := newTrustedTestServer()
 	s.DeviceFingerprint = func() string { return "fp-verify" }
 
 	// 1. 回读验证失败（底层静默未持久化）-> state=unknown, verified=false（绝不谎报 succeeded）
@@ -1114,7 +1146,12 @@ func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 			CustomDomains: []string{"github.com"},
 		},
 	}
-	s.ProxyLoad = func(dir string) (*domain.ProxyIntentState, error) { return savedState, nil }
+	s.ProxyLoad = func(dir string) (*domain.ProxyIntentState, error) {
+		copy := *savedState
+		desk := *savedState.Desktop
+		copy.Desktop = &desk
+		return &copy, nil
+	}
 	s.ProxySave = func(dir string, st *domain.ProxyIntentState) error {
 		// 故意不更新 savedState，模拟回读不一致
 		return nil
@@ -1141,13 +1178,13 @@ func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 	// 2. 状态查询接口不返回 confirmation_nonce 或本机 token
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8096/api/v1/assistant/operations/status?operation_id="+anyToString(prev["operation_id"]), nil)
 	req.Host = "127.0.0.1:8096"
-	req.Header.Set("Authorization", "Bearer "+s.Token())
+	req.Header.Set("Authorization", "Bearer "+s.assistantToken)
 	stRec := httptest.NewRecorder()
 	s.mux.ServeHTTP(stRec, req)
 	if stRec.Code != http.StatusOK {
 		t.Fatalf("status query got %d body=%s", stRec.Code, stRec.Body.String())
 	}
-	if strings.Contains(stRec.Body.String(), "confirmation_nonce") || strings.Contains(stRec.Body.String(), s.Token()) {
+	if strings.Contains(stRec.Body.String(), "confirmation_nonce") || strings.Contains(stRec.Body.String(), s.assistantToken) {
 		t.Fatalf("status query leaked credential: %s", stRec.Body.String())
 	}
 
@@ -1156,7 +1193,7 @@ func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 	if isErr {
 		t.Fatalf("previewCancel failed: %+v", prevCancel)
 	}
-	cancelRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/cancel", s.Token(), trustedCancelRequest{
+	cancelRec := postTrustedJSON(t, s.mux, "/api/v1/assistant/operations/cancel", s.assistantToken, trustedCancelRequest{
 		OperationID: anyToString(prevCancel["operation_id"]),
 		ActorID:     "local-user",
 		SessionID:   "local-session",
@@ -1172,12 +1209,15 @@ func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 	_ = os.WriteFile(p.config, []byte(""), 0o600)
 	savedState.Desktop.Enabled = true
 	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") == "config identity --json" {
+			return map[string]any{}, nil
+		}
 		if len(argv) > 0 && argv[0] == "node-status" {
 			return map[string]any{"stdout": `{"peers":[{"node_id":"1","node_name":"peer1","overlay":"10.0.0.1","online":true}]}`}, nil
 		}
 		return map[string]any{}, nil
 	}
-	pmtuPrev, bad := s.previewTuning(netArgs{"peer_node_id": "1"}, p)
+	pmtuPrev, bad := s.previewTuning(netArgs{"peer_node_id": "1", "_owner": "|"}, p)
 	if bad {
 		t.Fatalf("previewTuning failed: %+v", pmtuPrev)
 	}
@@ -1195,6 +1235,7 @@ func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 		t.Fatalf("pmtu apply failed: status=%d body=%+v", applyStatus, applyExec)
 	}
 
+	pmtuOpID = anyToString(applyPrev["network_operation_id"])
 	rbPrev, isErr, _ := previewMCPViaHTTP(t, s, "rollback_operation", map[string]any{"operation_id": pmtuOpID}, nil)
 	if isErr {
 		t.Fatalf("rollback preview failed: %+v", rbPrev)
@@ -1203,4 +1244,18 @@ func TestAS04ReadbackVerificationAndRevisionMonotonicity(t *testing.T) {
 	if rbStatus != http.StatusOK || rbExec["verified"] != true || rbExec["state"] != string(OpStateRolledBack) || anyToString(rbExec["parent_operation_id"]) != pmtuOpID {
 		t.Fatalf("pmtu rollback failed: status=%d body=%+v", rbStatus, rbExec)
 	}
+}
+
+func approvePreview(t *testing.T, s *Server, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	body := decodeJSONMap(t, rec.Body.Bytes())
+	preview := body["result"].(map[string]any)["structuredContent"].(map[string]any)
+	result, status, code := confirmAndExecutePreview(t, s, preview, "")
+	if status != 200 || result["success"] != true {
+		t.Fatalf("trusted approval failed %s %v", code, result)
+	}
+	return result
+}
+func approvedTool(t *testing.T, s *Server, name string, args map[string]any) (any, bool) {
+	return previewAndExecuteTrustedMCP(t, s, name, args)
 }

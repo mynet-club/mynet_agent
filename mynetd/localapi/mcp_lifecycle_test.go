@@ -42,6 +42,11 @@ func callMCPToolForTest(t *testing.T, s *Server, name string, args map[string]an
 	if len(resp.Result.Content) == 0 {
 		t.Fatalf("empty content for %s", name)
 	}
+	if !resp.Result.IsError && (name == "config_use" || name == "node_create" || name == "node_issue_claim_token" || args["confirm"] == true) {
+		result := approvePreview(t, s, rec)
+		b, _ := json.Marshal(result["result"])
+		return string(b), false
+	}
 	return resp.Result.Content[0].Text, resp.Result.IsError
 }
 
@@ -244,7 +249,13 @@ func TestMCPNodeCreateClaimConfirmCheckAndConfigUse(t *testing.T) {
 	if isErr {
 		t.Fatalf("config_use failed: %s", txt)
 	}
-	if len(calls) != 1 || strings.Join(calls[0], " ") != "config use online --tenant 9007199254740991 --node 3764021915150630" {
+	var changes [][]string
+	for _, argv := range calls {
+		if strings.Join(argv, " ") != "config identity --json" {
+			changes = append(changes, argv)
+		}
+	}
+	if len(changes) != 1 || strings.Join(changes[0], " ") != "config use online --tenant 9007199254740991 --node 3764021915150630" {
 		t.Fatalf("unexpected config_use argv: %+v", calls)
 	}
 }

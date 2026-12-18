@@ -163,6 +163,7 @@ func TestMCPToolCallsAndSanitization(t *testing.T) {
 			"arguments": map[string]any{"action_id": "refresh-routes"},
 		},
 	})
+	approvePreview(t, s, repairRec)
 	if repairRec.Code != http.StatusOK || len(capturedArgv) != 2 || capturedArgv[0] != "config" || capturedArgv[1] != "sync" {
 		t.Fatalf("unexpected repair dispatch: code=%d argv=%v body=%s", repairRec.Code, capturedArgv, repairRec.Body.String())
 	}
@@ -189,6 +190,7 @@ func TestMCPToolCallsAndSanitization(t *testing.T) {
 			"arguments": map[string]any{"action": "add", "domain": "YouTube.com."},
 		},
 	})
+	approvePreview(t, s, addRec)
 	if addRec.Code != http.StatusOK || strings.Contains(addRec.Body.String(), `"isError":true`) {
 		t.Fatalf("add domain failed: %s", addRec.Body.String())
 	}
@@ -205,6 +207,7 @@ func TestMCPToolCallsAndSanitization(t *testing.T) {
 			"arguments": map[string]any{"action": "remove", "domain": "github.com"},
 		},
 	})
+	approvePreview(t, s, rmRec)
 	if rmRec.Code != http.StatusOK || strings.Contains(rmRec.Body.String(), `"isError":true`) {
 		t.Fatalf("remove domain failed: %s", rmRec.Body.String())
 	}
@@ -302,6 +305,7 @@ func TestMCPUpgradeTools(t *testing.T) {
 		"method":  "tools/call",
 		"params":  map[string]any{"name": "set_upgrade_config", "arguments": map[string]any{"channel": "beta", "mode": "manual"}},
 	})
+	approvePreview(t, s, cfgRec)
 	if cfgRec.Code != http.StatusOK || cur.Channel != "beta" || cur.Mode != "manual" {
 		t.Fatalf("set_upgrade_config failed: ch=%s mode=%s body=%s", cur.Channel, cur.Mode, cfgRec.Body.String())
 	}
@@ -317,13 +321,14 @@ func TestMCPUpgradeTools(t *testing.T) {
 		t.Fatalf("run_upgrade without confirm should be rejected: ran=%q body=%s", ranChannel, denyRec.Body.String())
 	}
 
-	// 6. run_upgrade with confirm=true executes
+	// 6. run_upgrade with confirm=true requires approval
 	runRec := postMCP(t, s.mux, "127.0.0.1:8096", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      6,
 		"method":  "tools/call",
 		"params":  map[string]any{"name": "run_upgrade", "arguments": map[string]any{"confirm": true, "channel": "beta", "component": "mynet"}},
 	})
+	approvePreview(t, s, runRec)
 	if runRec.Code != http.StatusOK || strings.Contains(runRec.Body.String(), `"isError":true`) || ranChannel != "beta" || ranComponent != "mynet" {
 		t.Fatalf("run_upgrade failed: ch=%q comp=%q body=%s", ranChannel, ranComponent, runRec.Body.String())
 	}
@@ -357,7 +362,7 @@ func TestMCPUpgradeScopeAndReceipt(t *testing.T) {
 	if _, bad := s.executeMCPTool("check_upgrade", map[string]any{"component": "utc"}); bad || checked != "utc" {
 		t.Fatal(checked)
 	}
-	result, bad := s.executeMCPTool("run_upgrade", map[string]any{"component": "agent", "confirm": true})
+	result, bad := approvedTool(t, s, "run_upgrade", map[string]any{"component": "agent", "confirm": true})
 	r := result.(map[string]any)
 	if bad || runs != 1 || r["completed"] != false || r["queued"] != true || r["next_tool"] != "get_upgrade_status" {
 		t.Fatal(result)

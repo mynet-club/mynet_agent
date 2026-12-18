@@ -179,6 +179,7 @@ func TestMCPActionResolutionLegacyAndCanonicalPaths(t *testing.T) {
 			"arguments": map[string]any{"enabled": true, "dns_enabled": true},
 		},
 	})
+	approvePreview(t, s, rec)
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"isError":true`) {
 		t.Fatalf("local.accel.toggle failed: %s", rec.Body.String())
 	}
@@ -215,6 +216,7 @@ func TestMCPActionResolutionLegacyAndCanonicalPaths(t *testing.T) {
 		"method":  "tools/call",
 		"params":  map[string]any{"name": "local.accel.domains.manage", "arguments": map[string]any{"action": "add", "domain": "openai.com"}},
 	})
+	approvePreview(t, s, domAddRec)
 	if strings.Contains(domAddRec.Body.String(), `"isError":true`) {
 		t.Fatalf("local.accel.domains.manage failed: %s", domAddRec.Body.String())
 	}
@@ -245,6 +247,7 @@ func TestMCPActionResolutionLegacyAndCanonicalPaths(t *testing.T) {
 		"method":  "tools/call",
 		"params":  map[string]any{"name": "local.repair.refresh_routes", "arguments": map[string]any{}},
 	})
+	approvePreview(t, s, repRec)
 	if strings.Contains(repRec.Body.String(), `"isError":true`) || len(capturedArgv) != 2 || capturedArgv[0] != "config" || capturedArgv[1] != "sync" {
 		t.Fatalf("local.repair.refresh_routes failed: argv=%v body=%s", capturedArgv, repRec.Body.String())
 	}

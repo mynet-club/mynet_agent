@@ -183,7 +183,7 @@ func TestMCPApplyNetworkTuningWhitelistPreflightAndConfirm(t *testing.T) {
 	}
 
 	// 4) confirm=true 执行并验证
-	runOut, runErr := s.executeMCPTool("apply_network_tuning", map[string]any{
+	runOut, runErr := approvedTool(t, s, "apply_network_tuning", map[string]any{
 		"action":  "enable_bbr",
 		"target":  "root@192.168.100.2",
 		"confirm": true,
@@ -232,7 +232,7 @@ func TestMCPContributeKBCaseRedactsPersistsAndIsSearchable(t *testing.T) {
 
 	// 2) confirm=true 写入本机知识库
 	args["confirm"] = true
-	saveOut, saveErr := s.executeMCPTool("contribute_kb_case", args)
+	saveOut, saveErr := approvedTool(t, s, "contribute_kb_case", args)
 	if saveErr {
 		t.Fatalf("confirm save failed: %+v", saveOut)
 	}

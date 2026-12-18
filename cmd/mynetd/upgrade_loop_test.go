@@ -125,8 +125,17 @@ func TestMCPUpgradeHoldsMutationLockOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer api.Close()
+	resp, err := http.Post("http://"+api.Addr()+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_upgrade","arguments":{"component":"agent","confirm":true}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(string(preview), "awaiting_confirm") || calls.Load() != 0 {
+		t.Fatal("MCP must preview only")
+	}
 	request := func() string {
-		resp, err := http.Post("http://"+api.Addr()+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_upgrade","arguments":{"component":"agent","confirm":true}}}`))
+		resp, err := http.Post("http://"+api.Addr()+"/api/v1/upgrade/run", "application/json", strings.NewReader(`{"component":"agent"}`))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -48,7 +48,7 @@ func networkFixture(t *testing.T, count int, delay time.Duration) *Server {
 }
 func workflow(t *testing.T, s *Server, name string, args netArgs) netArgs {
 	t.Helper()
-	out, bad := s.executeMCPTool(name, args)
+	out, bad := networkExecutorForTest(s, name, args)
 	if bad {
 		t.Fatalf("%s failed: %v", name, out)
 	}
@@ -173,7 +173,7 @@ func TestNetworkUpgradeIdentity(t *testing.T) {
 				raw, _ := json.Marshal(p)
 				return string(raw), nil
 			}
-			preview, bad := s.executeMCPTool("remote_upgrade", netArgs{"target": "root@192.168.0.2"})
+			preview, bad := networkExecutorForTest(s, "remote_upgrade", netArgs{"target": "root@192.168.0.2"})
 			if writes != 0 || bad != (scenario == "unsupported" || scenario == "openwrt") {
 				t.Fatal(preview)
 			}
@@ -194,7 +194,7 @@ func TestNetworkUpgradeIdentity(t *testing.T) {
 			if receipt["completed"] != false || writes != 1 {
 				t.Fatal(receipt)
 			}
-			if _, bad := s.executeMCPTool("remote_upgrade", a); !bad || writes != 1 {
+			if _, bad := networkExecutorForTest(s, "remote_upgrade", a); !bad || writes != 1 {
 				t.Fatal("replayed")
 			}
 			p.Version = p.Target
@@ -206,7 +206,7 @@ func TestNetworkUpgradeIdentity(t *testing.T) {
 			case "node_changed":
 				p.Node = "18"
 			}
-			report, failed := s.executeMCPTool("verify_operation", a)
+			report, failed := networkExecutorForTest(s, "verify_operation", a)
 			if failed != strings.HasSuffix(scenario, "changed") || !failed && report.(netArgs)["state"] != "verified" {
 				t.Fatal(report)
 			}
@@ -243,7 +243,7 @@ func TestNetworkTuningRecovery(t *testing.T) {
 	workflow(t, s, "rollback_operation", args)
 	args["confirm"] = true
 	os.WriteFile(p.config, []byte("changed"), 0600)
-	if _, bad := s.executeMCPTool("rollback_operation", args); !bad {
+	if _, bad := networkExecutorForTest(s, "rollback_operation", args); !bad {
 		t.Fatal("conflict ignored")
 	}
 	os.WriteFile(p.config, []byte(probeEnabled), 0600)
@@ -309,4 +309,15 @@ func TestNetworkDirectedEvidence(t *testing.T) {
 		t.Fatal(data)
 	}
 	s.network.tasks = nil
+}
+
+// Exercise the original typed network executor beneath AS04. HTTP approval is tested separately.
+func networkExecutorForTest(s *Server, name string, args netArgs) (any, bool) {
+	if name == "apply_network_tuning" {
+		return s.mcpApplyNetworkTuning(args)
+	}
+	if !networkTool(name) {
+		return s.executeMCPTool(name, args)
+	}
+	return s.networkCall(name, args)
 }

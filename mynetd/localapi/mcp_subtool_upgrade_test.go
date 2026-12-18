@@ -89,7 +89,7 @@ func TestMCPRemoteUpgradeSubtoolGNBAndAlign(t *testing.T) {
 	owner := "test-owner"
 
 	// 1. remote_upgrade(component=gnb) preview
-	previewOut, isErr := srv.executeMCPTool("remote_upgrade", map[string]any{
+	previewOut, isErr := networkExecutorForTest(srv, "remote_upgrade", map[string]any{
 		"_owner":    owner,
 		"target":    "root@192.168.100.1",
 		"component": "gnb",
@@ -108,7 +108,7 @@ func TestMCPRemoteUpgradeSubtoolGNBAndAlign(t *testing.T) {
 	}
 
 	// 2. remote_upgrade(confirm=true) apply
-	applyOut, isErr := srv.executeMCPTool("remote_upgrade", map[string]any{
+	applyOut, isErr := networkExecutorForTest(srv, "remote_upgrade", map[string]any{
 		"_owner":       owner,
 		"operation_id": opID,
 		"confirm":      true,
@@ -135,7 +135,7 @@ func TestMCPRemoteUpgradeSubtoolGNBAndAlign(t *testing.T) {
 	}
 
 	// 4. remote_upgrade(component=align) already aligned -> state=current
-	alignOut, isErr := srv.executeMCPTool("remote_upgrade", map[string]any{
+	alignOut, isErr := networkExecutorForTest(srv, "remote_upgrade", map[string]any{
 		"_owner":    owner,
 		"target":    "root@192.168.100.1",
 		"component": "align",

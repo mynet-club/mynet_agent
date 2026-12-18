@@ -300,7 +300,7 @@ func mcpToolDefinitions() []mcpToolDef {
 				"additionalProperties": false,
 				"type":                 "object",
 				"properties": map[string]any{
-					"confirm":   map[string]any{"type": "boolean", "description": "必须为 true 以确认执行版本替换与重启"},
+					"confirm":   map[string]any{"type": "boolean", "description": "旧版兼容参数，不能代替可信端确认"},
 					"channel":   map[string]any{"type": "string", "enum": []string{"stable", "beta", "dev"}, "description": "可选：覆盖本次升级渠道"},
 					"component": map[string]any{"type": "string", "enum": []string{"all", "align", "agent", "mynet", "gnb", "utc", "tray", "tips_kb"}, "description": "可选：目标组件（默认 all；gnb 支持首次安装与缺件补齐；align 拉齐子工具到主应用版本）"},
 				},
@@ -315,6 +315,9 @@ func mcpToolDefinitions() []mcpToolDef {
 	defs = append(defs, mcpKBTroubleshootToolDefinitions()...)
 	defs = append(defs, networkDefinitions()...)
 	for i := range defs {
+		if isMCPMutatingTool(defs[i].Name) {
+			defs[i].Description += " 写入仅返回预览，confirm=true 不能授权。请在可信客户端确认。"
+		}
 		if def, ok := lookupMCPActionByTool(defs[i].Name); ok {
 			if defs[i].Title == "" {
 				defs[i].Title = def.TitleZH
@@ -604,7 +607,7 @@ func (s *Server) executeMCPReadTool(name string, args map[string]any) (any, bool
 	if args == nil {
 		args = map[string]any{}
 	}
-	if isMCPMutatingTool(name) {
+	if isMCPMutatingTool(name) && name != "mynet_manage_exit_domains" && name != "manage_network_monitor" {
 		return map[string]any{
 			"error":     "写操作必须通过可信本机确认通道授权执行",
 			"code":      "trusted_confirmation_required",

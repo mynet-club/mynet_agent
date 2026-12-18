@@ -115,6 +115,7 @@ type Server struct {
 	limiter *slidingWindowLimiter
 	// AS04 可信确认与操作生命周期状态
 	assistantOps     *assistantOperationManager
+	assistantToken   string // Provisioned out of band by the trusted host. Never sent to browsers.
 	localAuthRevoked bool
 	// AuthorizeAction 可选授权校验钩子（执行前重新鉴权；nil 时走默认本机鉴权与撤权表）。
 	AuthorizeAction func(ctx ActionAuthContext) error
@@ -371,10 +372,7 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 // ensureToken 首次 GET / 种 HttpOnly+SameSite=Strict cookie（D-1）
 func (s *Server) ensureToken(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	if s.localAuthRevoked {
-		s.mu.Unlock()
-		return
-	}
+
 	if s.tok == "" {
 		s.tok = newToken()
 	}

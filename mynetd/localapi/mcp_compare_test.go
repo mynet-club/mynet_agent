@@ -60,8 +60,12 @@ func TestNetworkClientParity(t *testing.T) {
 	rpc("history", "get_network_history", nil)
 	rpc("question", "remote_upgrade", netArgs{})
 	preview := rpc("preview", "remote_upgrade", netArgs{"target": "root@192.168.0.2"})
-	rpc("queued", "remote_upgrade", netArgs{"operation_id": preview["operation_id"], "confirm": true})
-	rpc("verified", "verify_operation", netArgs{"operation_id": preview["operation_id"]})
+	queued, statusCode, code := confirmAndExecutePreview(t, s, preview, "")
+	if statusCode != 200 || queued["success"] != true {
+		t.Fatal(code, queued)
+	}
+	records["queued"] = netArgs{"result": netArgs{"structuredContent": queued["result"]}}
+	rpc("verified", "verify_operation", netArgs{"operation_id": preview["network_operation_id"]})
 	task := rpc("start", "network_health_audit", netArgs{"background": true})
 	args := netArgs{"task_id": task["task_id"], "_owner": "|"}
 	waitAudit(t, s, args)

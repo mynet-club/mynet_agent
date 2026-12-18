@@ -25,8 +25,8 @@ type OperationState string
 const (
 	OpStateDraft                OperationState = "draft"
 	OpStateNeedsInput           OperationState = "needs_input"
-	OpStatePreflight            OperationState = "preflight"
-	OpStateAwaitingConfirmation OperationState = "awaiting_confirmation"
+	OpStatePreflight            OperationState = "preflight_ok"
+	OpStateAwaitingConfirmation OperationState = "awaiting_confirm"
 	OpStateRunning              OperationState = "running"
 	OpStateVerifying            OperationState = "verifying"
 	OpStateSucceeded            OperationState = "succeeded"
@@ -66,31 +66,32 @@ type ActionAuthContext struct {
 	AuthTokenHash string
 }
 
-// AssistantOperation 对齐 operation-v1.schema.json 的持久化操作记录。
+// AssistantOperation 保存单个进程内的操作，重启后必须重新预览和确认。
 type AssistantOperation struct {
-	SchemaVersion          string         `json:"schema_version"`
-	OperationID            string         `json:"operation_id"`
-	Revision               int64          `json:"revision"`
-	ActorID                string         `json:"actor_id"`
-	SessionID              string         `json:"session_id"`
-	TargetIdentity         string         `json:"target_identity"`
-	ActionID               string         `json:"action_id"`
-	ActionVersion          string         `json:"action_version"`
-	NormalizedParamsDigest string         `json:"normalized_params_digest"`
-	PreStateVersion        string         `json:"pre_state_version"`
-	PlanID                 string         `json:"plan_id,omitempty"`
-	ConfirmationNonce      string         `json:"confirmation_nonce,omitempty"`
-	ExpiresAt              time.Time      `json:"expires_at"`
-	IdempotencyKey         string         `json:"idempotency_key,omitempty"`
-	State                  OperationState `json:"state"`
-	TaskRef                string         `json:"task_ref,omitempty"`
-	ParentOperationID      string         `json:"parent_operation_id,omitempty"`
-	RedactedEvidence       map[string]any `json:"redacted_evidence,omitempty"`
-	RecoverySpec           map[string]any `json:"recovery_spec,omitempty"`
-	Verified               bool           `json:"verified"`
-	FailureCode            string         `json:"failure_code,omitempty"`
-	CreatedAt              time.Time      `json:"created_at"`
-	UpdatedAt              time.Time      `json:"updated_at"`
+	confirmedBy            string
+	SchemaVersion          string `json:"schema_version"`
+	OperationID            string `json:"operation_id"`
+	Revision               int64  `json:"revision"`
+	ActorID                string `json:"actor_id"`
+	SessionID              string `json:"session_id"`
+	TargetIdentity         string `json:"target_identity"`
+	ActionID               string `json:"action_id"`
+	ActionVersion          string `json:"action_version"`
+	NormalizedParamsDigest string `json:"normalized_params_digest"`
+	PreStateVersion        string `json:"pre_state_version"`
+	PlanID                 string `json:"plan_id,omitempty"`
+
+	ExpiresAt         time.Time      `json:"expires_at"`
+	IdempotencyKey    string         `json:"idempotency_key,omitempty"`
+	State             OperationState `json:"state"`
+	TaskRef           string         `json:"task_ref,omitempty"`
+	ParentOperationID string         `json:"parent_operation_id,omitempty"`
+	RedactedEvidence  map[string]any `json:"redacted_evidence,omitempty"`
+	RecoverySpec      map[string]any `json:"recovery_spec,omitempty"`
+	Verified          bool           `json:"verified"`
+	FailureCode       string         `json:"failure_code,omitempty"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
 
 	// 内部敏感字段：绝不序列化到 JSON 响应或日志中。
 	confirmationNonceHash [32]byte
@@ -136,7 +137,7 @@ func (m *assistantOperationManager) prune(now time.Time) {
 			op.UpdatedAt = now
 			op.confirmationNonceHash = [32]byte{}
 		}
-		if op.resultRecorded && now.Sub(op.UpdatedAt) > 2*time.Hour {
+		if (op.resultRecorded || op.State == OpStateExpired || op.State == OpStateCancelled) && now.Sub(op.UpdatedAt) > 2*time.Hour {
 			delete(m.ops, id)
 		}
 	}
@@ -154,6 +155,16 @@ func (m *assistantOperationManager) prune(now time.Time) {
 		sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
 		for i := 0; i < len(list) && len(m.ops) > maxAssistantOps; i++ {
 			delete(m.ops, list[i].id)
+		}
+	}
+	for k, id := range m.idempotency {
+		if m.ops[id] == nil {
+			delete(m.idempotency, k)
+		}
+	}
+	for k, id := range m.usedUserEvents {
+		if m.ops[id] == nil {
+			delete(m.usedUserEvents, k)
 		}
 	}
 }
@@ -220,28 +231,28 @@ func (s *Server) opManager() *assistantOperationManager {
 	return s.assistantOps
 }
 
-// RotateLocalToken 轮换本机强鉴权 token，旧 token 立即失效。
-func (s *Server) RotateLocalToken() string {
+// RotateAssistantToken 轮换本机强鉴权 token，旧 token 立即失效。
+func (s *Server) RotateAssistantToken() string {
 	tok := newToken()
 	s.mu.Lock()
-	s.tok = tok
+	s.assistantToken = tok
 	s.localAuthRevoked = false
 	s.mu.Unlock()
 	return tok
 }
 
-// SetLocalToken 显式设置本机强鉴权 token（供测试或组合根注入）。
-func (s *Server) SetLocalToken(tok string) {
+// SetAssistantToken 显式设置本机强鉴权 token（供测试或组合根注入）。
+func (s *Server) SetAssistantToken(tok string) {
 	s.mu.Lock()
-	s.tok = strings.TrimSpace(tok)
+	s.assistantToken = strings.TrimSpace(tok)
 	s.localAuthRevoked = false
 	s.mu.Unlock()
 }
 
-// RevokeLocalAuth 撤销本机强鉴权，使所有待执行确认与后续确认立即失效。
-func (s *Server) RevokeLocalAuth() {
+// RevokeAssistantAuth 撤销本机强鉴权，使所有待执行确认与后续确认立即失效。
+func (s *Server) RevokeAssistantAuth() {
 	s.mu.Lock()
-	s.tok = ""
+	s.assistantToken = ""
 	s.localAuthRevoked = true
 	s.mu.Unlock()
 }
@@ -288,7 +299,7 @@ func (s *Server) verifyLocalAuth(r *http.Request) (string, string) {
 		return "", "invalid_host_or_origin"
 	}
 	s.mu.Lock()
-	expected := s.tok
+	expected := s.assistantToken
 	revoked := s.localAuthRevoked
 	s.mu.Unlock()
 
@@ -305,17 +316,6 @@ func (s *Server) verifyLocalAuth(r *http.Request) (string, string) {
 		candidate = strings.TrimSpace(authHeader[7:])
 	}
 	if candidate == "" {
-		candidate = strings.TrimSpace(r.Header.Get("X-Mynet-Local-Token"))
-	}
-	if candidate == "" {
-		if c, err := r.Cookie(AuthCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
-			// Cookie 鉴权必须附带同源 Origin 或显式用户事件头，防止无凭据 CSRF。
-			if strings.TrimSpace(r.Header.Get("Origin")) != "" || strings.TrimSpace(r.Header.Get("X-Mynet-User-Event")) != "" {
-				candidate = strings.TrimSpace(c.Value)
-			}
-		}
-	}
-	if candidate == "" {
 		return "", "unauthenticated"
 	}
 	if subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) != 1 {
@@ -325,17 +325,10 @@ func (s *Server) verifyLocalAuth(r *http.Request) (string, string) {
 	return hex.EncodeToString(sum[:]), ""
 }
 
-func (s *Server) checkActionAuthorization(ctx ActionAuthContext) error {
-	m := s.opManager()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return s.checkActionAuthorizationLocked(ctx, m)
-}
-
 func (s *Server) checkActionAuthorizationLocked(ctx ActionAuthContext, m *assistantOperationManager) error {
 	s.mu.Lock()
 	revoked := s.localAuthRevoked
-	curTok := s.tok
+	curTok := s.assistantToken
 	s.mu.Unlock()
 	if revoked {
 		return errAuthRevoked
@@ -532,8 +525,11 @@ func (s *Server) localDeviceIdentity() string {
 }
 
 func (s *Server) resolveTargetIdentity(resolved ActionResolution, args map[string]any) string {
+	if resolved.ActionID == "network.tuning.apply" && strArg(args, "target") == "" {
+		return s.localDeviceIdentity()
+	}
 	switch {
-	case resolved.Definition.Scope == ActionScopeRemote || (resolved.ActionID == "network.tuning.apply" && strings.EqualFold(strings.TrimSpace(anyToString(args["scope"])), "remote")):
+	case resolved.Definition.Scope == ActionScopeRemote || ((resolved.ActionID == "network.tuning.apply" || resolved.ActionID == "network.operation.rollback") && strArg(args, "target") != ""):
 		tr := strings.ToLower(strings.TrimSpace(anyToString(args["transport"])))
 		if tr == "" {
 			tr = "ssh"
@@ -759,12 +755,11 @@ func (s *Server) computePreStateVersion(resolved ActionResolution, args map[stri
 		}), nil
 
 	case "remote.deploy.node", "remote.gateway.set_dns", "remote.deploy.openwrt":
-		// 远端部署/网关配置在预览阶段已通过只读探测取得 preflight 快照，此处结合目标与本机身份生成稳定版本。
-		return hashCanonicalJSON(map[string]any{
-			"target":      targetIdentity,
-			"fingerprint": s.fingerprint(),
-			"machine_id":  s.machineID(),
-		}), nil
+		m, err := s.remoteAssistantProbe(resolved, args)
+		if err != nil || m["preflight_ok"] != true {
+			return "", errors.New("远端预检未通过")
+		}
+		return remoteAssistantVersion(targetIdentity, m), nil
 
 	case "cloud.node.create", "cloud.node.issue_claim_token":
 		st := readMCPCredential()
@@ -843,7 +838,7 @@ func sanitizeOperationMap(v any, stripClaimToken bool) any {
 			switch lk {
 			case "confirmation_nonce", "local_token", "auth_token", "refresh_token", "private_key", "api_token", "spki_sha256", "password", "secret":
 				continue
-			case "claim_token":
+			case "claim_token", "token", "qr_payload", "claim_url":
 				if stripClaimToken {
 					continue
 				}
@@ -885,7 +880,9 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 
 	paramsDigest, _ := computeNormalizedParamsDigest(resolved, resolved.Args)
 	storedArgs := cloneAnyMap(resolved.Args)
-	storedArgs["_owner"] = owner
+	if networkTool(resolved.ToolName) || resolved.ToolName == "apply_network_tuning" {
+		storedArgs["_owner"] = owner
+	}
 
 	var (
 		preErr            error
@@ -1326,6 +1323,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 			if netOp.before.Node != "" {
 				targetIdentity += "#node=" + netOp.before.Node
 			}
+			storedArgs["node_id"] = netOp.before.Node
 			storedArgs["operation_id"] = netOp.id
 			storedArgs["target"] = netOp.target
 			storedArgs["port"] = netOp.port
@@ -1359,7 +1357,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 				return rawOut, true
 			}
 			m, _ := rawOut.(netArgs)
-			if m != nil && m["state"] == "current" {
+			if m != nil && (m["state"] == "current" || strArg(m, "operation_id") == "") {
 				return m, false
 			}
 			netOpID = strArg(m, "operation_id")
@@ -1371,6 +1369,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 			if netOp.before.Node != "" {
 				targetIdentity += "#node=" + netOp.before.Node
 			}
+			storedArgs["node_id"] = netOp.before.Node
 			storedArgs["operation_id"] = netOp.id
 			storedArgs["target"] = netOp.target
 			storedArgs["port"] = netOp.port
@@ -1407,11 +1406,14 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 		}
 		targetIdentity = fmt.Sprintf("network:rollback=%s", netOp.id)
 		if netOp.target != "" {
+			storedArgs["target"] = netOp.target
+			storedArgs["port"] = netOp.port
 			targetIdentity = fmt.Sprintf("remote:ssh:%s:%d", strings.ToLower(netOp.target), netOp.port)
 			if netOp.before.Node != "" {
 				targetIdentity += "#node=" + netOp.before.Node
 			}
 		}
+		storedArgs["node_id"] = netOp.before.Node
 		storedArgs["operation_id"] = netOp.id
 		paramsDigest, _ = computeNormalizedParamsDigest(resolved, storedArgs)
 		preStateVersion, preErr = s.computePreStateVersion(resolved, storedArgs, targetIdentity, owner)
@@ -1538,84 +1540,19 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 		}
 		recoverySpec = map[string]any{"recoverable": true, "rollback_action_id": "network.operation.rollback", "rollback_hint": meta.RollbackCmd}
 
-	case "remote.deploy.node":
-		previewArgs := cloneAnyMap(resolved.Args)
-		previewArgs["confirm"] = false
-		rawOut, isErr := s.mcpRemoteDeployNode(previewArgs)
-		if isErr {
-			return rawOut, true
+	case "remote.deploy.node", "remote.gateway.set_dns", "remote.deploy.openwrt":
+		m, err := s.remoteAssistantProbe(resolved, resolved.Args)
+		if err != nil {
+			return map[string]any{"error": err.Error(), "code": "preflight_failed"}, true
 		}
-		m := rawOut.(map[string]any)
 		previewData = cloneAnyMap(m)
 		if m["needs_input"] == true {
 			opState = OpStateNeedsInput
-			preStateVersion = hashCanonicalJSON(map[string]any{"target": targetIdentity, "needs_input": true})
-		} else if m["preflight_ok"] == false {
+		} else if m["preflight_ok"] != true {
 			opState = OpStateFailed
-			preStateVersion = hashCanonicalJSON(map[string]any{"target": targetIdentity, "preflight": m["preflight"]})
-		} else {
-			preStateVersion = hashCanonicalJSON(map[string]any{
-				"target":    targetIdentity,
-				"preflight": m["preflight"],
-				"channel":   m["channel"],
-				"node_id":   m["node_id"],
-				"node_name": m["node_name"],
-			})
 		}
-		recoverySpec = map[string]any{"recoverable": false, "rollback_hint": "远端安装完成后请核对目标节点健康与服务状态"}
-
-	case "remote.gateway.set_dns":
-		previewArgs := cloneAnyMap(resolved.Args)
-		previewArgs["confirm"] = false
-		rawOut, isErr := s.mcpRemoteSetGatewayDNS(previewArgs)
-		if isErr {
-			return rawOut, true
-		}
-		m := rawOut.(map[string]any)
-		previewData = cloneAnyMap(m)
-		if m["needs_input"] == true {
-			opState = OpStateNeedsInput
-			preStateVersion = hashCanonicalJSON(map[string]any{"target": targetIdentity, "needs_input": true})
-		} else if m["preflight_ok"] == false {
-			opState = OpStateFailed
-			preStateVersion = hashCanonicalJSON(map[string]any{"target": targetIdentity, "preflight": m["preflight"]})
-		} else {
-			preStateVersion = hashCanonicalJSON(map[string]any{
-				"target":     targetIdentity,
-				"preflight":  m["preflight"],
-				"gateway_ip": m["gateway_ip"],
-				"dns_ip":     m["dns_ip"],
-			})
-		}
-		recoverySpec = map[string]any{"recoverable": true, "rollback_hint": "远端已自动备份原网关与 DNS 配置，可按备份恢复"}
-
-	case "remote.deploy.openwrt":
-		previewArgs := cloneAnyMap(resolved.Args)
-		previewArgs["confirm"] = false
-		rawOut, isErr := s.mcpRemoteDeployOpenWrt(previewArgs)
-		if isErr {
-			return rawOut, true
-		}
-		m := rawOut.(map[string]any)
-		previewData = cloneAnyMap(m)
-		if m["needs_input"] == true {
-			opState = OpStateNeedsInput
-			preStateVersion = hashCanonicalJSON(map[string]any{"target": targetIdentity, "needs_input": true})
-		} else if m["preflight_ok"] == false {
-			opState = OpStateFailed
-			preStateVersion = hashCanonicalJSON(map[string]any{"target": targetIdentity, "preflight": m["preflight"]})
-		} else {
-			preStateVersion = hashCanonicalJSON(map[string]any{
-				"target":    targetIdentity,
-				"preflight": m["preflight"],
-				"pkg_mgr":   m["pkg_mgr"],
-				"channel":   m["channel"],
-				"node_id":   m["node_id"],
-				"node_name": m["node_name"],
-			})
-		}
-		recoverySpec = map[string]any{"recoverable": false, "rollback_hint": "OpenWrt 安装完成后请核对服务、包记录与连接状态"}
-
+		preStateVersion = remoteAssistantVersion(targetIdentity, m)
+		recoverySpec = map[string]any{"recoverable": false, "rollback_hint": "请核对远端配置、连接及备份后再决定恢复方式"}
 	case "cloud.node.create":
 		if _, errObj := s.mcpRequireCredential(); errObj != nil {
 			errObj["code"] = "unauthenticated"
@@ -1736,7 +1673,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 	mgr.mu.Lock()
 	mgr.prune(now)
 	mgr.ops[op.OperationID] = op
-	mgr.mu.Unlock()
+	defer mgr.mu.Unlock()
 
 	// 组装仅预览响应：绝不返回 confirmation_nonce 或本机授权凭据。
 	out := cloneAnyMap(previewData)
@@ -1927,6 +1864,8 @@ func (s *Server) executeAuthorizedMCPWriteTool(resolved ActionResolution, args m
 		}
 		return map[string]any{"success": true, "data": data}, false
 
+	case "apply_network_tuning":
+		return s.mcpApplyNetworkTuning(execArgs)
 	case "run_upgrade":
 		comp, ch, err := upgradeToolArgs(execArgs)
 		if err != nil {
@@ -2171,7 +2110,7 @@ func (s *Server) verifyOperationReadback(op *AssistantOperation, execOut any, ex
 		return false, OpStatePartial, map[string]any{"verified": false, "verify_detail": outMap["verify_detail"]}
 
 	case "remote.deploy.node", "remote.gateway.set_dns", "remote.deploy.openwrt":
-		if outMap != nil && outMap["success"] == true {
+		if outMap != nil && outMap["success"] == true && outMap["verified"] == true {
 			return true, OpStateSucceeded, map[string]any{"verified": true, "target": outMap["target"], "node_id": outMap["node_id"]}
 		}
 		return false, OpStateUnknown, map[string]any{"verified": false}
@@ -2197,7 +2136,7 @@ func (s *Server) verifyOperationReadback(op *AssistantOperation, execOut any, ex
 		return true, OpStateSucceeded, map[string]any{"verified": true, "markdown_path": mdPath, "json_path": jsonPath}
 
 	default:
-		return true, OpStateSucceeded, map[string]any{"verified": true}
+		return false, OpStateUnknown, map[string]any{"verified": false}
 	}
 }
 
@@ -2319,6 +2258,7 @@ func (s *Server) confirmAssistantOperation(req trustedConfirmRequest, authTokenH
 	mgr := s.opManager()
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
+	now = s.now().UTC()
 	mgr.prune(now)
 
 	if _, replayed := mgr.usedUserEvents[req.UserEventID]; replayed {
@@ -2328,6 +2268,9 @@ func (s *Server) confirmAssistantOperation(req trustedConfirmRequest, authTokenH
 	op := mgr.ops[strings.TrimSpace(req.OperationID)]
 	if op == nil {
 		return map[string]any{"message": "操作不存在或已过期"}, http.StatusNotFound, "operation_not_found"
+	}
+	if op.confirmedBy != "" || op.nonceConsumed {
+		return map[string]any{"message": "该操作已确认，请勿重复提交"}, http.StatusConflict, "already_confirmed"
 	}
 	if op.State == OpStateExpired || !now.Before(op.ExpiresAt) {
 		op.State = OpStateExpired
@@ -2403,6 +2346,7 @@ func (s *Server) confirmAssistantOperation(req trustedConfirmRequest, authTokenH
 		return map[string]any{"message": "生成一次性确认凭据失败"}, http.StatusInternalServerError, "nonce_generation_failed"
 	}
 	nonceHex := hex.EncodeToString(rawNonce[:])
+	op.confirmedBy = authTokenHash
 	op.confirmationNonceHash = sha256.Sum256([]byte(nonceHex))
 
 	ttl := defaultConfirmTTL
@@ -2484,10 +2428,25 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 
 	op := mgr.ops[strings.TrimSpace(req.OperationID)]
 	if op == nil {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"message": "操作不存在或已过期"}, http.StatusNotFound, "operation_not_found"
 	}
 
+	if op.confirmedBy != "" && op.confirmedBy != authTokenHash {
+		defer mgr.mu.Unlock()
+		return map[string]any{"message": "授权已变更"}, http.StatusForbidden, "authorization_revoked"
+	}
+	if op.nonceConsumed {
+		if op.ActorID != req.ActorID || op.SessionID != req.SessionID || op.TargetIdentity != req.TargetDeviceID || req.NormalizedParamsDigest != op.NormalizedParamsDigest {
+			defer mgr.mu.Unlock()
+			return map[string]any{"message": "重放请求与原操作不一致"}, http.StatusConflict, "idempotency_conflict"
+		}
+		resolved, err := resolveMCPAction(op.ActionID, op.storedArgs)
+		if err != nil || s.checkActionAuthorizationLocked(ActionAuthContext{ActorID: op.ActorID, SessionID: op.SessionID, ActionID: op.ActionID, TargetDevice: op.TargetIdentity, Permission: resolved.Definition.RequiredPermission, Capability: resolved.Definition.RequiredCapability, RiskLevel: resolved.Definition.RiskLevel, Scope: resolved.Definition.Scope, AuthTokenHash: authTokenHash}, mgr) != nil {
+			defer mgr.mu.Unlock()
+			return map[string]any{"message": "授权已撤销"}, http.StatusForbidden, "authorization_revoked"
+		}
+	}
 	// 幂等重放检查：同一幂等键或已完成消费的操作直接返回已记录结果，绝不重复执行写入。
 	idemKey := strings.TrimSpace(req.IdempotencyKey)
 	if idemKey == "" {
@@ -2501,11 +2460,11 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 				existing.SessionID != req.SessionID ||
 				existing.TargetIdentity != req.TargetDeviceID ||
 				(req.NormalizedParamsDigest != "" && existing.NormalizedParamsDigest != req.NormalizedParamsDigest) {
-				mgr.mu.Unlock()
+				defer mgr.mu.Unlock()
 				return map[string]any{"operation_id": op.OperationID, "message": "幂等键与已有操作参数或目标冲突"}, http.StatusConflict, "idempotency_conflict"
 			}
 			if existing.State == OpStateRunning || existing.State == OpStateVerifying {
-				mgr.mu.Unlock()
+				defer mgr.mu.Unlock()
 				return map[string]any{
 					"operation_id": existing.OperationID,
 					"revision":     existing.Revision,
@@ -2515,7 +2474,7 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 			}
 			if existing.resultRecorded {
 				replay := buildExecuteResponse(existing, true)
-				mgr.mu.Unlock()
+				defer mgr.mu.Unlock()
 				return replay, http.StatusOK, ""
 			}
 		}
@@ -2524,57 +2483,57 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 	if op.nonceConsumed {
 		if op.resultRecorded && op.ActorID == req.ActorID && op.SessionID == req.SessionID && op.TargetIdentity == req.TargetDeviceID {
 			replay := buildExecuteResponse(op, true)
-			mgr.mu.Unlock()
+			defer mgr.mu.Unlock()
 			return replay, http.StatusOK, ""
 		}
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "revision": op.Revision, "state": string(op.State), "message": "确认凭据已被消费，禁止重复执行"}, http.StatusConflict, "confirmation_already_consumed"
 	}
 
-	if op.State == OpStateExpired || !now.Before(op.ExpiresAt) || op.confirmationExpiresAt.IsZero() || !now.Before(op.confirmationExpiresAt) {
+	if op.State == OpStateExpired || !now.Before(op.ExpiresAt) || (!op.confirmationExpiresAt.IsZero() && !now.Before(op.confirmationExpiresAt)) {
 		op.State = OpStateExpired
 		op.Revision++
 		op.UpdatedAt = now
 		op.confirmationNonceHash = [32]byte{}
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "revision": op.Revision, "state": string(op.State), "message": "确认已过期，请重新预览并确认"}, http.StatusGone, "operation_expired"
 	}
 
 	if op.State != OpStateAwaitingConfirmation {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "revision": op.Revision, "state": string(op.State), "message": "操作尚未完成可信确认或状态不允许执行"}, http.StatusConflict, "invalid_operation_state"
 	}
 
 	if strings.TrimSpace(req.ConfirmationNonce) == "" {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": "缺少一次性确认凭据"}, http.StatusForbidden, "confirmation_nonce_required"
 	}
 	gotNonceHash := sha256.Sum256([]byte(req.ConfirmationNonce))
 	if op.confirmationNonceHash == ([32]byte{}) || subtle.ConstantTimeCompare(gotNonceHash[:], op.confirmationNonceHash[:]) != 1 {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": "确认凭据无效或已失效"}, http.StatusForbidden, "invalid_confirmation_nonce"
 	}
 
 	if strings.TrimSpace(req.ActorID) == "" || req.ActorID != op.ActorID {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": "执行主体与确认主体不匹配"}, http.StatusForbidden, "actor_mismatch"
 	}
 	if strings.TrimSpace(req.SessionID) == "" || req.SessionID != op.SessionID {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": "执行会话与确认会话不匹配"}, http.StatusForbidden, "session_mismatch"
 	}
 	if strings.TrimSpace(req.TargetDeviceID) == "" || req.TargetDeviceID != op.TargetIdentity {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": "执行目标设备与确认目标设备不匹配"}, http.StatusForbidden, "target_device_mismatch"
 	}
-	if req.NormalizedParamsDigest != "" && req.NormalizedParamsDigest != op.NormalizedParamsDigest {
-		mgr.mu.Unlock()
+	if req.NormalizedParamsDigest != op.NormalizedParamsDigest {
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": "参数摘要与确认摘要不匹配"}, http.StatusConflict, "params_digest_mismatch"
 	}
 
 	resolved, resolveErr := resolveMCPAction(op.ActionID, op.storedArgs)
 	if resolveErr != nil {
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "message": resolveErr.Message}, http.StatusBadRequest, resolveErr.Code
 	}
 	if len(req.Arguments) > 0 {
@@ -2585,12 +2544,12 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 		}
 		chkResolved, chkErr := resolveMCPAction(op.ActionID, checkArgs)
 		if chkErr != nil {
-			mgr.mu.Unlock()
+			defer mgr.mu.Unlock()
 			return map[string]any{"operation_id": op.OperationID, "message": chkErr.Message}, http.StatusBadRequest, chkErr.Code
 		}
 		chkDigest, _ := computeNormalizedParamsDigest(chkResolved, checkArgs)
 		if chkDigest != op.NormalizedParamsDigest {
-			mgr.mu.Unlock()
+			defer mgr.mu.Unlock()
 			return map[string]any{"operation_id": op.OperationID, "message": "执行参数与已确认参数摘要不一致"}, http.StatusConflict, "params_digest_mismatch"
 		}
 	}
@@ -2612,7 +2571,7 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 		op.Revision++
 		op.UpdatedAt = now
 		op.confirmationNonceHash = [32]byte{}
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "revision": op.Revision, "state": string(op.State), "message": "执行前重新鉴权失败，授权已撤销"}, http.StatusForbidden, "authorization_revoked"
 	}
 
@@ -2624,7 +2583,7 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 		op.Revision++
 		op.UpdatedAt = now
 		op.confirmationNonceHash = [32]byte{}
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "revision": op.Revision, "state": string(op.State), "message": "目标设备身份已变化，已阻止写入"}, http.StatusConflict, "target_device_changed"
 	}
 
@@ -2636,10 +2595,18 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 		op.Revision++
 		op.UpdatedAt = now
 		op.confirmationNonceHash = [32]byte{}
-		mgr.mu.Unlock()
+		defer mgr.mu.Unlock()
 		return map[string]any{"operation_id": op.OperationID, "revision": op.Revision, "state": string(op.State), "message": "目标状态已变化，已阻止写入，请重新预览"}, http.StatusConflict, "state_version_changed"
 	}
 
+	now = s.now().UTC()
+	if !now.Before(op.confirmationExpiresAt) {
+		defer mgr.mu.Unlock()
+		op.State = OpStateExpired
+		op.Revision++
+		op.confirmationNonceHash = [32]byte{}
+		return map[string]any{"message": "确认已过期"}, http.StatusGone, "operation_expired"
+	}
 	// 原子消费一次性确认凭据并进入 running 态。
 	op.nonceConsumed = true
 	op.consumedAt = now
@@ -2833,4 +2800,32 @@ func (s *Server) getAssistantOperation(operationID, authTokenHash string) (map[s
 		"redacted_evidence":        op.RedactedEvidence,
 		"recovery_spec":            op.RecoverySpec,
 	}, http.StatusOK, ""
+}
+
+// Use the same read-only probe and projection at preview, confirmation and consumption.
+func (s *Server) remoteAssistantProbe(r ActionResolution, args netArgs) (netArgs, error) {
+	a := cloneAnyMap(args)
+	a["confirm"] = false
+	var out any
+	var bad bool
+	switch r.ActionID {
+	case "remote.deploy.node":
+		out, bad = s.mcpRemoteDeployNode(a)
+	case "remote.gateway.set_dns":
+		out, bad = s.mcpRemoteSetGatewayDNS(a)
+	case "remote.deploy.openwrt":
+		out, bad = s.mcpRemoteDeployOpenWrt(a)
+	}
+	m, ok := out.(netArgs)
+	if bad || !ok {
+		return nil, errors.New("远端只读预检失败")
+	}
+	return m, nil
+}
+func remoteAssistantVersion(target string, m netArgs) string {
+	snapshot := netArgs{"target": target}
+	for _, key := range []string{"preflight", "node_id", "node_name", "gateway_ip", "dns_ip", "channel", "pkg_mgr"} {
+		snapshot[key] = m[key]
+	}
+	return hashCanonicalJSON(snapshot)
 }
