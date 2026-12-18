@@ -200,3 +200,8 @@ checksums:
 	}
 	@test -s dist/checksums.txt || { echo "✗ checksums.txt 为空 —— 产物打包失败？"; exit 1; }
 	@echo "  checksums.txt: $$(wc -l < dist/checksums.txt | tr -d ' ') 个产物"
+
+# Signed v2.1 component artifact. The legacy dist target remains independent.
+.PHONY: package-v2
+package-v2:
+	VERSION="$(VERSION)" GUI_SOURCE="$(GUI_SOURCE)" GUI_DIST="$(GUI_DIST)" sh scripts/package-v2.sh mynet-agent
