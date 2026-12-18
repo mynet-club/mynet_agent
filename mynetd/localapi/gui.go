@@ -43,6 +43,10 @@ func (s *Server) handleGUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if serveManagedGUI(w, r, p) {
+		return
+	}
+
 	// Release packages carry the same-origin GUI alongside the native WebUI.
 	// Prefer the compiled copy so an older on-disk GUI cannot shadow an update.
 	if embedded, err := fs.Sub(webUIFS(), "gui"); err == nil {

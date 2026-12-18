@@ -62,14 +62,22 @@ case "$kind" in
                 tags=openwrt
             else
                 tags=embed
+                if [ "${PACKAGE_RESCUE_ONLY:-0}" = 1 ]; then
+                    [ "$os" = linux ] || { echo "独立救援构建当前仅支持 Linux" >&2; exit 1; }
+                    tags=embed,mynet_rescue
+                fi
                 gui_repo=${GUI_SOURCE:-../mynet_gui}
-                gui_commit=$(git -C "$gui_repo" rev-parse HEAD)
-                gui_dist=${GUI_DIST:-$gui_repo/dist/spa}
                 embed_dir=mynetd/localapi/webui/gui
                 if [ -e "$embed_dir" ]; then mv "$embed_dir" "$stage/gui.previous"; fi
-                sh scripts/prepare-gui.sh "$gui_dist" "$embed_dir"
-                go run -tags embed scripts/check-embedded-ui.go
-                set -- -gui-commit "$gui_commit"
+                if [ "$tags" != embed,mynet_rescue ]; then
+                    gui_commit=$(git -C "$gui_repo" rev-parse HEAD)
+                    gui_dist=${GUI_DIST:-$gui_repo/dist/spa}
+                    sh scripts/prepare-gui.sh "$gui_dist" "$embed_dir"
+                    go run -tags embed scripts/check-embedded-ui.go
+                    set -- -gui-commit "$gui_commit"
+                else
+                    set -- -rescue-only
+                fi
             fi
             mkdir -p "$payload/service"
             case "$os" in

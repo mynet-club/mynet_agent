@@ -28,6 +28,7 @@ func run(args []string, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var spec upgrade.PackageBuildSpecV2
 	var payload, out, channel, keyFile, sums, guiCommit string
+	var rescueOnly bool
 	fs.StringVar(&spec.Package, "package", "", "logical product ID")
 	fs.StringVar(&spec.Version, "version", "", "package version")
 	fs.StringVar(&spec.BuildID, "build-id", "", "unique build attempt identifier")
@@ -42,6 +43,7 @@ func run(args []string, stderr io.Writer) int {
 	fs.StringVar(&channel, "channel", "beta", "release channel")
 	fs.StringVar(&keyFile, "key-file", "", "path to Ed25519 signing key")
 	fs.StringVar(&sums, "gnb-checksums", "", "SHA256SUMS from the GNB build")
+	fs.BoolVar(&rescueOnly, "rescue-only", false, "Linux Agent with embedded rescue page but no embedded SPA")
 	fs.StringVar(&guiCommit, "gui-commit", "", "source commit of the embedded GUI")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -50,7 +52,7 @@ func run(args []string, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	if err := pack(spec, payload, out, channel, keyFile, sums, guiCommit); err != nil {
+	if err := pack(spec, payload, out, channel, keyFile, sums, guiCommit, rescueOnly); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -73,7 +75,7 @@ type candidate struct {
 	Install        upgrade.InstallDirectiveV2             `json:"install"`
 }
 
-func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums, guiCommit string) error {
+func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums, guiCommit string, rescueOnly bool) error {
 	out, err := filepath.Abs(out)
 	if err != nil {
 		return err
@@ -89,7 +91,7 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 	if !slices.Contains([]string{"stable", "beta", "dev"}, channel) || (channel == "stable" && len(version.Prerelease) != 0) {
 		return fmt.Errorf("channel %q does not accept version %q", channel, spec.Version)
 	}
-	if err := setContract(&spec, payload, sums, guiCommit); err != nil {
+	if err := setContract(&spec, payload, sums, guiCommit, rescueOnly); err != nil {
 		return err
 	}
 	key, err := upgrade.LoadKeyFile(keyFile)
@@ -154,7 +156,7 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 	return os.Rename(tmp, out)
 }
 
-func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit string) error {
+func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit string, rescueOnly bool) error {
 	spec.Provides = make(map[string]upgrade.ProvidedInterfaceV2)
 	spec.Requires = make(map[string]map[string]any)
 	spec.Install = upgrade.InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{}}
@@ -178,7 +180,10 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit stri
 		require("gnb", "gnb_proto", ">=1.6.0,<2.0.0", "p2_proxy")
 		require("utc-client", "utc_proto", ">=2.0.0,<3.0.0")
 		spec.Requires["utc-client"]["optional"] = true
-		if spec.Target.OS != "openwrt" {
+		if rescueOnly && spec.Target.OS != "linux" {
+			return fmt.Errorf("rescue-only agent builds require Linux")
+		}
+		if spec.Target.OS != "openwrt" && !rescueOnly {
 			if guiCommit == "" {
 				return fmt.Errorf("embedded builds require the GUI source commit")
 			}
@@ -216,7 +221,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit stri
 			return err
 		}
 		if spec.Package == "mynet-agent" || spec.Package == "mynet-updater" {
-			if err := verifyAgentBuild(path, name, *spec); err != nil {
+			if err := verifyAgentBuild(path, name, *spec, rescueOnly); err != nil {
 				return err
 			}
 		} else if spec.Target.OS == "linux" || spec.Target.OS == "openwrt" {
@@ -239,7 +244,7 @@ func requireRegular(path string) error {
 	return nil
 }
 
-func verifyAgentBuild(path, name string, spec upgrade.PackageBuildSpecV2) error {
+func verifyAgentBuild(path, name string, spec upgrade.PackageBuildSpecV2, rescueOnly bool) error {
 	info, err := buildinfo.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
@@ -263,7 +268,8 @@ func verifyAgentBuild(path, name string, spec upgrade.PackageBuildSpecV2) error 
 		(settings["vcs.revision"] != "" && settings["vcs.revision"] != spec.GitCommit) ||
 		!slices.Contains(strings.Fields(settings["-ldflags"]), "github.com/mynet-club/mynet_agent/shared/utils.BuildStamp="+spec.BuildID+"@"+spec.GitCommit) ||
 		!slices.Contains(strings.Fields(settings["-ldflags"]), "github.com/mynet-club/mynet_agent/shared/utils.AppVersion="+spec.Version) ||
-		(tag != "" && !slices.Contains(strings.Split(settings["-tags"], ","), tag)) {
+		(tag != "" && !slices.Contains(strings.Split(settings["-tags"], ","), tag)) ||
+		(name != "mynet-updater" && rescueOnly != slices.Contains(strings.Split(settings["-tags"], ","), "mynet_rescue")) {
 		return fmt.Errorf("%s does not belong to build %s for %s/%s", name, spec.BuildID, spec.Target.OS, spec.Target.Arch)
 	}
 	return nil

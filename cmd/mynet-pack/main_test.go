@@ -35,7 +35,7 @@ func TestPackCandidateAndArchiveSignature(t *testing.T) {
 	}
 	spec := upgrade.PackageBuildSpecV2{Package: "utc-client", Version: "2.0.0", BuildID: "test-build", GitCommit: strings.Repeat("a", 40),
 		Target: upgrade.PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}}
-	if err := pack(spec, payload, out, "beta", key, "", ""); err != nil {
+	if err := pack(spec, payload, out, "beta", key, "", "", false); err != nil {
 		t.Fatal(err)
 	}
 	read := func(name string) []byte {
@@ -63,7 +63,7 @@ func TestPackCandidateAndArchiveSignature(t *testing.T) {
 		got.URL != "/d/utc-client/builds/test-build/pkg.tgz" || got.UnpackedSize <= int64(len(manifest)) {
 		t.Fatal(got)
 	}
-	if err := pack(spec, payload, out, "beta", key, "", ""); err == nil {
+	if err := pack(spec, payload, out, "beta", key, "", "", false); err == nil {
 		t.Fatal("existing artifact directory was accepted")
 	}
 }
