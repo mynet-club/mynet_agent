@@ -255,8 +255,8 @@ func verifyAgentBuild(path, name string, spec upgrade.PackageBuildSpecV2) error 
 	}
 	if info.Path != "github.com/mynet-club/mynet_agent/cmd/"+name ||
 		settings["GOOS"] != targetOS || settings["GOARCH"] != targetArch ||
-		settings["vcs.revision"] != spec.GitCommit || settings["vcs.modified"] != "false" ||
-		!slices.Contains(strings.Fields(settings["-ldflags"]), "github.com/mynet-club/mynet_agent/shared/utils.BuildStamp="+spec.BuildID) ||
+		(settings["vcs.revision"] != "" && settings["vcs.revision"] != spec.GitCommit) ||
+		!slices.Contains(strings.Fields(settings["-ldflags"]), "github.com/mynet-club/mynet_agent/shared/utils.BuildStamp="+spec.BuildID+"@"+spec.GitCommit) ||
 		!slices.Contains(strings.Fields(settings["-ldflags"]), "github.com/mynet-club/mynet_agent/shared/utils.AppVersion="+spec.Version) ||
 		(tag != "" && !slices.Contains(strings.Split(settings["-tags"], ","), tag)) {
 		return fmt.Errorf("%s does not belong to build %s for %s/%s", name, spec.BuildID, spec.Target.OS, spec.Target.Arch)

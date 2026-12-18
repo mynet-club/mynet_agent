@@ -35,6 +35,14 @@ version=${VERSION#v}
 attempt=$(openssl rand -hex 8)
 build_id="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$os-$arch-$attempt"
 commit=$(git rev-parse HEAD)
+check_source() {
+    [ "$(git rev-parse HEAD)" = "$commit" ] &&
+        [ -z "$(git status --porcelain --untracked-files=no)" ] || {
+        echo "源码提交有变化或包含未提交改动，无法签署该构建" >&2
+        exit 1
+    }
+}
+
 payload="$stage/payload"
 mkdir -p "$payload/bin"
 ext=
@@ -44,6 +52,7 @@ set -- # product-specific packer options
 case "$kind" in
     mynet-agent|mynet-updater)
         [ "$repo" = "$tool_root" ] || { echo "请从 mynet_agent 仓库运行" >&2; exit 1; }
+        check_source
         goos=$os goarch=$arch tags=
         [ "$arch" != mipsel ] || goarch=mipsle
         [ "$os" != openwrt ] || goos=linux
@@ -73,9 +82,10 @@ case "$kind" in
         module=github.com/mynet-club/mynet_agent
         for name in $programs; do
             GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -buildvcs=true -tags "$tags" \
-                -ldflags "-s -w -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.BuildStamp=$build_id -X $module/mynet.Version=$version -X main.version=$version" \
+                -ldflags "-s -w -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
                 -o "$payload/bin/$name$ext" "./cmd/$name"
         done
+        check_source
         ;;
     gnb)
         [ -f scripts/gnb-dist.sh ] || { echo "请从 mynet_gnb 仓库运行" >&2; exit 1; }
@@ -106,18 +116,16 @@ case "$kind" in
         [ "$os" = "$native_os" ] && [ "$arch" = "$native_arch" ] || {
             echo "UTC 客户端小包需要匹配的本机构建机" >&2; exit 1;
         }
-        [ -z "$(git status --porcelain --untracked-files=no)" ] || {
-            echo "UTC 源码有未提交改动，无法绑定源码提交" >&2; exit 1;
-        }
+        check_source
         make OBJ_DIR="$stage/obj" LIB_DIR="$stage/lib" BIN_DIR="$payload/bin" \
             "$payload/bin/utcd" "$payload/bin/utc-edge"
+        check_source
         ;;
     mynet-gui)
         [ -f dev-tools/build-embed.mjs ] || { echo "请从 mynet_gui 仓库运行" >&2; exit 1; }
-        [ -z "$(git status --porcelain --untracked-files=no)" ] || {
-            echo "GUI 源码有未提交改动，无法绑定源码提交" >&2; exit 1;
-        }
+        check_source
         npm run build:embed
+        check_source
         sh "$tool_root/scripts/prepare-gui.sh" dist/spa "$payload/gui"
         ;;
     *) echo "未知分包：$kind" >&2; exit 1 ;;
