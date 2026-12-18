@@ -90,7 +90,7 @@ case "$kind" in
         module=github.com/mynet-club/mynet_agent
         for name in $programs; do
             GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -buildvcs=true -tags "$tags" \
-                -ldflags "-s -w -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
+                -ldflags "-s -w -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.GnbBaseline=${GNB_BASELINE:-dev} -X $module/shared/utils.GnbPatchStack=${GNB_PATCHES:-dev} -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
                 -o "$payload/bin/$name$ext" "./cmd/$name"
         done
         check_source
