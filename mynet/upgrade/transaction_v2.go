@@ -271,7 +271,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 }
 func randomID() []byte { b := make([]byte, 12); rand.Read(b); return b }
 func (e ExecutorV2) finalize(tx TransactionV2) error {
-	if tx.Old == "" {
+	if tx.Old == "" || tx.Old == tx.Next {
 		return nil
 	}
 	path := filepath.Join(e.Root, "previous")

@@ -125,7 +125,16 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 			}
 			return tx, fmt.Errorf("installer is older than installed packages (%v); downgrade blocked", preservedNewer)
 		}
-		return tx, errors.New("no changes")
+		// A new native package revision can carry the identical signed bundle.
+		if err = e.validate(old); err != nil {
+			return tx, err
+		}
+		tx.Next = old.ID
+		if err = e.saveNativeReceipt(old, opts); err != nil {
+			return tx, err
+		}
+		err = e.record(&tx, "COMMITTED")
+		return tx, err
 	}
 
 	if err = e.validate(next); err != nil {
@@ -158,6 +167,16 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 	if err = e.Runtime.StartAndCheck(next, tx.Services); err != nil {
 		return tx, err
 	}
+	if err = e.saveNativeReceipt(next, opts); err != nil {
+		return tx, err
+	}
+	if err = e.record(&tx, "COMMITTED"); err != nil {
+		return tx, err
+	}
+	return tx, e.finalize(tx)
+}
+
+func (e ExecutorV2) saveNativeReceipt(next GenerationV2, opts NativeApplyOptionsV2) error {
 	edition := opts.Edition
 	if edition == "" {
 		edition = inferEditionFromPackages(next.Packages)
@@ -170,7 +189,7 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 	if owner == "" {
 		owner = "native-installer"
 	}
-	_ = SaveInstallReceiptV2(e.Root, InstallReceiptV2{
+	return SaveInstallReceiptV2(e.Root, InstallReceiptV2{
 		Schema:        2,
 		Edition:       edition,
 		InstallMode:   installMode,
@@ -180,8 +199,4 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 		NativeVersion: opts.NativeVersion,
 		UpdatedAt:     time.Now().UTC(),
 	})
-	if err = e.record(&tx, "COMMITTED"); err != nil {
-		return tx, err
-	}
-	return tx, e.finalize(tx)
 }

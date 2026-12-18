@@ -301,4 +301,16 @@ func TestOpenWrtNativeApplyOwnershipAndGenerationV2(t *testing.T) {
 	if err != nil || rec2.Owner != OpenWrtOwnerApk || rec2.NativeVersion != "0.5.0-rc.15" {
 		t.Fatalf("unexpected apk receipt: %+v err=%v", rec2, err)
 	}
+	repeat, err := e.ApplyNativeBundle(v2Files, "owrt-apk-repack", NativeApplyOptionsV2{
+		Owner: OpenWrtOwnerApk, InstallMode: "openwrt", NativeVersion: "0.5.0-rc.15",
+	})
+	if err != nil || repeat.Phase != "COMMITTED" || repeat.Next != tx2.Next {
+		t.Fatalf("identical repack: %+v, %v", repeat, err)
+	}
+	if _, err := e.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if prev, err := os.ReadFile(filepath.Join(root, "previous")); err != nil || string(prev) != tx1.Next {
+		t.Fatalf("lost previous generation: %s %v", prev, err)
+	}
 }
