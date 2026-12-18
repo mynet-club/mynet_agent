@@ -203,6 +203,32 @@ func stageExtraPackageAssetsV2(root, genID, pkgName, releaseDir string) error {
 	return linkOrCopyFileV2(wintunSrc, filepath.Join(genBinDir, "wintun.dll"))
 }
 
+// syncActiveLinkV2 maintains an NTFS directory junction <root>\current ->
+// <root>\generations\<genID> so Windows SCM can launch <root>\current\bin\mynetd.exe
+// directly as a native Windows service executable and follow active/rollback
+// generation transitions without mixing binaries or DLLs across generations.
+func syncActiveLinkV2(root, genID string) error {
+	linkPath := filepath.Join(root, "current")
+	if _, err := os.Lstat(linkPath); err == nil {
+		if err := os.Remove(linkPath); err != nil {
+			return fmt.Errorf("remove previous current junction: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if genID == "" {
+		return nil
+	}
+	target := filepath.Join(root, "generations", genID)
+	if err := os.MkdirAll(filepath.Join(target, "bin"), 0755); err != nil {
+		return err
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", linkPath, target).CombinedOutput(); err != nil {
+		return fmt.Errorf("create Windows current junction (%s -> %s): %w (%s)", linkPath, target, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func queueServiceUpgradePlatformV2(_ context.Context, executable, _ string, req ExecuteRequestV2, args []string) (map[string]string, error) {
 	sum := sha256.Sum256([]byte(req.Key))
 	unit := fmt.Sprintf("mynet-update-%x", sum[:12])

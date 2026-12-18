@@ -112,4 +112,24 @@ func TestNativeBundlePreservesNewerCompatiblePackageAndBlocksDowngrade(t *testin
 	if afterBlocked.Packages["mynet-agent"].Version != "0.5.1" || afterBlocked.Packages["gnb"].Version != "1.7.0" {
 		t.Fatalf("blocked downgrade altered active generation: %+v", afterBlocked.Packages)
 	}
+	// Verify <root>/current link tracks the active generation and switches back on rollback.
+	curTarget, err := os.Readlink(filepath.Join(root, "current"))
+	if err != nil {
+		t.Fatalf("expected current symlink after ApplyNativeBundle: %v", err)
+	}
+	if curTarget != filepath.Join("generations", gen.ID) {
+		t.Fatalf("current symlink=%q want %q", curTarget, filepath.Join("generations", gen.ID))
+	}
+	rbTx, err := e.Rollback(gen.ID, "native-rb-1")
+	if err != nil || rbTx.Phase != "COMMITTED" {
+		t.Fatalf("rollback failed: tx=%+v err=%v", rbTx, err)
+	}
+	rbGen, err := LoadGenerationV2(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbTarget, err := os.Readlink(filepath.Join(root, "current"))
+	if err != nil || rbTarget != filepath.Join("generations", rbGen.ID) {
+		t.Fatalf("current symlink after rollback=%q err=%v want %q", rbTarget, err, filepath.Join("generations", rbGen.ID))
+	}
 }

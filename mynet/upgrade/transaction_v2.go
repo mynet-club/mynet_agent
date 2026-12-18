@@ -246,6 +246,9 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	if err = putAtomicV2(filepath.Join(e.Root, "active"), []byte(next.ID), 0644); err != nil {
 		return tx, err
 	}
+	if err = syncActiveLinkV2(e.Root, next.ID); err != nil {
+		return tx, err
+	}
 	if err = e.record(&tx, "ACTIVATED"); err != nil {
 		return tx, err
 	}
@@ -306,6 +309,9 @@ func (e ExecutorV2) restore(tx *TransactionV2) error {
 		if err := os.Remove(active); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if err := syncActiveLinkV2(e.Root, ""); err != nil {
+			return err
+		}
 		if err := e.restoreLegacyMigration(tx); err != nil {
 			return err
 		}
@@ -321,6 +327,9 @@ func (e ExecutorV2) restore(tx *TransactionV2) error {
 			return err
 		}
 		if err = putAtomicV2(active, []byte(old.ID), 0644); err != nil {
+			return err
+		}
+		if err = syncActiveLinkV2(e.Root, old.ID); err != nil {
 			return err
 		}
 		if err = e.Runtime.StartAndCheck(old, tx.Services); err != nil {

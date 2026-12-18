@@ -150,6 +150,30 @@ func stageExtraPackageAssetsV2(root, genID, pkgName, releaseDir string) error {
 	return nil
 }
 
+// syncActiveLinkV2 atomically points <root>/current -> generations/<genID>
+// (or removes <root>/current when genID is empty) so native service managers
+// and external callers have a stable, active-generation directory path.
+func syncActiveLinkV2(root, genID string) error {
+	linkPath := filepath.Join(root, "current")
+	if genID == "" {
+		if err := os.Remove(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	target := filepath.Join("generations", genID)
+	tmpLink := filepath.Join(root, fmt.Sprintf(".current-tmp-%d", time.Now().UnixNano()))
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(target, tmpLink); err != nil {
+		return fmt.Errorf("create current symlink: %w", err)
+	}
+	if err := os.Rename(tmpLink, linkPath); err != nil {
+		_ = os.Remove(tmpLink)
+		return fmt.Errorf("swap current symlink: %w", err)
+	}
+	return nil
+}
+
 func queueServiceUpgradePlatformV2(ctx context.Context, executable, action string, req ExecuteRequestV2, args []string) (map[string]string, error) {
 	sum := sha256.Sum256([]byte(req.Key))
 	unit := fmt.Sprintf("mynet-update-%x", sum[:12])
