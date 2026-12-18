@@ -17,6 +17,7 @@ import (
 )
 
 type updateCLIOptions struct {
+	plan          bool
 	dryRun        bool
 	checkOnly     bool
 	silent        bool
@@ -28,9 +29,12 @@ type updateCLIOptions struct {
 
 func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 	opts := updateCLIOptions{component: "mynet"}
+	explicitComponent := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch a {
+		case "--plan":
+			opts.plan = true
 		case "--dry-run":
 			opts.dryRun = true
 		case "--check":
@@ -48,6 +52,7 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 			i++
 			opts.channel = strings.ToLower(strings.TrimSpace(args[i]))
 		case "--component":
+			explicitComponent = true
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--component 缺少参数（agent|mynet|gnb|utc|tray|tips_kb|all|align）")
 			}
@@ -57,6 +62,7 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 			if strings.HasPrefix(a, "--channel=") {
 				opts.channel = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--channel=")))
 			} else if strings.HasPrefix(a, "--component=") {
+				explicitComponent = true
 				opts.component = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--component=")))
 			} else {
 				return opts, fmt.Errorf("未知参数: %s", a)
@@ -71,6 +77,22 @@ func parseUpdateArgs(args []string) (updateCLIOptions, error) {
 	}
 	if opts.component == "agent" {
 		opts.component = "mynet"
+	}
+	if opts.plan {
+		if opts.rollback || opts.allowUnsigned || opts.silent || opts.dryRun || opts.checkOnly {
+			return opts, fmt.Errorf("--plan 只接受 --channel 和 --component")
+		}
+		if !explicitComponent || opts.component == "all" {
+			opts.component = ""
+			return opts, nil
+		}
+		if product, ok := map[string]string{"mynet": "mynet-agent", "utc": "utc-client", "tray": "mynet-tray"}[opts.component]; ok {
+			opts.component = product
+		}
+		if !upgrade.LogicalPackagesV2[opts.component] {
+			return opts, fmt.Errorf("非法 --plan --component %q", opts.component)
+		}
+		return opts, nil
 	}
 	switch opts.component {
 	case "mynet", "gnb", "utc", "tray", "tips_kb", "all", "align":
@@ -104,6 +126,9 @@ func resolveUpdateComponents(spec string) []upgrade.Component {
 // 安全流程：拉索引 → 渠道/熔断/黑名单/防降级/灰度筛选 → 下载 → 磁盘空间预检 →
 // sha256 校验 → Ed25519 离线验签 → 解包 → 写看门狗回滚快照 → 备份 → 原子替换 → 冷探针自检 → 失败回滚。
 func cmdUpdate(args []string) int {
+	if code, handled := tryUpdateV2(args); handled {
+		return code
+	}
 	if len(args) > 0 && args[0] == "--guarded" {
 		if runtime.GOOS != "linux" {
 			return 2
@@ -133,14 +158,34 @@ func cmdUpdate(args []string) int {
 	}
 	opts, err := parseUpdateArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "用法: mynet update --status | --rollback | [--dry-run] [--check] [--silent] [--channel stable|beta|dev] [--component agent|mynet|gnb|utc|all] [--allow-unsigned]\n(%v)\n", err)
+		fmt.Fprintf(os.Stderr, "用法: mynet update --plan | --status | --rollback | [--dry-run] [--check] [--silent] [--channel stable|beta|dev] [--component agent|mynet|gnb|utc|all] [--allow-unsigned]\n(%v)\n", err)
 		return 2
+	}
+
+	if opts.plan {
+		plan, err := BuildUpgradePlanV2(upgrade.PlanRequestV2{Channel: opts.channel, Package: opts.component})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(plan); err != nil {
+			return 1
+		}
+		return 0
 	}
 
 	stateDir := utils.StateDir()
 	confDir := utils.ConfDir()
 
 	if opts.rollback || (!opts.dryRun && !opts.checkOnly) {
+		generation, err := upgrade.LoadGenerationV2(upgrade.InstallRootV2())
+		if err != nil || generation.ID != "" {
+			if opts.silent && err == nil {
+				return 0
+			}
+			fmt.Fprintln(os.Stderr, "托管安装请先使用 mynet update --plan，再执行确认后的计划")
+			return 1
+		}
 		unlock, e := upgrade.LockUpdates(stateDir)
 		if e != nil {
 			fmt.Fprintln(os.Stderr, "update busy:", e)

@@ -189,6 +189,10 @@ func runAgent(ctx context.Context) {
 	api.UpgradeConfigure = upgradeMgr.Configure
 	api.UpgradeRun = upgradeMgr.RunNow
 	api.UpgradeClientHello = upgradeMgr.RecordClientHello
+	api.UpgradePlan = upgradeMgr.Plan
+	api.UpgradeOperatorToken = strings.TrimSpace(os.Getenv("MYNET_UPGRADE_OPERATOR_TOKEN"))
+	api.UpgradeExecuteV2 = upgradeMgr.ExecuteV2
+	api.UpgradeStatusV2 = upgradeMgr.StatusV2
 
 	// 托盘「退出应用」：停隧道 + 注销并退出 mynetd（2026-10-28 用户裁定）。
 	api.DaemonQuit = newDaemonQuit(func() {

@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/mynet-club/mynet_agent/shared/upgradeprotocol"
 	"net"
 	"net/http"
 	"strings"
@@ -104,11 +105,15 @@ type Server struct {
 	RemoteMonitorGet func() bool
 	RemoteMonitorSet func(enabled bool) error
 	// UpgradeStatus / UpgradeCheck / UpgradeConfigure / UpgradeRun / UpgradeClientHello 静默安全升级状态、巡检、策略配置、执行与客户端版本握手（组合根注入）。
-	UpgradeStatus      func() UpgradeStatusResponse
-	UpgradeCheck       func() (UpgradeStatusResponse, error)
-	UpgradeConfigure   func(patch UpgradeConfigPatch) (UpgradeStatusResponse, error)
-	UpgradeRun         func(channel, component string) (UpgradeStatusResponse, error)
-	UpgradeClientHello func(req UpgradeClientHelloRequest) (UpgradeStatusResponse, error)
+	UpgradeOperatorToken string
+	UpgradeExecuteV2     func(ctx context.Context, action string, req upgradeprotocol.ExecuteRequest) (any, error)
+	UpgradeStatusV2      func(ctx context.Context) (any, bool, error)
+	UpgradePlan          func(channel, product string) (any, error)
+	UpgradeStatus        func() UpgradeStatusResponse
+	UpgradeCheck         func() (UpgradeStatusResponse, error)
+	UpgradeConfigure     func(patch UpgradeConfigPatch) (UpgradeStatusResponse, error)
+	UpgradeRun           func(channel, component string) (UpgradeStatusResponse, error)
+	UpgradeClientHello   func(req UpgradeClientHelloRequest) (UpgradeStatusResponse, error)
 	// AIProxyTransport 可注入的 HTTP Transport（供 /api/v1/ai/proxy 单元测试使用）。
 	AIProxyTransport http.RoundTripper
 	// limiter 本地限流器（保护 /mcp 与 /api/v1/ai/proxy 防暴力访问与死循环）。

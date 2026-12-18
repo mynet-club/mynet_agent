@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"encoding/json"
+	"github.com/mynet-club/mynet_agent/shared/upgradeprotocol"
 	"net/http"
 )
 
@@ -80,11 +81,14 @@ type UpgradeConfigPatch struct {
 
 // UpgradeRunRequest /api/v1/upgrade/run 写请求。
 type UpgradeRunRequest struct {
+	upgradeprotocol.ExecuteRequest
 	Channel   string `json:"channel,omitempty"`
 	Component string `json:"component,omitempty"`
 }
 
 func (s *Server) registerUpgradeRoutes() {
+	s.mux.HandleFunc("/api/v1/upgrade/plan", getOnly(s.handleUpgradePlan))
+	s.mux.HandleFunc("/api/v1/upgrade/rollback", s.withConfigMutation(s.handleUpgradeRollbackV2))
 	s.mux.HandleFunc("/api/v1/upgrade/status", getOnly(s.handleUpgradeStatus))
 	s.mux.HandleFunc("/api/v1/upgrade/check", s.withConfigMutation(s.handleUpgradeCheck))
 	s.mux.HandleFunc("/api/v1/upgrade/config", s.withConfigMutation(s.handleUpgradeConfig))
@@ -115,6 +119,13 @@ func (s *Server) handleUpgradeClientHello(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleUpgradeStatus(w http.ResponseWriter, r *http.Request) {
+	if s.UpgradeStatusV2 != nil {
+		result, enabled, err := s.UpgradeStatusV2(r.Context())
+		if enabled || err != nil {
+			writeUpdaterResponse(w, result, err)
+			return
+		}
+	}
 	if s.UpgradeStatus == nil {
 		writeJSON(w, http.StatusNotImplemented, map[string]any{
 			"success": false,
@@ -186,16 +197,21 @@ func (s *Server) handleUpgradeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "method not allowed"})
 		return
 	}
-	if s.UpgradeRun == nil {
-		writeJSON(w, http.StatusNotImplemented, map[string]any{"success": false, "error": "upgrade runner not configured"})
-		return
-	}
 	var req UpgradeRunRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json: " + err.Error()})
 			return
 		}
+	}
+	if req.PlanID != "" || req.Key != "" || req.Generation != "" || req.Package != "" || req.Confirmed {
+		req.ExecuteRequest.Channel = req.Channel
+		s.executeUpgradeV2(w, r, "run", req.ExecuteRequest)
+		return
+	}
+	if s.UpgradeRun == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"success": false, "error": "upgrade runner not configured"})
+		return
 	}
 	res, err := s.UpgradeRun(req.Channel, req.Component)
 	if err != nil {
