@@ -46,7 +46,7 @@ func NewRuntimeV2(root string, tunReady func() bool) RuntimeV2 {
 
 func NewRuntimeV2WithOptions(opts RuntimeOptionsV2) RuntimeV2 {
 	if opts.ManagedRoot == "" {
-		opts.ManagedRoot = "/opt/mynet"
+		opts.ManagedRoot = defaultManagedRootV2()
 	}
 	if opts.Control == nil {
 		opts.Control = controlV2
@@ -82,17 +82,17 @@ var programsV2 = map[string][]string{
 var unitsV2 = []string{"mynetd", "mynet_gnb", "utcd", "utc-edge"}
 var unitPackagesV2 = []string{"mynet-agent", "gnb", "utc-client", "utc-client"}
 
-func controlV2(action, unit string) error {
-	if !slices.Contains(unitsV2, unit) {
-		return errors.New("unknown service")
+func supportedRuntimePlatformV2() bool {
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows":
+		return true
+	default:
+		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, "/usr/bin/systemctl", action, unit+".service").Run()
 }
 
 func (r systemRuntime) Running(names []string) ([]string, error) {
-	if !r.opts.AllowNonLinux && runtime.GOOS != "linux" {
+	if !r.opts.AllowNonLinux && !supportedRuntimePlatformV2() {
 		return nil, nil
 	}
 	if r.opts.Root != r.opts.ManagedRoot {
@@ -169,7 +169,6 @@ func (r systemRuntime) StartAndCheck(g GenerationV2, names []string) error {
 				ready = r.checkAgentHealthy(g)
 			}
 			if ready && name == "mynet_gnb" {
-				// Replay local routes once after GNB is active, then check local TUN readiness.
 				if !routesReplayed && r.opts.PostStartGNB != nil {
 					if err := r.opts.PostStartGNB(); err == nil {
 						routesReplayed = true
@@ -219,26 +218,28 @@ func (r systemRuntime) checkAgentHealthy(g GenerationV2) bool {
 }
 
 func (r systemRuntime) Preflight(g GenerationV2, changed []string) error {
-	if !r.opts.AllowNonLinux && runtime.GOOS != "linux" {
+	if !r.opts.AllowNonLinux && !supportedRuntimePlatformV2() {
 		return errors.New("native updater integration required for this platform")
 	}
 	for _, p := range []string{"mynet-agent", "gnb", "mynet-updater"} {
 		if _, ok := g.Packages[p]; !ok {
-			return fmt.Errorf("missing CLI component %s", p)
+			return fmt.Errorf("missing core component %s", p)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(r.opts.Root, "active")); err == nil && slices.Contains(changed, "mynet-updater") {
 		return errors.New("updater replacement requires bootstrap installer")
 	}
 	for name, rel := range g.Packages {
-		if _, ok := programsV2[name]; !ok && name != "mynet-gui" {
-			return fmt.Errorf("unsupported Linux package %s", name)
+		if _, ok := programsV2[name]; !ok && name != "mynet-gui" && name != "mynet-desktop" && name != "mynet-tray" {
+			return fmt.Errorf("unsupported package %s", name)
 		}
+		releaseDir := ReleaseDirV2(r.opts.Root, name, rel.BuildID)
 		for _, prog := range programsV2[name] {
-			src := filepath.Join(ReleaseDirV2(r.opts.Root, name, rel.BuildID), "bin", prog)
+			exeName := platformExecutableNameV2(prog)
+			src := filepath.Join(releaseDir, "bin", exeName)
 			info, err := os.Stat(src)
-			if err != nil || info.Mode().Perm()&0111 == 0 {
-				return fmt.Errorf("missing executable %s", prog)
+			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0) {
+				return fmt.Errorf("missing executable %s", exeName)
 			}
 			if slices.Contains(changed, name) && !r.opts.SkipExecProbe {
 				flag := map[string]string{
@@ -257,43 +258,12 @@ func (r systemRuntime) Preflight(g GenerationV2, changed []string) error {
 					}
 				}
 			}
-			bin := filepath.Join(r.opts.Root, "generations", g.ID, "bin")
-			if err = os.MkdirAll(bin, 0755); err != nil {
+			if err = installEntryV2(r.opts.Root, g.ID, prog, src); err != nil {
 				return err
 			}
-			link := filepath.Join(bin, prog)
-			if old, err := os.Readlink(link); err != nil || old != src {
-				_ = os.Remove(link)
-				if err = os.Symlink(src, link); err != nil {
-					return err
-				}
-			}
-			entry := filepath.Join(r.opts.Root, "bin", prog)
-			if prog == "mynet-updater" {
-				if _, err = os.Stat(entry); errors.Is(err, os.ErrNotExist) {
-					data, err := os.ReadFile(src)
-					if err != nil {
-						return err
-					}
-					if err = putAtomicV2(entry, data, 0755); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			// All launchers resolve exactly one active pointer, including after rollback.
-			script := "#!/bin/sh\nset -eu\nexport MYNET_INSTALL_ROOT='" + strings.ReplaceAll(r.opts.Root, "'", "'\\''") + "'\ngen=$(cat \"$MYNET_INSTALL_ROOT/active\")\nbin=\"$MYNET_INSTALL_ROOT/generations/$gen/bin\"\nexport MYNET_PREFIX=\"$MYNET_INSTALL_ROOT\" MYNET_BIN=\"$MYNET_INSTALL_ROOT/bin/mynet\"\nexport PATH=\"$bin:$PATH\"\nexec \"$bin/" + prog + "\" \"$@\"\n"
-			existing, err := os.ReadFile(entry)
-			if err == nil && string(existing) != script {
-				return fmt.Errorf("legacy executable requires migration: %s", entry)
-			}
-			if errors.Is(err, os.ErrNotExist) {
-				if err = putAtomicV2(entry, []byte(script), 0755); err != nil {
-					return err
-				}
-			} else if err != nil {
-				return err
-			}
+		}
+		if err := stageExtraPackageAssetsV2(r.opts.Root, g.ID, name, releaseDir); err != nil {
+			return err
 		}
 	}
 	return nil

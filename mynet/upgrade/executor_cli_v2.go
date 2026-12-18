@@ -2,11 +2,9 @@ package upgrade
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -78,7 +76,7 @@ func InstallFromFileV2(ctx context.Context, path string) (json.RawMessage, error
 func runUpdaterV2(ctx context.Context, args []string) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	executable := filepath.Join(InstallRootV2(), "bin", "mynet-updater")
+	executable := filepath.Join(InstallRootV2(), "bin", platformExecutableNameV2("mynet-updater"))
 	cmd := exec.CommandContext(ctx, executable, args...)
 	raw, err := cmd.Output()
 	if json.Valid(raw) {
@@ -90,27 +88,13 @@ func runUpdaterV2(ctx context.Context, args []string) (json.RawMessage, error) {
 	return nil, fmt.Errorf("updater returned no JSON result")
 }
 
-// QueueServiceUpgradeV2 puts the worker outside mynetd's service cgroup so
+// QueueServiceUpgradeV2 puts the worker outside mynetd's service supervisor so
 // restarting the daemon does not terminate its updater.
 func QueueServiceUpgradeV2(ctx context.Context, action string, req ExecuteRequestV2) (map[string]string, error) {
 	args, err := updaterArgsV2(action, req)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(req.Key))
-	unit := fmt.Sprintf("mynet-update-%x", sum[:12])
-	argv := []string{"--quiet", "--collect", "--no-block", "--unit=" + unit}
-	for _, key := range []string{"MYNET_HOME", "MYNET_APPS_INDEX", "MYNET_INSTALL_ROOT"} {
-		if v := os.Getenv(key); v != "" {
-			argv = append(argv, "--setenv="+key+"="+v)
-		}
-	}
-	argv = append(argv, filepath.Join(InstallRootV2(), "bin", "mynet-updater"))
-	argv = append(argv, args...)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err = exec.CommandContext(ctx, "/usr/bin/systemd-run", argv...).Run(); err != nil {
-		return nil, err
-	}
-	return map[string]string{"phase": "QUEUED", "unit": unit}, nil
+	executable := filepath.Join(InstallRootV2(), "bin", platformExecutableNameV2("mynet-updater"))
+	return queueServiceUpgradePlatformV2(ctx, executable, action, req, args)
 }

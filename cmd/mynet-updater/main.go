@@ -112,6 +112,24 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 			return tx, err
 		}
 		return executor.MigrateFromLegacy(files, *key)
+	case "native-apply":
+		dir := opts.String("from-dir", "", "signed packages directory bundled by native installer")
+		key := opts.String("key", "", "idempotency key")
+		edition := opts.String("edition", "", "edition identifier (mynet|mynet-lite)")
+		nativeVer := opts.String("native-version", "", "native installer version")
+		allowDowngrade := opts.Bool("allow-downgrade", false, "explicitly allow downgrading newer packages")
+		if err := opts.Parse(args[1:]); err != nil || opts.NArg() != 0 || *dir == "" {
+			return tx, errors.New("native-apply requires --from-dir")
+		}
+		files, err := packageFiles(*dir)
+		if err != nil {
+			return tx, err
+		}
+		return executor.ApplyNativeBundle(files, *key, upgrade.NativeApplyOptionsV2{
+			AllowDowngrade: *allowDowngrade,
+			Edition:        *edition,
+			NativeVersion:  *nativeVer,
+		})
 	case "install":
 		file := opts.String("from-file", "", "signed package or packages directory")
 		dir := opts.String("from-dir", "", "signed packages directory")
