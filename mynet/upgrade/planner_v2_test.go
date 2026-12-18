@@ -61,3 +61,35 @@ func TestPU11OptionalDependencyIsCheckedWhenInstalled(t *testing.T) {
 		t.Fatal("incompatible optional installation accepted")
 	}
 }
+
+func TestPU12NativeShellsRouteToBundleOnly(t *testing.T) {
+	target := PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}
+	agent := PackageManifestV2{Package: "mynet-agent", Version: "0.5.0-rc.14"}
+	for _, shellPkg := range []string{"mynet-desktop", "mynet-tray", "luci-app-mynet"} {
+		shellTarget := target
+		if shellPkg == "luci-app-mynet" {
+			shellTarget = PackageTargetV2{OS: "openwrt", Arch: "amd64", Libc: "musl", SDKSeries: "24.10"}
+		}
+		shell := PackageManifestV2{Package: shellPkg, Version: "0.5.0-rc.14"}
+		cand := CandidateV2{
+			Version: "0.5.0-rc.15", BuildID: shellPkg + "-rc15", Target: shellTarget, Channel: "beta",
+			Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"},
+		}
+		in := PlanInputV2{
+			Request:        PlanRequestV2{Package: shellPkg, Channel: "beta"},
+			Installed:      map[string]InstalledPackageV2{"mynet-agent": {Version: agent.Version, Manifest: &agent}, shellPkg: {Version: shell.Version, Manifest: &shell}},
+			Target:         shellTarget,
+			UpdaterVersion: "1.1.0",
+			IndexAvailable: true,
+			Candidates:     map[string][]CandidateV2{shellPkg: {cand}},
+			Bundle: &BundleBaselineV2{Recommended: map[string]CandidateV2{
+				"mynet-agent": {Version: "0.5.0-rc.15", BuildID: "agent-rc15", Target: shellTarget, Channel: "beta"},
+				shellPkg:      cand,
+			}},
+		}
+		p := PlanUpgradeV2(in)
+		if p.Strategy != "bundle" || len(p.Changes) != 0 {
+			t.Fatalf("%s must route to bundle without component changes, got %+v", shellPkg, p)
+		}
+	}
+}

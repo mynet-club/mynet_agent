@@ -27,7 +27,7 @@ func run(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("mynet-pack", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var spec upgrade.PackageBuildSpecV2
-	var payload, out, channel, keyFile, sums, guiCommit string
+	var payload, out, channel, keyFile, sums, guiCommit, shellSource string
 	var rescueOnly bool
 	fs.StringVar(&spec.Package, "package", "", "logical product ID")
 	fs.StringVar(&spec.Version, "version", "", "package version")
@@ -39,6 +39,7 @@ func run(args []string, stderr io.Writer) int {
 	fs.StringVar(&spec.Target.SDKSeries, "sdk-series", "", "target OpenWrt SDK series")
 	fs.StringVar(&spec.Target.ABI, "abi", "", "target ABI")
 	fs.StringVar(&payload, "payload", "", "staging directory")
+	fs.StringVar(&shellSource, "shell-source", "", "built native shell binary, .app bundle, or OpenWrt package for identity attestation")
 	fs.StringVar(&out, "out", "", "new release output directory")
 	fs.StringVar(&channel, "channel", "beta", "release channel")
 	fs.StringVar(&keyFile, "key-file", "", "path to Ed25519 signing key")
@@ -48,11 +49,11 @@ func run(args []string, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 0 || payload == "" || out == "" || keyFile == "" {
+	if fs.NArg() != 0 || (payload == "" && shellSource == "") || out == "" || keyFile == "" {
 		fs.Usage()
 		return 2
 	}
-	if err := pack(spec, payload, out, channel, keyFile, sums, guiCommit, rescueOnly); err != nil {
+	if err := pack(spec, payload, out, channel, keyFile, sums, guiCommit, shellSource, rescueOnly); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -75,7 +76,7 @@ type candidate struct {
 	Install        upgrade.InstallDirectiveV2             `json:"install"`
 }
 
-func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums, guiCommit string, rescueOnly bool) error {
+func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums, guiCommit, shellSource string, rescueOnly bool) error {
 	out, err := filepath.Abs(out)
 	if err != nil {
 		return err
@@ -91,7 +92,18 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 	if !slices.Contains([]string{"stable", "beta", "dev"}, channel) || (channel == "stable" && len(version.Prerelease) != 0) {
 		return fmt.Errorf("channel %q does not accept version %q", channel, spec.Version)
 	}
-	if err := setContract(&spec, payload, sums, guiCommit, rescueOnly); err != nil {
+	if shellSource != "" {
+		if payload != "" {
+			return fmt.Errorf("-shell-source and -payload are mutually exclusive")
+		}
+		genPayload, err := os.MkdirTemp("", ".mynet-pack-shell-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(genPayload)
+		payload = genPayload
+	}
+	if err := setContract(&spec, payload, sums, guiCommit, shellSource, rescueOnly); err != nil {
 		return err
 	}
 	key, err := upgrade.LoadKeyFile(keyFile)
@@ -156,7 +168,7 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 	return os.Rename(tmp, out)
 }
 
-func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit string, rescueOnly bool) error {
+func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, shellSource string, rescueOnly bool) error {
 	spec.Provides = make(map[string]upgrade.ProvidedInterfaceV2)
 	spec.Requires = make(map[string]map[string]any)
 	spec.Install = upgrade.InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{}}
@@ -212,6 +224,9 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit stri
 		spec.Target = upgrade.PackageTargetV2{OS: "any", Arch: "all", PlatformIndependent: true}
 		require("mynet-agent", "localapi", ">=1.0.0,<2.0.0")
 		return requireRegular(filepath.Join(payload, "gui", "index.html"))
+	case "mynet-desktop", "mynet-tray", "luci-app-mynet":
+		require("mynet-agent", "localapi", ">=1.0.0,<2.0.0")
+		return prepareNativeIdentity(*spec, payload, shellSource)
 	default:
 		return fmt.Errorf("unsupported package %q", spec.Package)
 	}
@@ -336,4 +351,137 @@ func verifyGNBBuild(payload, sums, ext string, programs []string) error {
 		}
 	}
 	return nil
+}
+
+func prepareNativeIdentity(spec upgrade.PackageBuildSpecV2, payload, shellSource string) error {
+	if shellSource == "" {
+		return fmt.Errorf("%s requires -shell-source pointing to the built native artifact", spec.Package)
+	}
+	info, err := os.Stat(shellSource)
+	if err != nil {
+		return fmt.Errorf("%s shell-source: %w", spec.Package, err)
+	}
+	binaryPath := shellSource
+	metaFile := "shell-identity.json"
+	plistVersion := ""
+	switch spec.Package {
+	case "mynet-desktop":
+		if spec.Target.OS != "darwin" && spec.Target.OS != "windows" {
+			return fmt.Errorf("mynet-desktop only supports darwin/windows, got %s", spec.Target.OS)
+		}
+		if spec.Target.OS == "darwin" && info.IsDir() {
+			plistBytes, err := os.ReadFile(filepath.Join(shellSource, "Contents", "Info.plist"))
+			if err != nil {
+				return fmt.Errorf("read app Info.plist: %w", err)
+			}
+			plistVersion = extractPlistString(string(plistBytes), "CFBundleShortVersionString")
+			if plistVersion != spec.Version {
+				return fmt.Errorf("Info.plist CFBundleShortVersionString %q != package version %q", plistVersion, spec.Version)
+			}
+			binaryPath = filepath.Join(shellSource, "Contents", "MacOS", "mynet-desktop")
+		}
+	case "mynet-tray":
+		if spec.Target.OS != "darwin" && spec.Target.OS != "windows" {
+			return fmt.Errorf("mynet-tray only supports darwin/windows, got %s", spec.Target.OS)
+		}
+	case "luci-app-mynet":
+		if spec.Target.OS != "openwrt" {
+			return fmt.Errorf("luci-app-mynet only supports openwrt, got %s", spec.Target.OS)
+		}
+		ext := strings.ToLower(filepath.Ext(shellSource))
+		if ext != ".ipk" && ext != ".apk" {
+			return fmt.Errorf("luci-app-mynet shell-source must be .ipk or .apk: %s", shellSource)
+		}
+		metaFile = "native-identity.json"
+	}
+	if err := requireRegular(binaryPath); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(binaryPath)
+	if err != nil {
+		return err
+	}
+	if spec.Package == "mynet-desktop" || spec.Package == "mynet-tray" {
+		if err := verifyNativeBinaryMagic(raw, spec.Target.OS); err != nil {
+			return fmt.Errorf("%s: %w", spec.Package, err)
+		}
+		if spec.Package == "mynet-tray" {
+			if bi, err := buildinfo.ReadFile(binaryPath); err == nil {
+				settings := make(map[string]string)
+				for _, s := range bi.Settings {
+					settings[s.Key] = s.Value
+				}
+				if (settings["GOOS"] != "" && settings["GOOS"] != spec.Target.OS) ||
+					(settings["GOARCH"] != "" && settings["GOARCH"] != spec.Target.Arch) {
+					return fmt.Errorf("mynet-tray target mismatch: %s/%s != %s/%s", settings["GOOS"], settings["GOARCH"], spec.Target.OS, spec.Target.Arch)
+				}
+			}
+		}
+	}
+	sum := sha256.Sum256(raw)
+	doc := map[string]any{
+		"package":       spec.Package,
+		"version":       spec.Version,
+		"build_id":      spec.BuildID,
+		"git_commit":    spec.GitCommit,
+		"target":        spec.Target,
+		"upgrade_route": "native_installer",
+		"source_name":   filepath.Base(binaryPath),
+		"source_size":   len(raw),
+		"source_sha256": hex.EncodeToString(sum[:]),
+	}
+	if plistVersion != "" {
+		doc["bundle_short_version"] = plistVersion
+	}
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	metaDir := filepath.Join(payload, "meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(metaDir, metaFile), append(encoded, '\n'), 0o644)
+}
+
+func verifyNativeBinaryMagic(raw []byte, targetOS string) error {
+	switch targetOS {
+	case "darwin":
+		if len(raw) >= 4 {
+			m := raw[:4]
+			if bytes.Equal(m, []byte{0xcf, 0xfa, 0xed, 0xfe}) ||
+				bytes.Equal(m, []byte{0xfe, 0xed, 0xfa, 0xcf}) ||
+				bytes.Equal(m, []byte{0xca, 0xfe, 0xba, 0xbe}) ||
+				bytes.Equal(m, []byte{0xbe, 0xba, 0xfe, 0xca}) {
+				return nil
+			}
+		}
+		return fmt.Errorf("not a Mach-O binary")
+	case "windows":
+		if len(raw) >= 2 && raw[0] == 'M' && raw[1] == 'Z' {
+			return nil
+		}
+		return fmt.Errorf("not a Windows PE binary")
+	default:
+		return fmt.Errorf("unsupported native OS %q", targetOS)
+	}
+}
+
+func extractPlistString(plist, key string) string {
+	marker := "<key>" + key + "</key>"
+	i := strings.Index(plist, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := plist[i+len(marker):]
+	start := strings.Index(rest, "<string>")
+	if start < 0 {
+		return ""
+	}
+	rest = rest[start+len("<string>"):]
+	end := strings.Index(rest, "</string>")
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
 }

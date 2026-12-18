@@ -35,7 +35,7 @@ func TestPackCandidateAndArchiveSignature(t *testing.T) {
 	}
 	spec := upgrade.PackageBuildSpecV2{Package: "utc-client", Version: "2.0.0", BuildID: "test-build", GitCommit: strings.Repeat("a", 40),
 		Target: upgrade.PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}}
-	if err := pack(spec, payload, out, "beta", key, "", "", false); err != nil {
+	if err := pack(spec, payload, out, "beta", key, "", "", "", false); err != nil {
 		t.Fatal(err)
 	}
 	read := func(name string) []byte {
@@ -63,7 +63,7 @@ func TestPackCandidateAndArchiveSignature(t *testing.T) {
 		got.URL != "/d/utc-client/builds/test-build/pkg.tgz" || got.UnpackedSize <= int64(len(manifest)) {
 		t.Fatal(got)
 	}
-	if err := pack(spec, payload, out, "beta", key, "", "", false); err == nil {
+	if err := pack(spec, payload, out, "beta", key, "", "", "", false); err == nil {
 		t.Fatal("existing artifact directory was accepted")
 	}
 }
@@ -95,5 +95,96 @@ func TestGNBRejectsMixedBuildBeforeSigning(t *testing.T) {
 	}
 	if err := verifyGNBBuild(dir, sums, "", programs); err == nil {
 		t.Fatal("GNB from a different build was accepted")
+	}
+}
+
+func TestPackNativeDesktopAndLuCIIdentity(t *testing.T) {
+	dir := t.TempDir()
+	pub, seed, _, err := upgrade.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "test-key")
+	if err := os.WriteFile(key, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Darwin .app bundle with Mach-O header and Info.plist
+	appDir := filepath.Join(dir, "MyNet Desktop.app")
+	if err := os.MkdirAll(filepath.Join(appDir, "Contents", "MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	macho := []byte{0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00}
+	if err := os.WriteFile(filepath.Join(appDir, "Contents", "MacOS", "mynet-desktop"), macho, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plist := `<plist><dict><key>CFBundleShortVersionString</key><string>0.5.0-rc.15</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(appDir, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outMac := filepath.Join(dir, "out-desktop-mac")
+	macSpec := upgrade.PackageBuildSpecV2{
+		Package: "mynet-desktop", Version: "0.5.0-rc.15", BuildID: "test-desktop-darwin",
+		GitCommit: strings.Repeat("b", 40),
+		Target:    upgrade.PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"},
+	}
+	if err := pack(macSpec, "", outMac, "beta", key, "", "", appDir, false); err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(outMac, "MANIFEST.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigBytes, err := os.ReadFile(filepath.Join(outMac, "MANIFEST.json.sig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upgrade.VerifyRawSignatureV2(upgrade.DomainPackageManifestV2, manifestBytes, string(sigBytes), []string{pub}); err != nil {
+		t.Fatal(err)
+	}
+	var m upgrade.PackageManifestV2
+	if err := json.Unmarshal(manifestBytes, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Files) != 1 || m.Files["meta/shell-identity.json"] == "" {
+		t.Fatalf("expected only meta/shell-identity.json, got %+v", m.Files)
+	}
+
+	// Reject mismatched Info.plist version
+	badSpec := macSpec
+	badSpec.Version = "0.5.0-rc.16"
+	if err := pack(badSpec, "", filepath.Join(dir, "out-bad"), "beta", key, "", "", appDir, false); err == nil {
+		t.Fatal("mismatched Info.plist version was accepted")
+	}
+
+	// 2. Windows PE desktop executable
+	winExe := filepath.Join(dir, "mynet-desktop.exe")
+	if err := os.WriteFile(winExe, []byte("MZ\x90\x00test-pe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outWin := filepath.Join(dir, "out-desktop-win")
+	winSpec := upgrade.PackageBuildSpecV2{
+		Package: "mynet-desktop", Version: "0.5.0-rc.15", BuildID: "test-desktop-win",
+		GitCommit: strings.Repeat("b", 40),
+		Target:    upgrade.PackageTargetV2{OS: "windows", Arch: "amd64", Libc: "msvc"},
+	}
+	if err := pack(winSpec, "", outWin, "beta", key, "", "", winExe, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. OpenWrt luci-app-mynet .ipk attestation
+	ipk := filepath.Join(dir, "luci-app-mynet_2.2.0-155_all.ipk")
+	if err := os.WriteFile(ipk, []byte("fake-ipk-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outLuci := filepath.Join(dir, "out-luci")
+	luciSpec := upgrade.PackageBuildSpecV2{
+		Package: "luci-app-mynet", Version: "2.2.0", BuildID: "test-luci-2305",
+		GitCommit: strings.Repeat("c", 40),
+		Target:    upgrade.PackageTargetV2{OS: "openwrt", Arch: "amd64", Libc: "musl", SDKSeries: "23.05"},
+	}
+	if err := pack(luciSpec, "", outLuci, "beta", key, "", "", ipk, false); err != nil {
+		t.Fatal(err)
 	}
 }
