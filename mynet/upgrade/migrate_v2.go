@@ -176,7 +176,11 @@ func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx Transactio
 			migSize += st.Size()
 		}
 	}
-	if err = preflightOpenWrtWriteV2(e.Root, e.Target, migSize, migSize*2, ""); err != nil {
+	owner := "mynet-updater"
+	if e.Target.OS == "openwrt" {
+		owner = OpenWrtOwnerStandaloneTgz
+	}
+	if err = preflightOpenWrtWriteV2(e.Root, e.Target, migSize, migSize*2, owner); err != nil {
 		return tx, err
 	}
 
@@ -296,7 +300,7 @@ func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx Transactio
 		Schema:             2,
 		Edition:            inferEditionFromPackages(next.Packages),
 		InstallMode:        "v2-managed",
-		Owner:              "mynet-updater",
+		Owner:              owner,
 		Target:             e.Target,
 		Generation:         next.ID,
 		MigratedFromLegacy: layout.IsLegacy,
@@ -327,6 +331,13 @@ func (e ExecutorV2) restoreLegacyMigration(tx *TransactionV2) error {
 	if tx == nil || tx.ID == "" {
 		return nil
 	}
+	// Remove any receipt written for the aborted migration generation.
+	if receipt, rerr := LoadInstallReceiptV2(e.Root); rerr == nil && receipt.Generation != "" && receipt.Generation == tx.Next {
+		if rmErr := os.Remove(filepath.Join(e.Root, "receipt.json")); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove aborted receipt: %w", rmErr)
+		}
+	}
+
 	backupDir := filepath.Join(e.Root, "legacy-backup", tx.ID)
 	restorePath := filepath.Join(backupDir, "restore.json")
 	raw, err := os.ReadFile(restorePath)
@@ -401,13 +412,6 @@ func (e ExecutorV2) restoreLegacyMigration(tx *TransactionV2) error {
 			}
 		} else {
 			return fmt.Errorf("stat backup %s: %w", entry.Name, serr)
-		}
-	}
-
-	// Remove any receipt written for the aborted migration generation.
-	if receipt, rerr := LoadInstallReceiptV2(e.Root); rerr == nil && receipt.Generation != "" && receipt.Generation == tx.Next {
-		if rmErr := os.Remove(filepath.Join(e.Root, "receipt.json")); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return fmt.Errorf("remove aborted receipt: %w", rmErr)
 		}
 	}
 

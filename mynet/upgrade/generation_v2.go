@@ -22,6 +22,8 @@ type ReleaseV2 struct {
 	Signer         string `json:"signer"`
 }
 
+const OpenWrtOwnerStandaloneTgz = "standalone-tgz"
+
 type GenerationV2 struct {
 	ID       string               `json:"id"`
 	Packages map[string]ReleaseV2 `json:"packages"`

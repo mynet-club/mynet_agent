@@ -144,7 +144,11 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 			}
 		}
 	}
-	if err = preflightOpenWrtWriteV2(e.Root, e.Target, dlNeed, unpNeed, ""); err != nil {
+	owner := ""
+	if old.ID == "" && e.Target.OS == "openwrt" {
+		owner = OpenWrtOwnerStandaloneTgz
+	}
+	if err = preflightOpenWrtWriteV2(e.Root, e.Target, dlNeed, unpNeed, owner); err != nil {
 		return tx, err
 	}
 	id := fmt.Sprintf("tx-%x", randomID())
@@ -254,6 +258,11 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	}
 	if err = e.Runtime.StartAndCheck(next, tx.Services); err != nil {
 		return tx, err
+	}
+	if owner == OpenWrtOwnerStandaloneTgz {
+		if err = SaveInstallReceiptV2(e.Root, InstallReceiptV2{Edition: inferEditionFromPackages(next.Packages), InstallMode: "openwrt", Owner: owner, Target: e.Target, Generation: next.ID}); err != nil {
+			return tx, err
+		}
 	}
 	if err = e.record(&tx, "COMMITTED"); err != nil {
 		return tx, err

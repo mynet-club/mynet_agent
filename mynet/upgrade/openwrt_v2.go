@@ -20,9 +20,8 @@ const (
 	// separate from native opkg/apk-owned /usr/sbin/{mynet,mynetd} and /etc/init.d/*.
 	OpenWrtDefaultRootV2 = "/usr/lib/mynet"
 
-	OpenWrtOwnerOpkg          = "opkg"
-	OpenWrtOwnerApk           = "apk"
-	OpenWrtOwnerStandaloneTgz = "standalone-tgz"
+	OpenWrtOwnerOpkg = "opkg"
+	OpenWrtOwnerApk  = "apk"
 
 	// OpenWrtMinHeadroomBytes reserves a minimum safety margin on small-flash routers.
 	OpenWrtMinHeadroomBytes uint64 = 2 * 1024 * 1024
@@ -288,7 +287,15 @@ func preflightOpenWrtWriteV2(root string, target PackageTargetV2, downloadBytes,
 		owner = strings.TrimSpace(os.Getenv("MYNET_OPENWRT_OWNER"))
 	}
 	if owner == "" {
-		owner = DetectOpenWrtPackageManagerV2(nil)
+		// Installed package managers do not establish ownership of this root.
+		receipt, err := LoadInstallReceiptV2(root)
+		if err != nil {
+			return err
+		}
+		owner = receipt.Owner
+		if owner == "" {
+			owner = OpenWrtOwnerStandaloneTgz
+		}
 	}
 	if err := CheckOpenWrtOwnershipV2(root, owner); err != nil {
 		return err

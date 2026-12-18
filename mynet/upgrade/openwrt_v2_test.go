@@ -193,3 +193,37 @@ func (r *openWrtGuardTestRuntime) Stop([]string) error {
 }
 func (r *openWrtGuardTestRuntime) StartAndCheck(GenerationV2, []string) error { return nil }
 func (r *openWrtGuardTestRuntime) Preflight(GenerationV2, []string) error     { return nil }
+
+func TestOpenWrtTgzOwnershipOnNativeHost(t *testing.T) {
+	pub, priv, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := PackageTargetV2{OS: "openwrt", Arch: "arm64", Libc: "musl", SDKSeries: "24.10"}
+	files := buildSignedTestBundlePU17(t, priv, target, "0.5.0-rc.15")
+	root := t.TempDir()
+	t.Setenv("MYNET_OPENWRT_OWNER", "")
+	t.Setenv("PATH", root)
+	if err = os.WriteFile(filepath.Join(root, "opkg"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	e := ExecutorV2{Root: root, State: t.TempDir(), Keys: []string{pub}, Target: target, Runtime: &testRuntimeV2{}}
+	tx, err := e.Apply(files, nil, nil, "install")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := LoadInstallReceiptV2(root)
+	if err != nil || receipt.Owner != OpenWrtOwnerStandaloneTgz || receipt.Generation != tx.Next {
+		t.Fatalf("standalone receipt missing: %+v %v", receipt, err)
+	}
+	if !errors.Is(CheckOpenWrtOwnershipV2(root, OpenWrtOwnerOpkg), ErrOpenWrtOwnershipConflictV2) {
+		t.Fatal("opkg can overwrite standalone root")
+	}
+	e.Root = t.TempDir()
+	if err = SaveInstallReceiptV2(e.Root, InstallReceiptV2{Owner: OpenWrtOwnerOpkg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.Apply(files, nil, nil, "mixed"); !errors.Is(err, ErrOpenWrtOwnershipConflictV2) {
+		t.Fatalf("standalone install accepted over native owner: %v", err)
+	}
+}
