@@ -332,3 +332,15 @@ func (e ExecutorV2) recoverLocked() (TransactionV2, error) {
 	}
 	return tx, err
 }
+
+// RecoverAtBoot runs before systemd starts the dependent units. Starting those
+// units from here would deadlock the boot transaction.
+func (e ExecutorV2) RecoverAtBoot() (TransactionV2, error) {
+	e.Runtime = bootRuntimeV2{e.Runtime}
+	return e.Recover()
+}
+
+type bootRuntimeV2 struct{ RuntimeV2 }
+
+func (bootRuntimeV2) Stop([]string) error                        { return nil }
+func (bootRuntimeV2) StartAndCheck(GenerationV2, []string) error { return nil }
