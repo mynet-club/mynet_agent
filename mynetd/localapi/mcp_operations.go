@@ -107,6 +107,70 @@ func (n *networkService) acquire(args netArgs) (*networkOperation, func()) {
 	op.busy = true
 	return op, func() { n.mu.Lock(); op.busy = false; n.mu.Unlock() }
 }
+
+func (n *networkService) getOperation(id, owner string) (*networkOperation, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.prune(time.Now())
+	op := n.ops[strings.TrimSpace(id)]
+	if op == nil || op.busy || op.owner != owner {
+		return nil, false
+	}
+	cp := *op
+	if op.router != nil {
+		rc := *op.router
+		cp.router = &rc
+	}
+	if op.tuning != nil {
+		tc := *op.tuning
+		cp.tuning = &tc
+	}
+	return &cp, true
+}
+
+func (n *networkService) operationStateVersion(id, owner string) (string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.prune(time.Now())
+	op := n.ops[strings.TrimSpace(id)]
+	if op == nil || op.owner != owner {
+		return "", false
+	}
+	payload := map[string]any{
+		"id":           op.id,
+		"owner":        op.owner,
+		"target":       op.target,
+		"port":         op.port,
+		"kind":         op.kind,
+		"state":        op.state,
+		"rollbackPlan": op.rollbackPlan,
+		"component":    op.component,
+		"channel":      op.channel,
+		"busy":         op.busy,
+		"before":       op.before,
+	}
+	if op.router != nil {
+		payload["router"] = map[string]any{
+			"version":   op.router.version,
+			"cli":       op.router.cli,
+			"daemon":    op.router.daemon,
+			"oldCLI":    op.router.oldCLI,
+			"oldDaemon": op.router.oldDaemon,
+		}
+	}
+	if op.tuning != nil {
+		payload["tuning"] = map[string]any{
+			"before":         op.tuning.before,
+			"originalConfig": op.tuning.originalConfig,
+			"existed":        op.tuning.existed,
+			"mode":           uint32(op.tuning.mode),
+			"nodeID":         op.tuning.nodeID,
+			"ip":             op.tuning.ip,
+			"restored":       op.tuning.restored,
+		}
+	}
+	return hashCanonicalJSON(payload), true
+}
 func (o *networkOperation) runRemoteSubtoolCmd(ctx context.Context, script string) (string, error) {
 	if mcpRemoteExecOverride != nil {
 		return mcpRemoteExecOverride(ctx, "ssh", o.target, o.port, "", "", script)

@@ -113,13 +113,27 @@ type Server struct {
 	AIProxyTransport http.RoundTripper
 	// limiter 本地限流器（保护 /mcp 与 /api/v1/ai/proxy 防暴力访问与死循环）。
 	limiter *slidingWindowLimiter
+	// AS04 可信确认与操作生命周期状态
+	assistantOps     *assistantOperationManager
+	localAuthRevoked bool
+	// AuthorizeAction 可选授权校验钩子（执行前重新鉴权；nil 时走默认本机鉴权与撤权表）。
+	AuthorizeAction func(ctx ActionAuthContext) error
+	// nowFunc 可选时钟钩子（测试过期场景用；nil 时使用 time.Now）。
+	nowFunc func() time.Time
 }
 
 func NewServer(cfg Config) *Server {
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
 	}
-	s := &Server{cfg: cfg, tok: cfg.Token, mux: http.NewServeMux(), sessions: NewSessionTable(), Ops: defaultExecMynet}
+	s := &Server{
+		cfg:          cfg,
+		tok:          cfg.Token,
+		mux:          http.NewServeMux(),
+		sessions:     NewSessionTable(),
+		Ops:          defaultExecMynet,
+		assistantOps: newAssistantOperationManager(),
+	}
 	s.routes()
 	return s
 }
@@ -147,11 +161,12 @@ func (s *Server) routes() {
 	s.registerAccelerationRoutes()
 	s.registerUTCRoutes()
 	s.registerUTCRelayRoutes()
-	s.registerKBRoutes()            // tips-kb 知识库只读透出（/api/v1/kb/tips-kb.json）
-	s.registerMCPRoutes()           // 本机 MCP Streamable HTTP（/mcp，复用现有 Web 监听并下沉 BYO 本机工具）
-	s.registerShareRoutes()         // M3：本机共享文件夹配置/启停/挂载
-	s.registerRemoteDesktopRoutes() // M4：本机远程桌面状态/临时放行/原生拉起
-	s.registerUpgradeRoutes()       // M2：全组件静默安全升级状态/巡检/策略配置
+	s.registerKBRoutes()                 // tips-kb 知识库只读透出（/api/v1/kb/tips-kb.json）
+	s.registerMCPRoutes()                // 本机 MCP Streamable HTTP（/mcp，复用现有 Web 监听并下沉 BYO 本机工具）
+	s.registerAssistantOperationRoutes() // AS04 可信确认与操作执行面（/api/v1/assistant/operations/*）
+	s.registerShareRoutes()              // M3：本机共享文件夹配置/启停/挂载
+	s.registerRemoteDesktopRoutes()      // M4：本机远程桌面状态/临时放行/原生拉起
+	s.registerUpgradeRoutes()            // M2：全组件静默安全升级状态/巡检/策略配置
 	// 退出不占 configMutation：用户要关应用时必须能出去，不能被在途配置操作 409。
 	s.mux.HandleFunc("/api/v1/daemon/quit", s.handleDaemonQuit)
 	if hasWebUI {
@@ -306,7 +321,10 @@ func (s *Server) withSecurity(next http.Handler) http.Handler {
 			http.Error(w, `{"success":false,"message":"invalid origin"}`, http.StatusForbidden)
 			return
 		}
-		s.ensureToken(w, r)
+		// 外部 /mcp 端点不下发本机鉴权 Cookie，防止向外部 MCP 客户端泄漏本机授权凭据。
+		if r.URL.Path != "/mcp" {
+			s.ensureToken(w, r)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -353,6 +371,10 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 // ensureToken 首次 GET / 种 HttpOnly+SameSite=Strict cookie（D-1）
 func (s *Server) ensureToken(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if s.localAuthRevoked {
+		s.mu.Unlock()
+		return
+	}
 	if s.tok == "" {
 		s.tok = newToken()
 	}
@@ -374,7 +396,7 @@ func (s *Server) ensureToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func newToken() string {
-	b := make([]byte, 16)
+	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }

@@ -70,6 +70,36 @@ func (n *networkService) prune(now time.Time) {
 		}
 	}
 }
+
+func (n *networkService) getTask(id, owner string) (netArgs, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.prune(time.Now())
+	t := n.tasks[strings.TrimSpace(id)]
+	if t == nil || t.scheduled || t.owner != owner {
+		return nil, false
+	}
+	return t.status(), true
+}
+
+func (n *networkService) taskStateVersion(id, owner string) (string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.prune(time.Now())
+	t := n.tasks[strings.TrimSpace(id)]
+	if t == nil || t.scheduled || t.owner != owner {
+		return "", false
+	}
+	return hashCanonicalJSON(map[string]any{
+		"id":     t.id,
+		"owner":  t.owner,
+		"state":  t.state,
+		"stage":  t.stage,
+		"done":   t.done,
+		"total":  t.total,
+		"active": t.end.IsZero(),
+	}), true
+}
 func (t *auditTask) status() netArgs {
 	end := t.end
 	if end.IsZero() {

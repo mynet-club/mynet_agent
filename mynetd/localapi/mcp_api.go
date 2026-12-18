@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -401,7 +400,13 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := s.dispatchMCP(req, id, r.Header.Get("Origin")+"|"+r.UserAgent())
+	pctx := mcpPreviewContext{
+		owner:     r.Header.Get("Origin") + "|" + r.UserAgent(),
+		actorID:   strings.TrimSpace(r.Header.Get("X-Mynet-Actor-ID")),
+		sessionID: strings.TrimSpace(r.Header.Get("X-Mynet-Session-ID")),
+		source:    "mcp",
+	}
+	resp := s.dispatchMCP(req, id, pctx)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -410,7 +415,7 @@ func acceptsEventStream(r *http.Request) bool {
 	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 }
 
-func (s *Server) dispatchMCP(req mcpRPCRequest, id any, owner string) mcpRPCResponse {
+func (s *Server) dispatchMCP(req mcpRPCRequest, id any, pctx mcpPreviewContext) mcpRPCResponse {
 	switch req.Method {
 	case "initialize":
 		return mcpRPCResponse{
@@ -495,9 +500,18 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any, owner string) mcpRPCResp
 			}
 		}
 		if networkTool(resolved.ToolName) || resolved.ToolName == "apply_network_tuning" || resolved.ToolName == "network_health_audit" {
-			resolved.Args["_owner"] = owner
+			resolved.Args["_owner"] = pctx.owner
 		}
-		out, isErr := s.executeMCPToolResolved(resolved.ToolName, resolved.Args)
+		var out any
+		var isErr bool
+		if resolved.IsMutating {
+			// AS04 信任边界：真实外部 /mcp 对所有写操作（含规范 action_id 与混合写分支）仅允许只读预览，
+			// confirm=true 等模型参数绝不能独立授权，且绝不返回 confirmation_nonce 或本机授权凭据。
+			out, isErr = s.previewMCPOperation(resolved, pctx)
+			out = sanitizeOperationEvidence(out)
+		} else {
+			out, isErr = s.executeMCPReadTool(resolved.ToolName, resolved.Args)
+		}
 		raw, _ := json.Marshal(redactSecretsValue(out))
 		maxChars := 4000
 		if resolved.ToolName == "network_health_audit" {
@@ -573,14 +587,47 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 			"action_id": name,
 		}, true
 	}
-	return s.executeMCPToolResolved(resolved.ToolName, resolved.Args)
+	if resolved.IsMutating {
+		pctx := mcpPreviewContext{
+			owner:     strArg(resolved.Args, "_owner"),
+			actorID:   strArg(resolved.Args, "actor_id"),
+			sessionID: strArg(resolved.Args, "session_id"),
+			source:    "direct",
+		}
+		out, isErr := s.previewMCPOperation(resolved, pctx)
+		return sanitizeOperationEvidence(out), isErr
+	}
+	return s.executeMCPReadTool(resolved.ToolName, resolved.Args)
 }
 
-func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, bool) {
+func (s *Server) executeMCPReadTool(name string, args map[string]any) (any, bool) {
 	if args == nil {
 		args = map[string]any{}
 	}
+	if isMCPMutatingTool(name) {
+		return map[string]any{
+			"error":     "写操作必须通过可信本机确认通道授权执行",
+			"code":      "trusted_confirmation_required",
+			"action_id": name,
+		}, true
+	}
 	if networkTool(name) {
+		switch name {
+		case "cancel_task", "clear_network_history", "remote_upgrade", "rollback_operation":
+			return map[string]any{
+				"error":     "写操作必须通过可信本机确认通道授权执行",
+				"code":      "trusted_confirmation_required",
+				"action_id": name,
+			}, true
+		case "manage_network_monitor":
+			if _, hasEnabled := args["enabled"]; hasEnabled {
+				return map[string]any{
+					"error":     "写操作必须通过可信本机确认通道授权执行",
+					"code":      "trusted_confirmation_required",
+					"action_id": "network.monitor.configure",
+				}, true
+			}
+		}
 		return s.networkCall(name, args)
 	}
 	switch name {
@@ -601,44 +648,6 @@ func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, 
 		}
 		return data, false
 
-	case "set_local_acceleration":
-		enabled, ok := args["enabled"].(bool)
-		if !ok {
-			return map[string]any{"error": "enabled (boolean) required"}, true
-		}
-		currentRaw, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
-		if err != nil {
-			currentRaw = map[string]any{}
-		}
-		cfg, _ := currentRaw.(map[string]any)
-		if cfg == nil {
-			cfg = map[string]any{}
-		}
-		dnsEnabled := false
-		if enabled {
-			if v, has := args["dns_enabled"].(bool); has {
-				dnsEnabled = v
-			} else if cur, has := cfg["dns_enabled"].(bool); has {
-				dnsEnabled = cur
-			} else {
-				dnsEnabled = true
-			}
-		}
-		cfg["enabled"] = enabled
-		cfg["dns_enabled"] = dnsEnabled
-		if _, err := s.callLocalJSON(http.MethodPut, "/api/v1/acceleration", cfg); err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		if _, err := s.callLocalJSON(http.MethodPost, "/api/v1/acceleration/apply", map[string]any{}); err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		return map[string]any{
-			"success":     true,
-			"enabled":     enabled,
-			"dns_enabled": dnsEnabled,
-			"message":     "本机加速配置已保存并应用",
-		}, false
-
 	case "get_local_utc_relay_status":
 		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/utc/relay/status", nil)
 		if err != nil {
@@ -649,17 +658,6 @@ func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, 
 			return m, false
 		}
 		return data, false
-
-	case "set_local_utc_relay":
-		enabled, ok := args["enabled"].(bool)
-		if !ok {
-			return map[string]any{"error": "enabled (boolean) required"}, true
-		}
-		data, err := s.callLocalJSON(http.MethodPut, "/api/v1/utc/relay/toggle", map[string]any{"enabled": enabled})
-		if err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		return map[string]any{"success": true, "enabled": enabled, "data": data}, false
 
 	case "get_local_remote_monitor_policy":
 		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/policy/remote-monitor", nil)
@@ -692,18 +690,6 @@ func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, 
 	case "run_local_parity":
 		return s.runMCPOps([]string{"config", "parity", "--json"})
 
-	case "run_local_repair":
-		actionID, _ := args["action_id"].(string)
-		argv, ok := mcpRepairActionArgv[strings.TrimSpace(actionID)]
-		if !ok {
-			return map[string]any{"error": "unsupported repair action_id: " + actionID}, true
-		}
-		res, isErr := s.runMCPOps(argv)
-		if isErr {
-			return res, true
-		}
-		return map[string]any{"success": true, "action_id": actionID, "result": res}, false
-
 	case "mynet_list_devices":
 		nodeData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/node-status", nil)
 		namesData, _ := s.callLocalJSON(http.MethodGet, "/api/v1/peers/names", nil)
@@ -713,59 +699,19 @@ func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, 
 		}, false
 
 	case "mynet_manage_exit_domains":
-		action, _ := args["action"].(string)
-		action = strings.TrimSpace(strings.ToLower(action))
-		if action == "list" {
-			data, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration/domains", nil)
-			if err != nil {
-				return map[string]any{"error": err.Error()}, true
-			}
-			return data, false
+		action := strings.TrimSpace(strings.ToLower(anyToString(args["action"])))
+		if action != "list" {
+			return map[string]any{
+				"error":     "写操作必须通过可信本机确认通道授权执行",
+				"code":      "trusted_confirmation_required",
+				"action_id": "local.accel.domains.manage",
+			}, true
 		}
-		domainVal, _ := args["domain"].(string)
-		domainVal = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domainVal), "."))
-		if domainVal == "" {
-			return map[string]any{"error": "domain is required for add/remove"}, true
-		}
-		currentRaw, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
+		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration/domains", nil)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
-		cfg, _ := currentRaw.(map[string]any)
-		if cfg == nil {
-			cfg = map[string]any{}
-		}
-		existing := toStringSlice(cfg["custom_domains"])
-		next := make([]string, 0, len(existing)+1)
-		found := false
-		for _, item := range existing {
-			norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(item), "."))
-			if norm == "" {
-				continue
-			}
-			if norm == domainVal {
-				found = true
-				if action == "remove" {
-					continue
-				}
-			}
-			next = append(next, norm)
-		}
-		if action == "add" && !found {
-			next = append(next, domainVal)
-		} else if action != "add" && action != "remove" {
-			return map[string]any{"error": "action must be list, add, or remove"}, true
-		}
-		cfg["custom_domains"] = next
-		if _, err := s.callLocalJSON(http.MethodPut, "/api/v1/acceleration", cfg); err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		return map[string]any{
-			"success":        true,
-			"action":         action,
-			"domain":         domainVal,
-			"custom_domains": next,
-		}, false
+		return data, false
 
 	case "mynet_list_share_files":
 		cfg := s.readLocalShareConfig()
@@ -814,31 +760,6 @@ func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, 
 		}
 		return map[string]any{"path": rel, "bytes": len(raw), "content": string(raw)}, false
 
-	case "mynet_write_share_file":
-		cfg := s.readLocalShareConfig()
-		if !cfg.Enabled {
-			return map[string]any{"error": "本机共享文件夹未开启，拒绝写入"}, true
-		}
-		rel, _ := args["path"].(string)
-		content, _ := args["content"].(string)
-		if strings.TrimSpace(rel) == "" {
-			return map[string]any{"error": "path is required"}, true
-		}
-		if len(content) > 64*1024 {
-			return map[string]any{"error": "content exceeds 64KB limit"}, true
-		}
-		target, err := safeSharePath(cfg.Path, rel)
-		if err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		return map[string]any{"success": true, "path": rel, "bytes": len(content)}, false
-
 	case "get_upgrade_status":
 		data, err := s.callLocalJSON(http.MethodGet, "/api/v1/upgrade/status", nil)
 		if err != nil {
@@ -869,51 +790,6 @@ func (s *Server) executeMCPToolResolved(name string, args map[string]any) (any, 
 			return map[string]any{"error": err.Error()}, true
 		}
 		return data, false
-
-	case "set_upgrade_config":
-		patch := map[string]any{}
-		for _, key := range []string{"enabled", "channel", "mode", "check_interval_hours", "maintenance_window", "pinned_version"} {
-			if v, ok := args[key]; ok {
-				patch[key] = v
-			}
-		}
-		if len(patch) == 0 {
-			return map[string]any{"error": "至少提供一个升级配置字段（enabled/channel/mode/check_interval_hours/maintenance_window/pinned_version）"}, true
-		}
-		data, err := s.callLocalJSON(http.MethodPut, "/api/v1/upgrade/config", patch)
-		if err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		return map[string]any{"success": true, "data": data}, false
-
-	case "run_upgrade":
-		confirm, _ := args["confirm"].(bool)
-		if !confirm {
-			cur, _ := s.callLocalJSON(http.MethodGet, "/api/v1/upgrade/status", nil)
-			return map[string]any{
-				"error":   "run_upgrade 会替换本机二进制并可能重启服务，请向用户确认后显式传入 confirm=true 再执行",
-				"current": cur,
-			}, true
-		}
-		comp, ch, err := upgradeToolArgs(args)
-		if err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		body := map[string]any{}
-		if ch != "" {
-			body["channel"] = ch
-		}
-		if comp != "" {
-			body["component"] = comp
-		}
-		data, err := s.callLocalJSON(http.MethodPost, "/api/v1/upgrade/run", body)
-		if err != nil {
-			return map[string]any{"error": err.Error()}, true
-		}
-		if status, ok := data.(map[string]any); ok && status["last_result"] == "agent_queued" {
-			return map[string]any{"success": true, "data": data, "queued": true, "completed": false, "next_tool": "get_upgrade_status", "message": "Agent 已排队，重连后核对版本；其余组件需另行检查。"}, false
-		}
-		return map[string]any{"success": true, "data": data}, false
 
 	default:
 		if out, isErr, handled := s.executeMCPLifecycleTool(name, args); handled {
