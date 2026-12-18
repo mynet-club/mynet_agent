@@ -199,7 +199,7 @@ func (s *Server) handleUpgradeRun(w http.ResponseWriter, r *http.Request) {
 	}
 	var req UpgradeRunRequest
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json: " + err.Error()})
 			return
 		}

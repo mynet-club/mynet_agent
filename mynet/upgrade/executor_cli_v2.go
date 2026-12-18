@@ -3,11 +3,14 @@ package upgrade
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/upgradeprotocol"
@@ -24,13 +27,29 @@ func RunUpdaterCommandV2(ctx context.Context, action string, req ExecuteRequestV
 	return runUpdaterV2(ctx, args)
 }
 
+func isLowerSHA256V2(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+var updaterRequestID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
 func updaterArgsV2(action string, req ExecuteRequestV2) ([]string, error) {
+	if action != "status" && (!updaterRequestID.MatchString(req.Key) || !contractBuildID.MatchString(req.Generation)) {
+		return nil, fmt.Errorf("invalid generation or idempotency key")
+	}
+	if req.Channel != "" && req.Channel != "stable" && req.Channel != "beta" && req.Channel != "dev" || req.Package != "" && !LogicalPackagesV2[req.Package] {
+		return nil, fmt.Errorf("invalid channel or package")
+	}
 	var args []string
 	switch action {
 	case "status":
 		args = []string{"status"}
 	case "run":
-		if req.PlanID == "" || req.Generation == "" || !req.Confirmed || req.Key == "" {
+		if !isLowerSHA256V2(req.PlanID) || !req.Confirmed {
 			return nil, fmt.Errorf("plan_id, idempotency_key and explicit confirmation are required")
 		}
 		args = []string{"run", "--plan-id", req.PlanID, "--generation", req.Generation, "--key", req.Key}
