@@ -107,6 +107,8 @@ case "$kind" in
                 } ;;
             windows)
                 [ "$arch" = amd64 ] || { echo "Windows GNB 只支持 amd64" >&2; exit 1; }
+                # Match mynet_gnb build_windows.yml for MinGW.
+                export CFLAGS="${CFLAGS:-} -DSIGALRM=14"
                 set -- --make-var "CC=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}"                     --make-var "WINDRES=${PACKAGE_WINDRES:-x86_64-w64-mingw32-windres}" ;;
             openwrt)
                 : "${PACKAGE_CC:?set PACKAGE_CC to the SDK C compiler}" "${PACKAGE_SDK_SERIES:?set PACKAGE_SDK_SERIES}"
