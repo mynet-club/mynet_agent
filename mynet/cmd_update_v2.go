@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 
 	"github.com/mynet-club/mynet_agent/mynet/upgrade"
@@ -65,7 +64,7 @@ func tryUpdateV2(args []string) (code int, handled bool) {
 	if err := opts.Parse(args); err != nil || opts.NArg() != 0 {
 		return 2, true
 	}
-	if *queue && runtime.GOOS == "linux" && upgrade.InstallRootV2() == "/opt/mynet" {
+	if *queue {
 		result, err := upgrade.QueueServiceUpgradeV2(context.Background(), action, req)
 		if err != nil {
 			return printUpdaterResult(nil, err), true
