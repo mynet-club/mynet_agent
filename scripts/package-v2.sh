@@ -131,7 +131,9 @@ case "$kind" in
             echo "UTC 客户端小包需要匹配的本机构建机" >&2; exit 1;
         }
         check_source
-        make OBJ_DIR="$stage/obj" LIB_DIR="$stage/lib" BIN_DIR="$payload/bin" \
+        utc_platform=$os
+        [ "$os" != darwin ] || utc_platform=macos
+        make PLATFORM="$utc_platform" OBJ_DIR="$stage/obj" LIB_DIR="$stage/lib" BIN_DIR="$payload/bin" \
             "$payload/bin/utcd" "$payload/bin/utc-edge"
         check_source
         ;;

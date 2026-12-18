@@ -244,7 +244,8 @@ func (r systemRuntime) Preflight(g GenerationV2, changed []string) error {
 					"mynet":         "version",
 					"mynetd":        "--version",
 					"mynet-updater": "--version",
-					"utcd":          "--version",
+					"utcd":          "--help",
+					"utc-edge":      "--help",
 				}[prog]
 				if flag != "" {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
