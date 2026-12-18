@@ -155,3 +155,10 @@ func verifyTunAfterStart(driverName string, probe func() TunHealth, tries int, d
 	}
 	return tunStartAcceptance(h, driverName)
 }
+
+// UpgradeTunnelReady uses only local evidence. Peer or gateway reachability
+// must not cause the updater to undo a healthy driver activation.
+func UpgradeTunnelReady(home string) bool {
+	h := currentTunHealth(home)
+	return !h.Checked || h.Healthy()
+}

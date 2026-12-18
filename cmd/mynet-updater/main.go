@@ -57,7 +57,7 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 		}
 	}
 	root := upgrade.InstallRootV2()
-	executor := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2(root)}
+	executor := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2(root, func() bool { return mynet.UpgradeTunnelReady(utils.GetMyNetHome()) })}
 	opts := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
 	case "recover":

@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,9 +15,12 @@ import (
 	"time"
 )
 
-type systemRuntime struct{ root string }
+type systemRuntime struct {
+	root     string
+	tunReady func() bool
+}
 
-func NewRuntimeV2(root string) RuntimeV2 { return systemRuntime{root} }
+func NewRuntimeV2(root string, tunReady func() bool) RuntimeV2 { return systemRuntime{root, tunReady} }
 
 var programsV2 = map[string][]string{"mynet-agent": {"mynet", "mynetd"}, "gnb": {"gnb", "gnb_ctl", "gnb_es", "gnb_crypto"}, "utc-client": {"utcd", "utc-edge"}, "mynet-updater": {"mynet-updater"}}
 var unitsV2 = []string{"mynetd", "mynet_gnb", "utcd", "utc-edge"}
@@ -59,7 +63,8 @@ func (r systemRuntime) Stop(names []string) error {
 	return nil
 }
 func (r systemRuntime) StartAndCheck(g GenerationV2, names []string) error {
-	for _, name := range names {
+	for i := len(names) - 1; i >= 0; i-- {
+		name := names[i]
 		if err := controlV2("start", name); err != nil {
 			return err
 		}
@@ -70,9 +75,15 @@ func (r systemRuntime) StartAndCheck(g GenerationV2, names []string) error {
 				res, err := (&http.Client{Timeout: time.Second}).Get("http://127.0.0.1:8096/api/v1/status")
 				ready = err == nil
 				if err == nil {
+					var status struct {
+						Data struct{ Daemon, Version string }
+					}
+					ready = res.StatusCode == 200 && json.NewDecoder(res.Body).Decode(&status) == nil && status.Data.Daemon == "mynetd" && strings.TrimPrefix(status.Data.Version, "v") == g.Packages["mynet-agent"].Version
 					res.Body.Close()
-					ready = res.StatusCode == 200
 				}
+			}
+			if ready && name == "mynet_gnb" && r.tunReady != nil {
+				ready = r.tunReady()
 			}
 			if ready {
 				break
@@ -108,7 +119,7 @@ func (r systemRuntime) Preflight(g GenerationV2, changed []string) error {
 				return fmt.Errorf("missing executable %s", prog)
 			}
 			if slices.Contains(changed, name) {
-				flag := map[string]string{"mynet": "version", "mynetd": "--version", "mynet-updater": "--version", "utcd": "--version"}[prog]
+				flag := map[string]string{"gnb": "--help", "mynet": "version", "mynetd": "--version", "mynet-updater": "--version", "utcd": "--version"}[prog]
 				if flag != "" {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					err = exec.CommandContext(ctx, src, flag).Run()
@@ -142,7 +153,7 @@ func (r systemRuntime) Preflight(g GenerationV2, changed []string) error {
 				continue
 			}
 			// All launchers resolve exactly one active pointer, including after rollback.
-			script := "#!/bin/sh\nset -eu\nexport MYNET_INSTALL_ROOT='" + strings.ReplaceAll(r.root, "'", "'\\''") + "'\ngen=$(cat \"$MYNET_INSTALL_ROOT/active\")\nbin=\"$MYNET_INSTALL_ROOT/generations/$gen/bin\"\nexport PATH=\"$bin:$PATH\"\nexec \"$bin/" + prog + "\" \"$@\"\n"
+			script := "#!/bin/sh\nset -eu\nexport MYNET_INSTALL_ROOT='" + strings.ReplaceAll(r.root, "'", "'\\''") + "'\ngen=$(cat \"$MYNET_INSTALL_ROOT/active\")\nbin=\"$MYNET_INSTALL_ROOT/generations/$gen/bin\"\nexport MYNET_PREFIX=\"$MYNET_INSTALL_ROOT\" MYNET_BIN=\"$MYNET_INSTALL_ROOT/bin/mynet\"\nexport PATH=\"$bin:$PATH\"\nexec \"$bin/" + prog + "\" \"$@\"\n"
 			existing, err := os.ReadFile(entry)
 			if err == nil && string(existing) != script {
 				return fmt.Errorf("legacy executable requires migration: %s", entry)

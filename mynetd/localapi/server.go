@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"github.com/mynet-club/mynet_agent/shared/upgradeprotocol"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 	"net"
 	"net/http"
 	"strings"
@@ -447,9 +448,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
-		"daemon": "mynetd",
-		"listen": s.Addr(),
-		"role":   "transport-only",
+		"daemon":  "mynetd",
+		"version": utils.AppVersion,
+		"listen":  s.Addr(),
+		"role":    "transport-only",
 	}
 	if s.GatewayStatus != nil {
 		data["gateway"] = s.GatewayStatus()
