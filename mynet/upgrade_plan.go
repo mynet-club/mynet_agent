@@ -3,11 +3,13 @@ package mynet
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/mynet-club/mynet_agent/mynet/upgrade"
 	"github.com/mynet-club/mynet_agent/shared/utils"
@@ -68,7 +70,18 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 	if updater == "" {
 		updater = "0.0.0"
 	}
-	in := upgrade.PlanInputV2{Request: req, Installed: installed, Target: target, Generation: generation.ID, UpdaterVersion: updater, PinnedVersion: policy.PinnedVersion}
+	installMode, cliPath := resolvePlanHostContext(root, target.OS, generation.ID != "")
+	in := upgrade.PlanInputV2{
+		Request:        req,
+		Installed:      installed,
+		Target:         target,
+		InstallMode:    installMode,
+		InstallRoot:    root,
+		CLIPath:        cliPath,
+		Generation:     generation.ID,
+		UpdaterVersion: updater,
+		PinnedVersion:  policy.PinnedVersion,
+	}
 	state := utils.StateDir()
 	index := os.Getenv("MYNET_APPS_INDEX")
 	if index == "" {
@@ -167,4 +180,62 @@ func planFileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// resolvePlanHostContext derives the target device's install_mode and CLI
+// executable path from the local installation root and receipt metadata so
+// remote or local GUIs never have to guess platform paths from browser UA.
+func resolvePlanHostContext(root, targetOS string, hasV2Generation bool) (installMode, cliPath string) {
+	var receipt struct {
+		InstallMode string `json:"install_mode"`
+		Owner       string `json:"owner"`
+	}
+	if raw, err := os.ReadFile(filepath.Join(root, "receipt.json")); err == nil {
+		_ = json.Unmarshal(raw, &receipt)
+	}
+	mode := strings.TrimSpace(receipt.InstallMode)
+	owner := strings.TrimSpace(receipt.Owner)
+	switch {
+	case targetOS == "openwrt" && owner != "":
+		installMode = "openwrt-" + owner
+	case mode != "":
+		installMode = mode
+	case hasV2Generation:
+		if targetOS != "" {
+			installMode = targetOS + "-v2"
+		} else {
+			installMode = "v2"
+		}
+	default:
+		installMode = "legacy"
+	}
+
+	switch targetOS {
+	case "windows":
+		currentExe := filepath.Join(root, "current", "bin", "mynet.exe")
+		shimCmd := filepath.Join(root, "bin", "mynet.cmd")
+		if _, err := os.Stat(currentExe); err == nil {
+			cliPath = currentExe
+		} else if _, err := os.Stat(shimCmd); err == nil {
+			cliPath = shimCmd
+		} else {
+			cliPath = currentExe
+		}
+	case "openwrt":
+		v2Bin := filepath.Join(root, "bin", "mynet")
+		if _, err := os.Stat(v2Bin); err == nil {
+			cliPath = v2Bin
+		} else if _, err := os.Stat("/usr/sbin/mynet"); err == nil {
+			cliPath = "/usr/sbin/mynet"
+		} else {
+			cliPath = v2Bin
+		}
+	case "darwin", "linux":
+		cliPath = filepath.Join(root, "bin", "mynet")
+	default:
+		if root != "" {
+			cliPath = filepath.Join(root, "bin", "mynet")
+		}
+	}
+	return installMode, cliPath
 }

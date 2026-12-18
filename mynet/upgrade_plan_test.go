@@ -91,6 +91,9 @@ func TestPU13RealPlanRecalculation(t *testing.T) {
 	if err != nil || p.Health != "healthy" || p.Strategy != "components" || len(p.Changes) != 1 || p.Changes[0].To != "2.0.0" {
 		t.Fatalf("unexpected %+v %v", p, err)
 	}
+	if p.TargetOS != target.OS || p.InstallRoot != root || p.InstallMode == "" || p.CLIPath == "" {
+		t.Fatalf("expected target host metadata in plan, got target_os=%q install_mode=%q install_root=%q cli_path=%q", p.TargetOS, p.InstallMode, p.InstallRoot, p.CLIPath)
+	}
 	if err = s.CheckCurrent(utils.StateDir()); err != nil {
 		t.Fatal(err)
 	}

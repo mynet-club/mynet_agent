@@ -39,6 +39,10 @@ type PlanV2 struct {
 	Generation           string            `json:"generation"`
 	Channel              string            `json:"channel"`
 	RequestedPackage     string            `json:"requested_package,omitempty"`
+	TargetOS             string            `json:"target_os,omitempty"`
+	InstallMode          string            `json:"install_mode,omitempty"`
+	InstallRoot          string            `json:"install_root,omitempty"`
+	CLIPath              string            `json:"cli_path,omitempty"`
 	Health               string            `json:"health"`
 	Availability         string            `json:"availability"`
 	Strategy             string            `json:"strategy"`
@@ -71,6 +75,9 @@ type ChangeV2 struct {
 type PlanInputV2 struct {
 	Request        PlanRequestV2
 	Target         PackageTargetV2
+	InstallMode    string
+	InstallRoot    string
+	CLIPath        string
 	Generation     string
 	Installed      map[string]InstalledPackageV2
 	Candidates     map[string][]CandidateV2
@@ -152,7 +159,21 @@ func projectedManifest(packageName string, c CandidateV2) PackageManifestV2 {
 // PlanUpgradeV2 performs no IO. It searches combinations of installed packages,
 // allowing a coordinated upgrade when unchanged peers reject a single change.
 func PlanUpgradeV2(in PlanInputV2) PlanV2 {
-	p := PlanV2{Generation: in.Generation, Channel: in.Request.Channel, RequestedPackage: in.Request.Package, Health: "healthy", Availability: "unknown", Strategy: "none", Baseline: "unknown", IndexDigests: in.IndexDigests, ExpiresAt: in.ExpiresAt}
+	p := PlanV2{
+		Generation:       in.Generation,
+		Channel:          in.Request.Channel,
+		RequestedPackage: in.Request.Package,
+		TargetOS:         in.Target.OS,
+		InstallMode:      in.InstallMode,
+		InstallRoot:      in.InstallRoot,
+		CLIPath:          in.CLIPath,
+		Health:           "healthy",
+		Availability:     "unknown",
+		Strategy:         "none",
+		Baseline:         "unknown",
+		IndexDigests:     in.IndexDigests,
+		ExpiresAt:        in.ExpiresAt,
+	}
 	current := map[string]PackageManifestV2{}
 	unknown := len(in.Installed) == 0
 	for _, name := range sortedKeys(in.Installed) {
