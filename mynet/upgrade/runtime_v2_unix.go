@@ -105,16 +105,7 @@ func installEntryV2(root, genID, prog, src string) error {
 	}
 	entry := filepath.Join(root, "bin", prog)
 	if prog == "mynet-updater" {
-		if _, err := os.Stat(entry); errors.Is(err, os.ErrNotExist) {
-			data, err := os.ReadFile(src)
-			if err != nil {
-				return err
-			}
-			if err = putAtomicV2(entry, data, 0755); err != nil {
-				return err
-			}
-		}
-		return nil
+		return replaceUpdaterEntryV2(entry, src)
 	}
 	// All launchers resolve exactly one active pointer, including after rollback.
 	script := "#!/bin/sh\nset -eu\nexport MYNET_INSTALL_ROOT='" + strings.ReplaceAll(root, "'", "'\\''") + "'\ngen=$(cat \"$MYNET_INSTALL_ROOT/active\")\nbin=\"$MYNET_INSTALL_ROOT/generations/$gen/bin\"\nexport MYNET_PREFIX=\"$MYNET_INSTALL_ROOT\" MYNET_BIN=\"$MYNET_INSTALL_ROOT/bin/mynet\"\nexport PATH=\"$bin:$PATH\"\nexec \"$bin/" + prog + "\" \"$@\"\n"
@@ -126,6 +117,33 @@ func installEntryV2(root, genID, prog, src string) error {
 		return putAtomicV2(entry, []byte(script), 0755)
 	}
 	return err
+}
+
+func replaceUpdaterEntryV2(entry, src string) error {
+	srcSum, err := fileSHA256Hex(src)
+	if err != nil {
+		return err
+	}
+	if curSum, cerr := fileSHA256Hex(entry); cerr == nil && curSum == srcSum {
+		return nil
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return putAtomicV2(entry, data, 0755)
+}
+
+func syncUpdaterBinaryV2(root string, g GenerationV2) error {
+	rel, ok := g.Packages["mynet-updater"]
+	if !ok {
+		return nil
+	}
+	src := filepath.Join(ReleaseDirV2(root, "mynet-updater", rel.BuildID), "bin", "mynet-updater")
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
+	return replaceUpdaterEntryV2(filepath.Join(root, "bin", "mynet-updater"), src)
 }
 
 func stageExtraPackageAssetsV2(root, genID, pkgName, releaseDir string) error {

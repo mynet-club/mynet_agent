@@ -37,7 +37,7 @@ func (e ExecutorV2) stage(file string, c ChangeV2, plan *PlanV2, snap *IndexSnap
 	if plan != nil && (c.SHA256 != sum || c.Size != info.Size()) {
 		return "", r, errors.New("archive differs from plan")
 	}
-	s, err := VerifyAndStagePackageV2(file, StagePackageOptionsV2{StagingRoot: filepath.Join(e.Root, "staging"), ExpectedArchiveSHA256: sum, ExpectedTarget: &e.Target, ExpectedPackage: c.Package, ExpectedVersion: c.To, ExpectedBuildID: c.BuildID, ExpectedManifestSHA256: c.ManifestSHA256, CurrentUpdaterVersion: "1.0.0", TrustedPublicKeys: e.Keys})
+	s, err := VerifyAndStagePackageV2(file, StagePackageOptionsV2{StagingRoot: filepath.Join(e.Root, "staging"), ExpectedArchiveSHA256: sum, ExpectedTarget: &e.Target, ExpectedPackage: c.Package, ExpectedVersion: c.To, ExpectedBuildID: c.BuildID, ExpectedManifestSHA256: c.ManifestSHA256, CurrentUpdaterVersion: UpdaterVersionV2, TrustedPublicKeys: e.Keys})
 	if err != nil {
 		return "", r, err
 	}
@@ -289,6 +289,9 @@ func (e ExecutorV2) restore(tx *TransactionV2) error {
 		if err := os.Remove(active); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if err := e.restoreLegacyMigration(tx); err != nil {
+			return err
+		}
 	} else {
 		old, err := loadGeneration(e.Root, tx.Old)
 		if err != nil {
@@ -296,6 +299,9 @@ func (e ExecutorV2) restore(tx *TransactionV2) error {
 		}
 		if err = e.validate(old); err != nil {
 			return fmt.Errorf("recovery requires trusted previous generation: %w", err)
+		}
+		if err = syncUpdaterBinaryV2(e.Root, old); err != nil {
+			return err
 		}
 		if err = putAtomicV2(active, []byte(old.ID), 0644); err != nil {
 			return err
@@ -344,3 +350,4 @@ type bootRuntimeV2 struct{ RuntimeV2 }
 
 func (bootRuntimeV2) Stop([]string) error                        { return nil }
 func (bootRuntimeV2) StartAndCheck(GenerationV2, []string) error { return nil }
+func (bootRuntimeV2) StartOnly([]string) error                   { return nil }

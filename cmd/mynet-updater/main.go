@@ -24,7 +24,7 @@ import (
 func main() {
 	args := os.Args[1:]
 	if len(args) == 1 && (args[0] == "--version" || args[0] == "version") {
-		fmt.Println("mynet-updater 1.0.0")
+		fmt.Println("mynet-updater " + upgrade.UpdaterVersionV2)
 		return
 	}
 	tx, err := execute(args)
@@ -67,6 +67,7 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 			Root:         root,
 			TunReady:     func() bool { return mynet.UpgradeTunnelReady(home) },
 			PostStartGNB: func() error { return mynet.UpgradeReplayRoutes(home) },
+			CheckUTC:     func(unit string) error { return mynet.UpgradeUTCHealthy(home, unit) },
 		}),
 	}
 	opts := flag.NewFlagSet(args[0], flag.ContinueOnError)

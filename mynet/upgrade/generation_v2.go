@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// UpdaterVersionV2 is the current mynet-updater protocol and binary version.
+const UpdaterVersionV2 = "1.1.0"
+
 type ReleaseV2 struct {
 	BuildID        string `json:"build_id"`
 	Version        string `json:"version"`
@@ -162,8 +165,10 @@ type ExecutorV2 struct {
 	Target      PackageTargetV2
 	Keys        []string
 	// Runtime callbacks are provided only by the installed updater, never by a plan.
-	Runtime    RuntimeV2
-	checkpoint func(string)
+	Runtime     RuntimeV2
+	checkpoint  func(string)
+	moveHook    func(string)
+	restoreHook func(string)
 }
 
 type RuntimeV2 interface {

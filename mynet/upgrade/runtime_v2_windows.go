@@ -151,17 +151,41 @@ func installEntryV2(root, genID, prog, src string) error {
 	}
 	if prog == "mynet-updater" {
 		entry := filepath.Join(root, "bin", exeName)
-		if _, err := os.Stat(entry); errors.Is(err, os.ErrNotExist) {
-			if err := linkOrCopyFileV2(src, entry); err != nil {
-				return err
-			}
-		}
-		return nil
+		return replaceUpdaterEntryV2(entry, src)
 	}
 	// Stable Windows launcher shim resolves the single active generation pointer.
 	shimPath := filepath.Join(root, "bin", prog+".cmd")
 	shim := "@echo off\r\nsetlocal\r\nset \"MYNET_INSTALL_ROOT=" + root + "\"\r\nset /p MYNET_GEN=<\"%MYNET_INSTALL_ROOT%\\active\"\r\nset \"MYNET_PREFIX=%MYNET_INSTALL_ROOT%\"\r\nset \"MYNET_BIN=%MYNET_INSTALL_ROOT%\\bin\\mynet.cmd\"\r\n\"%MYNET_INSTALL_ROOT%\\generations\\%MYNET_GEN%\\bin\\" + exeName + "\" %*\r\n"
 	return putAtomicV2(shimPath, []byte(shim), 0755)
+}
+
+func replaceUpdaterEntryV2(entry, src string) error {
+	srcSum, err := fileSHA256Hex(src)
+	if err != nil {
+		return err
+	}
+	if curSum, cerr := fileSHA256Hex(entry); cerr == nil && curSum == srcSum {
+		return nil
+	}
+	if _, serr := os.Stat(entry); serr == nil {
+		oldEntry := entry + ".old"
+		_ = os.Remove(oldEntry)
+		_ = os.Rename(entry, oldEntry)
+	}
+	return linkOrCopyFileV2(src, entry)
+}
+
+func syncUpdaterBinaryV2(root string, g GenerationV2) error {
+	rel, ok := g.Packages["mynet-updater"]
+	if !ok {
+		return nil
+	}
+	exeName := platformExecutableNameV2("mynet-updater")
+	src := filepath.Join(ReleaseDirV2(root, "mynet-updater", rel.BuildID), "bin", exeName)
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
+	return replaceUpdaterEntryV2(filepath.Join(root, "bin", exeName), src)
 }
 
 // stageExtraPackageAssetsV2 ensures Windows-specific companion DLLs (such as

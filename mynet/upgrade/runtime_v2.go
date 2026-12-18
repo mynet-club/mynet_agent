@@ -226,9 +226,6 @@ func (r systemRuntime) Preflight(g GenerationV2, changed []string) error {
 			return fmt.Errorf("missing core component %s", p)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(r.opts.Root, "active")); err == nil && slices.Contains(changed, "mynet-updater") {
-		return errors.New("updater replacement requires bootstrap installer")
-	}
 	for name, rel := range g.Packages {
 		if _, ok := programsV2[name]; !ok && name != "mynet-gui" && name != "mynet-desktop" && name != "mynet-tray" {
 			return fmt.Errorf("unsupported package %s", name)

@@ -122,18 +122,25 @@ func DetectLegacyLayoutV2(root string) (LegacyLayoutV2, error) {
 	return info, nil
 }
 
+type legacyFileEntry struct {
+	Name   string      `json:"name"`
+	SHA256 string      `json:"sha256"`
+	Mode   os.FileMode `json:"mode"`
+}
+
 type legacyBackupRecord struct {
-	TxID      string    `json:"transaction_id"`
-	Root      string    `json:"root"`
-	BackedUp  []string  `json:"backed_up"`
-	CreatedAt time.Time `json:"created_at"`
+	TxID      string            `json:"transaction_id"`
+	Root      string            `json:"root"`
+	Planned   []legacyFileEntry `json:"planned"`
+	CreatedAt time.Time         `json:"created_at"`
 }
 
 // MigrateFromLegacy transitions a flat installation under e.Root to v2
 // generational layout without touching user conf/, var/, keys, or runtime data.
-// All packages are verified and staged before any legacy file is moved; if
-// activation or health checks fail, every backed-up binary is atomically
-// restored and previously running services are restarted.
+// All packages are verified and staged and the durable restore manifest is
+// persisted BEFORE any legacy file is moved; if activation, health checks,
+// receipt persistence, or process execution is interrupted at any point,
+// recovery idempotently restores every backed-up binary and verifies digests.
 func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx TransactionV2, err error) {
 	unlock, err := e.lock()
 	if err != nil {
@@ -171,132 +178,111 @@ func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx Transactio
 		return tx, err
 	}
 
+	defer func() {
+		if err != nil {
+			tx.Reason = err.Error()
+			if tx.Phase == "PREPARED" || tx.Phase == "ACTIVATED" || tx.Phase == "HEALTH_CHECKING" || tx.Phase == "ROLLING_BACK" {
+				err = errors.Join(err, e.restore(&tx))
+			} else if tx.Phase != "COMMITTED" {
+				err = errors.Join(err, e.record(&tx, "FAILED"))
+			}
+		}
+	}()
+
 	// Stage and verify every signed package before touching any legacy executable.
 	seen := map[string]bool{}
 	var changed []string
 	for _, f := range files {
 		name, r, serr := e.stage(f, ChangeV2{}, nil, nil)
 		if serr != nil {
-			tx.Reason = serr.Error()
-			_ = e.record(&tx, "FAILED")
 			return tx, serr
 		}
 		if seen[name] {
-			serr = errors.New("duplicate package")
-			tx.Reason = serr.Error()
-			_ = e.record(&tx, "FAILED")
-			return tx, serr
+			return tx, errors.New("duplicate package")
 		}
 		seen[name] = true
 		next.Packages[name] = r
 		changed = append(changed, name)
 	}
 	if err = e.validate(next); err != nil {
-		tx.Reason = err.Error()
-		_ = e.record(&tx, "FAILED")
 		return tx, err
 	}
 
 	// Inspect which services are currently active before stopping anything.
 	if tx.Services, err = e.Runtime.Running(changed); err != nil {
-		tx.Reason = err.Error()
-		_ = e.record(&tx, "FAILED")
 		return tx, err
 	}
 
 	backupDir := filepath.Join(e.Root, "legacy-backup", id)
 	binDir := filepath.Join(e.Root, "bin")
-	moved := make([]string, 0, len(layout.LegacyBins))
-	createdLaunchers := false
 
-	rollbackLegacy := func(cause error) error {
-		tx.Reason = cause.Error()
-		_ = e.record(&tx, "ROLLING_BACK")
-		_ = e.Runtime.Stop(tx.Services)
-		_ = os.Remove(filepath.Join(e.Root, "active"))
-		if createdLaunchers {
-			for _, prog := range managedProgramNamesV2() {
-				name := prog
-				if runtime.GOOS == "windows" {
-					name += ".exe"
-				}
-				p := filepath.Join(binDir, name)
-				if data, rerr := os.ReadFile(p); rerr == nil && isV2LauncherScript(data) {
-					_ = os.Remove(p)
-				}
+	// Persist migration intent and legacy file digests BEFORE moving any file
+	// so crash recovery at any subsequent point is deterministic and idempotent.
+	if len(layout.LegacyBins) > 0 {
+		planned := make([]legacyFileEntry, 0, len(layout.LegacyBins))
+		for _, name := range layout.LegacyBins {
+			src := filepath.Join(binDir, name)
+			st, serr := os.Stat(src)
+			if serr != nil {
+				return tx, fmt.Errorf("stat legacy %s: %w", name, serr)
 			}
-			// Remove newly bootstrapped mynet-updater only if it was not part of legacy.
-			if !slices.Contains(moved, "mynet-updater") && !slices.Contains(moved, "mynet-updater.exe") {
-				_ = os.Remove(filepath.Join(binDir, "mynet-updater"))
+			sum, herr := fileSHA256Hex(src)
+			if herr != nil {
+				return tx, fmt.Errorf("hash legacy %s: %w", name, herr)
 			}
+			mode := st.Mode().Perm()
+			if mode == 0 {
+				mode = 0755
+			}
+			planned = append(planned, legacyFileEntry{Name: name, SHA256: sum, Mode: mode})
 		}
-		var restoreErr error
-		for _, name := range moved {
-			src := filepath.Join(backupDir, name)
-			dst := filepath.Join(binDir, name)
-			_ = os.Remove(dst)
-			if rerr := os.Rename(src, dst); rerr != nil {
-				restoreErr = errors.Join(restoreErr, fmt.Errorf("restore %s: %w", name, rerr))
-			}
+		if err = os.MkdirAll(backupDir, 0755); err != nil {
+			return tx, err
 		}
-		if len(tx.Services) > 0 {
-			// Best-effort restart of original services using restored legacy binaries.
-			if rerr := restartLegacyServices(e.Runtime, tx.Services); rerr != nil {
-				restoreErr = errors.Join(restoreErr, rerr)
-			}
+		rec := legacyBackupRecord{TxID: id, Root: e.Root, Planned: planned, CreatedAt: time.Now().UTC()}
+		if err = saveJSONV2(filepath.Join(backupDir, "restore.json"), rec); err != nil {
+			return tx, err
 		}
-		_ = e.record(&tx, "ROLLED_BACK")
-		return errors.Join(cause, restoreErr)
 	}
 
 	if err = e.record(&tx, "PREPARED"); err != nil {
 		return tx, err
 	}
 	if err = e.Runtime.Stop(tx.Services); err != nil {
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
 
-	if len(layout.LegacyBins) > 0 {
-		if err = os.MkdirAll(backupDir, 0755); err != nil {
-			return tx, rollbackLegacy(err)
+	for _, name := range layout.LegacyBins {
+		src := filepath.Join(binDir, name)
+		dst := filepath.Join(backupDir, name)
+		if err = os.Rename(src, dst); err != nil {
+			return tx, fmt.Errorf("backup legacy %s: %w", name, err)
 		}
-		for _, name := range layout.LegacyBins {
-			src := filepath.Join(binDir, name)
-			dst := filepath.Join(backupDir, name)
-			if err = os.Rename(src, dst); err != nil {
-				return tx, rollbackLegacy(fmt.Errorf("backup legacy %s: %w", name, err))
-			}
-			moved = append(moved, name)
-		}
-		rec := legacyBackupRecord{TxID: id, Root: e.Root, BackedUp: slices.Clone(moved), CreatedAt: time.Now().UTC()}
-		if err = saveJSONV2(filepath.Join(backupDir, "restore.json"), rec); err != nil {
-			return tx, rollbackLegacy(err)
+		if e.moveHook != nil {
+			e.moveHook(name)
 		}
 	}
 
 	if err = e.Runtime.Preflight(next, changed); err != nil {
-		createdLaunchers = true
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
-	createdLaunchers = true
-
 	if err = saveJSONV2(filepath.Join(e.Root, "generations", next.ID+".json"), next); err != nil {
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
 	if err = putAtomicV2(filepath.Join(e.Root, "active"), []byte(next.ID), 0644); err != nil {
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
 	if err = e.record(&tx, "ACTIVATED"); err != nil {
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
 	if err = e.record(&tx, "HEALTH_CHECKING"); err != nil {
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
 	if err = e.Runtime.StartAndCheck(next, tx.Services); err != nil {
-		return tx, rollbackLegacy(err)
+		return tx, err
 	}
 
-	// Persist installation receipt reflecting v2 ownership.
+	// Persist installation receipt reflecting v2 ownership; failure must roll back.
 	receipt := InstallReceiptV2{
 		Schema:             2,
 		Edition:            inferEditionFromPackages(next.Packages),
@@ -310,12 +296,118 @@ func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx Transactio
 	if layout.IsLegacy {
 		receipt.LegacyBackupDir = backupDir
 	}
-	_ = SaveInstallReceiptV2(e.Root, receipt)
+	if err = SaveInstallReceiptV2(e.Root, receipt); err != nil {
+		return tx, fmt.Errorf("save install receipt: %w", err)
+	}
+	if e.checkpoint != nil {
+		e.checkpoint("BEFORE_COMMIT")
+	}
 
 	if err = e.record(&tx, "COMMITTED"); err != nil {
 		return tx, err
 	}
 	return tx, nil
+}
+
+// restoreLegacyMigration idempotently restores legacy flat binaries recorded in
+// legacy-backup/<tx.ID>/restore.json. Backup files are copied atomically rather
+// than destructively moved so that even an interrupted rollback can be retried
+// safely on the next recovery pass. mynet-updater itself is preserved so the
+// recovery tool remains executable across retries.
+func (e ExecutorV2) restoreLegacyMigration(tx *TransactionV2) error {
+	if tx == nil || tx.ID == "" {
+		return nil
+	}
+	backupDir := filepath.Join(e.Root, "legacy-backup", tx.ID)
+	restorePath := filepath.Join(backupDir, "restore.json")
+	raw, err := os.ReadFile(restorePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read legacy restore manifest: %w", err)
+	}
+	var rec legacyBackupRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return fmt.Errorf("parse legacy restore manifest: %w", err)
+	}
+	binDir := filepath.Join(e.Root, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		return err
+	}
+	// Remove generated v2 launcher scripts without touching mynet-updater itself.
+	for _, prog := range managedProgramNamesV2() {
+		if prog == "mynet-updater" {
+			continue
+		}
+		name := platformExecutableNameV2(prog)
+		p := filepath.Join(binDir, name)
+		if data, rerr := os.ReadFile(p); rerr == nil && isV2LauncherScript(data) {
+			if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove v2 launcher %s: %w", name, rmErr)
+			}
+		}
+	}
+
+	for _, entry := range rec.Planned {
+		if e.restoreHook != nil {
+			e.restoreHook(entry.Name)
+		}
+		bak := filepath.Join(backupDir, entry.Name)
+		dst := filepath.Join(binDir, entry.Name)
+		if _, serr := os.Stat(bak); serr == nil {
+			gotBak, herr := fileSHA256Hex(bak)
+			if herr != nil {
+				return fmt.Errorf("hash backup %s: %w", entry.Name, herr)
+			}
+			if entry.SHA256 != "" && gotBak != entry.SHA256 {
+				return fmt.Errorf("backup digest mismatch for %s", entry.Name)
+			}
+			data, rerr := os.ReadFile(bak)
+			if rerr != nil {
+				return fmt.Errorf("read backup %s: %w", entry.Name, rerr)
+			}
+			mode := entry.Mode
+			if mode == 0 {
+				mode = 0755
+			}
+			if werr := putAtomicV2(dst, data, mode); werr != nil {
+				return fmt.Errorf("restore %s: %w", entry.Name, werr)
+			}
+			if entry.SHA256 != "" {
+				gotDst, herr := fileSHA256Hex(dst)
+				if herr != nil || gotDst != entry.SHA256 {
+					return fmt.Errorf("restored digest mismatch for %s", entry.Name)
+				}
+			}
+		} else if errors.Is(serr, os.ErrNotExist) {
+			// File was not yet moved to backupDir (crash occurred before this move).
+			// Verify the original file in binDir is still intact.
+			gotDst, herr := fileSHA256Hex(dst)
+			if herr != nil {
+				return fmt.Errorf("missing legacy binary %s (neither in backup nor bin): %w", entry.Name, herr)
+			}
+			if entry.SHA256 != "" && gotDst != entry.SHA256 {
+				return fmt.Errorf("legacy binary %s digest mismatch", entry.Name)
+			}
+		} else {
+			return fmt.Errorf("stat backup %s: %w", entry.Name, serr)
+		}
+	}
+
+	// Remove any receipt written for the aborted migration generation.
+	if receipt, rerr := LoadInstallReceiptV2(e.Root); rerr == nil && receipt.Generation != "" && receipt.Generation == tx.Next {
+		if rmErr := os.Remove(filepath.Join(e.Root, "receipt.json")); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove aborted receipt: %w", rmErr)
+		}
+	}
+
+	if len(tx.Services) > 0 {
+		if rerr := restartLegacyServices(e.Runtime, tx.Services); rerr != nil {
+			return fmt.Errorf("restart legacy services: %w", rerr)
+		}
+	}
+	return nil
 }
 
 func inferEditionFromPackages(pkgs map[string]ReleaseV2) string {

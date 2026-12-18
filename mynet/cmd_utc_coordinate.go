@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc"
@@ -116,4 +118,49 @@ func cmdUTCCoordinate(args []string) int {
 	default:
 		return 2
 	}
+}
+
+// UpgradeUTCHealthy probes the local UTC control plane after an upgrade.
+// It checks only local sockets/processes and never depends on external internet
+// or remote peer reachability.
+func UpgradeUTCHealthy(home, unit string) error {
+	switch unit {
+	case "utcd":
+		sock := resolveUTCDControlSocket(home)
+		if sock == "" {
+			return fmt.Errorf("utcd control socket not ready")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := utc.UTCDStatus(ctx, sock)
+		return err
+	case "utc-edge":
+		if sock := os.Getenv("MYNET_UTC_EDGE_SOCK"); sock != "" {
+			conn, err := net.DialTimeout("unix", sock, 2*time.Second)
+			if err != nil {
+				return fmt.Errorf("utc-edge control socket not ready: %w", err)
+			}
+			_ = conn.Close()
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func resolveUTCDControlSocket(home string) string {
+	if s := os.Getenv("MYNET_UTC_CONTROL_SOCK"); s != "" {
+		return s
+	}
+	var candidates []string
+	if home != "" {
+		candidates = append(candidates, filepath.Join(home, "var", "utc", "control.sock"))
+	}
+	candidates = append(candidates, "/run/utc/control.sock", "/var/run/utc/control.sock")
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
 }
