@@ -100,7 +100,7 @@ func QueueServiceUpgradeV2(ctx context.Context, action string, req ExecuteReques
 	sum := sha256.Sum256([]byte(req.Key))
 	unit := fmt.Sprintf("mynet-update-%x", sum[:12])
 	argv := []string{"--quiet", "--collect", "--no-block", "--unit=" + unit}
-	for _, key := range []string{"MYNET_HOME", "MYNET_APPS_INDEX"} {
+	for _, key := range []string{"MYNET_HOME", "MYNET_APPS_INDEX", "MYNET_INSTALL_ROOT"} {
 		if v := os.Getenv(key); v != "" {
 			argv = append(argv, "--setenv="+key+"="+v)
 		}

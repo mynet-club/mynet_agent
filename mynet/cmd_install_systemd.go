@@ -181,6 +181,12 @@ func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int
 		return 1
 	}
 	if enable {
+		if root != "" {
+			if _, err := runSystemctl("enable", managedRecoveryUnit); err != nil {
+				fmt.Fprintf(os.Stderr, "systemctl enable %s: %v\n", managedRecoveryUnit, err)
+				return 1
+			}
+		}
 		if _, err := runSystemctl("enable", "--now", "mynetd", "mynet_gnb"); err != nil {
 			fmt.Fprintf(os.Stderr, "systemctl enable --now: %v\n", err)
 			return 1

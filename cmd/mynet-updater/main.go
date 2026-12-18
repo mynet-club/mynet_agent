@@ -57,7 +57,18 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 		}
 	}
 	root := upgrade.InstallRootV2()
-	executor := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2(root, func() bool { return mynet.UpgradeTunnelReady(utils.GetMyNetHome()) })}
+	home := utils.GetMyNetHome()
+	executor := upgrade.ExecutorV2{
+		Root:   root,
+		State:  utils.StateDir(),
+		Target: upgrade.HostTargetV2(),
+		Keys:   upgrade.TrustedReleasePublicKeys,
+		Runtime: upgrade.NewRuntimeV2WithOptions(upgrade.RuntimeOptionsV2{
+			Root:         root,
+			TunReady:     func() bool { return mynet.UpgradeTunnelReady(home) },
+			PostStartGNB: func() error { return mynet.UpgradeReplayRoutes(home) },
+		}),
+	}
 	opts := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
 	case "recover":
@@ -85,10 +96,27 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 			return tx, errors.New("rollback requires --generation and --key")
 		}
 		return executor.Rollback(*generation, *key)
+	case "migrate":
+		file := opts.String("from-file", "", "signed package or packages directory")
+		dir := opts.String("from-dir", "", "signed packages directory")
+		key := opts.String("key", "", "idempotency key")
+		if err := opts.Parse(args[1:]); err != nil || opts.NArg() != 0 || (*file == "") == (*dir == "") {
+			return tx, errors.New("migrate requires --from-file or --from-dir")
+		}
+		path := *file
+		if path == "" {
+			path = *dir
+		}
+		files, err := packageFiles(path)
+		if err != nil {
+			return tx, err
+		}
+		return executor.MigrateFromLegacy(files, *key)
 	case "install":
 		file := opts.String("from-file", "", "signed package or packages directory")
 		dir := opts.String("from-dir", "", "signed packages directory")
 		key := opts.String("key", "", "idempotency key")
+		migrate := opts.Bool("migrate", false, "migrate an existing legacy flat installation")
 		if err := opts.Parse(args[1:]); err != nil || opts.NArg() != 0 || (*file == "") == (*dir == "") {
 			return tx, errors.New("install requires --from-file or --from-dir")
 		}
@@ -99,6 +127,9 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 		files, err := packageFiles(path)
 		if err != nil {
 			return tx, err
+		}
+		if *migrate {
+			return executor.MigrateFromLegacy(files, *key)
 		}
 		return executor.Apply(files, nil, nil, *key)
 	case "run":

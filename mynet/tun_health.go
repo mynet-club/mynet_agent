@@ -162,3 +162,21 @@ func UpgradeTunnelReady(home string) bool {
 	h := currentTunHealth(home)
 	return !h.Checked || h.Healthy()
 }
+
+// UpgradeReplayRoutes idempotently replays local OS routes from cached bundle
+// or local intent after GNB restarts during an upgrade. It never touches the
+// network and returns nil when no node configuration exists on this host.
+func UpgradeReplayRoutes(home string) error {
+	if home == "" {
+		return nil
+	}
+	hasBundle := fileExists(filepath.Join(home, "var", "bundle.json"))
+	hasIntent := fileExists(filepath.Join(home, "conf", "local", "intent.json"))
+	if !hasBundle && !hasIntent {
+		return nil
+	}
+	if rc := cmdApply([]string{"--auto"}); rc != 0 {
+		return fmt.Errorf("replay routes failed (exit %d)", rc)
+	}
+	return nil
+}

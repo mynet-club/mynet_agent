@@ -43,6 +43,9 @@ func assertSystemdUnitsEmbedded() error {
 			return fmt.Errorf("单元 %s 缺 [Service] 段", n)
 		}
 	}
+	if !containsLine(unitMynetRecover, "ExecStart=") || !containsLine(unitMynetRecover, "[Service]") {
+		return fmt.Errorf("单元 mynet-recover 未完整嵌入")
+	}
 
 	return nil
 }
