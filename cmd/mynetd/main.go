@@ -9,6 +9,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -135,6 +137,34 @@ func parseHostList(s string) []string {
 	return out
 }
 
+// resolveUpgradeOperatorToken returns the privileged local operator bearer token for
+// v2 upgrade/rollback write endpoints. It prefers MYNET_UPGRADE_OPERATOR_TOKEN and
+// otherwise persists a 0600 random token under $MYNET_HOME/var/upgrade-operator.token
+// for local privileged operators (OpenWrt rpcd, Desktop/Tray shell) without exposing it to WebUI.
+func resolveUpgradeOperatorToken() string {
+	if tok := strings.TrimSpace(os.Getenv("MYNET_UPGRADE_OPERATOR_TOKEN")); len(tok) >= 32 {
+		return tok
+	}
+	varDir := shared.VarDir()
+	if strings.TrimSpace(varDir) == "" {
+		return ""
+	}
+	tokPath := filepath.Join(varDir, "upgrade-operator.token")
+	if raw, err := os.ReadFile(tokPath); err == nil {
+		if tok := strings.TrimSpace(string(raw)); len(tok) >= 32 {
+			return tok
+		}
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return ""
+	}
+	tok := hex.EncodeToString(buf[:])
+	_ = os.MkdirAll(varDir, 0700)
+	_ = os.WriteFile(tokPath, []byte(tok+"\n"), 0600)
+	return tok
+}
+
 func runAgent(ctx context.Context) {
 	api := localapi.NewServer(localapi.Config{
 		Listen: *flagListen,
@@ -190,7 +220,7 @@ func runAgent(ctx context.Context) {
 	api.UpgradeRun = upgradeMgr.RunNow
 	api.UpgradeClientHello = upgradeMgr.RecordClientHello
 	api.UpgradePlan = upgradeMgr.Plan
-	api.UpgradeOperatorToken = strings.TrimSpace(os.Getenv("MYNET_UPGRADE_OPERATOR_TOKEN"))
+	api.UpgradeOperatorToken = resolveUpgradeOperatorToken()
 	api.UpgradeExecuteV2 = upgradeMgr.ExecuteV2
 	api.UpgradeStatusV2 = upgradeMgr.StatusV2
 

@@ -13,12 +13,16 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
 func defaultManagedRootV2() string {
 	if runtime.GOOS == "darwin" {
 		return "/Library/Application Support/MyNet"
+	}
+	if IsOpenWrtV2() {
+		return OpenWrtDefaultRootV2
 	}
 	return "/opt/mynet"
 }
@@ -50,6 +54,9 @@ func controlV2(action, unit string) error {
 	defer cancel()
 	switch runtime.GOOS {
 	case "linux":
+		if IsOpenWrtV2() {
+			return controlOpenWrtProcdV2(ctx, action, unit)
+		}
 		return exec.CommandContext(ctx, "/usr/bin/systemctl", action, unit+".service").Run()
 	case "darwin":
 		label, ok := darwinLaunchdLabelV2(unit)
@@ -130,6 +137,16 @@ func queueServiceUpgradePlatformV2(ctx context.Context, executable, action strin
 	unit := fmt.Sprintf("mynet-update-%x", sum[:12])
 	switch runtime.GOOS {
 	case "linux":
+		if IsOpenWrtV2() {
+			cmd := exec.Command(executable, args...)
+			cmd.Env = os.Environ()
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if err := cmd.Start(); err != nil {
+				return nil, err
+			}
+			_ = cmd.Process.Release()
+			return map[string]string{"phase": "QUEUED", "unit": unit}, nil
+		}
 		argv := []string{"--quiet", "--collect", "--no-block", "--unit=" + unit}
 		for _, key := range []string{"MYNET_HOME", "MYNET_APPS_INDEX", "MYNET_INSTALL_ROOT"} {
 			if v := os.Getenv(key); v != "" {
