@@ -91,18 +91,22 @@ case "$kind" in
         [ -f scripts/gnb-dist.sh ] || { echo "请从 mynet_gnb 仓库运行" >&2; exit 1; }
         gnb_os=$os
         [ "$os" != windows ] || gnb_os=mingw
+        set --
         case "$os" in
             linux|darwin)
                 [ "$os" = "$native_os" ] && [ "$arch" = "$native_arch" ] || {
                     echo "GNB $os/$arch 需要匹配的本机构建机" >&2; exit 1;
                 } ;;
             windows)
-                [ "$arch" = amd64 ] || { echo "Windows GNB 只支持 amd64" >&2; exit 1; } ;;
-            openwrt) : ;;
+                [ "$arch" = amd64 ] || { echo "Windows GNB 只支持 amd64" >&2; exit 1; }
+                set -- --make-var "CC=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}"                     --make-var "WINDRES=${PACKAGE_WINDRES:-x86_64-w64-mingw32-windres}" ;;
+            openwrt)
+                : "${PACKAGE_CC:?set PACKAGE_CC to the SDK C compiler}" "${PACKAGE_SDK_SERIES:?set PACKAGE_SDK_SERIES}"
+                set -- --make-var "CC=$PACKAGE_CC" ;;
             *) echo "不支持的 GNB 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
         sh scripts/gnb-dist.sh --channel main --os "$gnb_os" --arch "$arch" \
-            --sdk-series "${PACKAGE_SDK_SERIES:-}" --tag "v$version" --out "$stage/gnb"
+            --sdk-series "${PACKAGE_SDK_SERIES:-}" --tag "v$version" --out "$stage/gnb" "$@"
         commit=$(sed -n 's/^release_source_commit=//p' "$stage/gnb/MANIFEST")
         for name in gnb gnb_ctl gnb_es gnb_crypto; do cp "$stage/gnb/$name$ext" "$payload/bin/"; done
         if [ "$os" = windows ]; then

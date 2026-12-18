@@ -34,7 +34,7 @@ func TestPackCandidateAndArchiveSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := upgrade.PackageBuildSpecV2{Package: "utc-client", Version: "2.0.0", BuildID: "test-build", GitCommit: strings.Repeat("a", 40),
-		Target: upgrade.PackageTargetV2{OS: "linux", Arch: "amd64", Libc: "glibc"}}
+		Target: upgrade.PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}}
 	if err := pack(spec, payload, out, "beta", key, "", ""); err != nil {
 		t.Fatal(err)
 	}

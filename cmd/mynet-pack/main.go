@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"debug/buildinfo"
+	"debug/elf"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -218,6 +219,10 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit stri
 			if err := verifyAgentBuild(path, name, *spec); err != nil {
 				return err
 			}
+		} else if spec.Target.OS == "linux" || spec.Target.OS == "openwrt" {
+			if err := verifyELFTarget(path, spec.Target); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -260,6 +265,36 @@ func verifyAgentBuild(path, name string, spec upgrade.PackageBuildSpecV2) error 
 		!slices.Contains(strings.Fields(settings["-ldflags"]), "github.com/mynet-club/mynet_agent/shared/utils.AppVersion="+spec.Version) ||
 		(tag != "" && !slices.Contains(strings.Split(settings["-tags"], ","), tag)) {
 		return fmt.Errorf("%s does not belong to build %s for %s/%s", name, spec.BuildID, spec.Target.OS, spec.Target.Arch)
+	}
+	return nil
+}
+
+func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
+	exe, err := elf.Open(path)
+	if err != nil {
+		return fmt.Errorf("open target ELF: %w", err)
+	}
+	defer exe.Close()
+	machine := map[string]elf.Machine{
+		"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64,
+		"arm": elf.EM_ARM, "armv7": elf.EM_ARM, "mips": elf.EM_MIPS, "mipsel": elf.EM_MIPS,
+	}[target.Arch]
+	if machine == 0 || exe.Machine != machine ||
+		(target.Arch == "mipsel" && exe.Data != elf.ELFDATA2LSB) ||
+		(target.Arch == "mips" && exe.Data != elf.ELFDATA2MSB) {
+		return fmt.Errorf("%s does not match target architecture %s", path, target.Arch)
+	}
+	// A static executable has no dependency on the target's libc.
+	if interp := exe.Section(".interp"); interp != nil {
+		raw, err := interp.Data()
+		if err != nil {
+			return err
+		}
+		isMusl := bytes.Contains(raw, []byte("ld-musl-"))
+		isGlibc := bytes.Contains(raw, []byte("ld-linux"))
+		if (target.Libc == "musl" && !isMusl) || (target.Libc == "glibc" && !isGlibc) || target.Libc == "none" {
+			return fmt.Errorf("%s ELF interpreter does not match target libc %s", path, target.Libc)
+		}
 	}
 	return nil
 }
