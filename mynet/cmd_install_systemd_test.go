@@ -204,14 +204,14 @@ func TestPU17ManagedSystemdUnits(t *testing.T) {
 	daemon := readUnit("mynetd")
 	recovery := readUnit(managedRecoveryUnit)
 	for _, svc := range []string{gnb, daemon} {
-		if !strings.Contains(svc, "Requires=mynet-recover.service\nAfter=mynet-recover.service") {
+		if !strings.Contains(svc, "Requires=mynet-recover.service\nAfter=mynet-recover.service") || !strings.Contains(svc, "Environment="+unitArgument("MYNET_PREFIX="+root)) {
 			t.Fatalf("missing recovery prerequisite %s", svc)
 		}
 	}
 	if !strings.Contains(gnb, "ExecStart="+mynetBin+" utc driver-run --binary "+gnbBin) {
 		t.Fatal("GNB does not use stable managed launcher")
 	}
-	if !strings.Contains(daemon, "ExecStart="+unitArgument(filepath.Join(bin, "mynetd"))) {
+	if !strings.Contains(daemon, "ExecStart="+unitArgument(filepath.Join(bin, "mynetd"))) || !strings.Contains(daemon, "Environment="+unitArgument("MYNET_BIN="+mynetBin)) {
 		t.Fatal("daemon does not use stable managed launcher")
 	}
 	if !strings.Contains(recovery, "Before=mynetd.service mynet_gnb.service") || strings.Contains(recovery, "Requires=") || strings.Contains(recovery, "After=") || !strings.Contains(recovery, "RemainAfterExit=yes") {

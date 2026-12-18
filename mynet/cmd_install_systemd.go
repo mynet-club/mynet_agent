@@ -272,9 +272,13 @@ func writeSystemdUnitsForInstall(unitDir, gnbBin, home, mynetBin, root string) e
 		body, _ := systemdUnit(u)
 		if root != "" {
 			body = strings.Replace(body, "[Unit]", "[Unit]\nRequires=mynet-recover.service\nAfter=mynet-recover.service", 1)
+			env := "[Service]\nEnvironment=" + unitArgument("MYNET_PREFIX="+root)
 			if u == "mynetd" {
+				env += "\nEnvironment=" + unitArgument("MYNET_BIN="+mynetBin)
 				body = strings.Replace(body, "ExecStart=/opt/mynet/bin/mynetd", "ExecStart="+unitArgument(filepath.Join(root, "bin", "mynetd")), 1)
 			}
+			body = strings.Replace(body, "[Service]", env, 1)
+			body = strings.Replace(body, "Environment=MYNET_HOME=__MYNET_HOME__", "Environment="+unitArgument("MYNET_HOME="+home), 1)
 		}
 		if u == "mynet_gnb" {
 			body = strings.ReplaceAll(body, "/usr/local/bin/gnb", gnbBin)
@@ -301,7 +305,6 @@ func writeSystemdUnitsForInstall(unitDir, gnbBin, home, mynetBin, root string) e
 
 // gnbConfPath 在 cmd_helpers.go（无 build-tag，迁移命令与 install 共用）。
 
-// runSystemctl 调 systemd。
 const managedRecoveryUnit = "mynet-recover"
 
 func managedSystemdRoot(prefix string) (string, error) {
@@ -324,6 +327,7 @@ func unitArgument(path string) string {
 	return strconv.Quote(strings.ReplaceAll(path, "%", "%%"))
 }
 
+// runSystemctl 调 systemd。
 func runSystemctl(args ...string) ([]byte, error) {
 	return exec.Command("systemctl", args...).CombinedOutput()
 }
