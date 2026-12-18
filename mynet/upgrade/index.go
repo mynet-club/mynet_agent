@@ -124,7 +124,7 @@ func newIndexClient(rawURL string, hc HTTPDoer) (*indexClient, error) {
 	return &indexClient{hc: hc, base: base, timeout: indexTimeout}, nil
 }
 
-func (c *indexClient) getJSON(path string, out any) error {
+func (c *indexClient) getBytes(path string) ([]byte, error) {
 	url := path
 	if !strings.HasPrefix(path, "http://") && !strings.HasPrefix(path, "https://") {
 		url = c.base + path
@@ -132,25 +132,36 @@ func (c *indexClient) getJSON(path string, out any) error {
 
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("构造请求: %w", err)
+		return nil, fmt.Errorf("构造请求: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", url, err)
+		return nil, fmt.Errorf("GET %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxIndexBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxIndexBytes+1))
 	if err != nil {
-		return fmt.Errorf("读 %s 响应: %w", url, err)
+		return nil, fmt.Errorf("读 %s 响应: %w", url, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s 返回 %d: %s", url, resp.StatusCode, truncate(string(raw), 200))
+		return nil, fmt.Errorf("GET %s 返回 %d: %s", url, resp.StatusCode, truncate(string(raw), 200))
+	}
+	if len(raw) > maxIndexBytes {
+		return nil, fmt.Errorf("索引超过大小限制")
+	}
+	return raw, nil
+}
+
+func (c *indexClient) getJSON(path string, out any) error {
+	raw, err := c.getBytes(path)
+	if err != nil {
+		return err
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("解析 %s: %w（原文 %s）", url, err, truncate(string(raw), 200))
+		return fmt.Errorf("解析 %s: %w（原文 %s）", path, err, truncate(string(raw), 200))
 	}
 	return nil
 }
