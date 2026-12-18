@@ -49,6 +49,11 @@ func HostTargetV2() PackageTargetV2 {
 	case "openwrt":
 		t.Libc = "musl"
 		t.SDKSeries = HostOpenWrtSeries()
+		// openwrt/amd64 仅有单一 x86_64 架构，保持 abi 为空以兼容已发布的 RC.15 索引与安装器；
+		// 其余多变体架构（arm64/armv7/mipsel/mips 等）透传 DISTRIB_ARCH 区分原生包 ABI。
+		if abi := HostOpenWrtABI(); abi != "" && t.Arch != "amd64" && abi != "x86_64" {
+			t.ABI = abi
+		}
 	}
 	return t
 }

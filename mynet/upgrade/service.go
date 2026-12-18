@@ -11,6 +11,7 @@ package upgrade
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -149,7 +150,16 @@ func (s *Service) Upgrade(comp Component) error {
 	return s.InstallDriver(comp)
 }
 
-var openWrtReleasePath = "/etc/openwrt_release"
+var (
+	openWrtReleasePath   = "/etc/openwrt_release"
+	openWrtOSReleasePath = "/etc/os-release"
+	openWrtOpkgFeedsPath = "/etc/opkg/distfeeds.conf"
+	openWrtApkReposPaths = []string{
+		"/etc/apk/repositories",
+		"/etc/apk/repositories.d/distfeeds.list",
+	}
+	reOpenWrtFeedSeries = regexp.MustCompile(`/releases/([0-9]+\.[0-9]+)(?:\.[0-9]+)?(?:/|$)`)
+)
 
 // IsOpenWrtHost 判断当前宿主机是否为 OpenWrt（存在 /etc/openwrt_release）。
 func IsOpenWrtHost() bool {
@@ -160,14 +170,74 @@ func IsOpenWrtHost() bool {
 	return err == nil
 }
 
-// HostOpenWrtSeries 提取 OpenWrt 主次发行系列（如 "23.05"、"24.10"、"25.12"）。
-// 非 OpenWrt 或无法解析时返回空串。
+// HostOpenWrtSeries 按确定性优先级提取 OpenWrt 主次发行系列（如 "23.05"、"24.10"、"25.12"）：
+//  1. 显式环境变量覆盖 MYNET_OPENWRT_SERIES（若为合法 major.minor）；
+//  2. /etc/openwrt_release 中的 DISTRIB_RELEASE；
+//  3. /etc/os-release 中的 VERSION_ID；
+//  4. /etc/opkg/distfeeds.conf 与 /etc/apk/repositories* 中的 /releases/<major>.<minor>（多源冲突时返回空串）。
+//
+// 不将 SNAPSHOT 默认映射为固定系列，不从内核版本猜测，也不硬编码任何第三方固件品牌或机型。
 func HostOpenWrtSeries() string {
+	if override := strings.TrimSpace(os.Getenv("MYNET_OPENWRT_SERIES")); override != "" {
+		if s := parseMajorMinorSeries(override); s != "" {
+			return s
+		}
+	}
+	if raw, err := os.ReadFile(openWrtReleasePath); err == nil {
+		if s := ParseOpenWrtSeries(string(raw)); s != "" {
+			return s
+		}
+	}
+	if raw, err := os.ReadFile(openWrtOSReleasePath); err == nil {
+		if s := ParseOSReleaseSeries(string(raw)); s != "" {
+			return s
+		}
+	}
+	var feedContents []string
+	if raw, err := os.ReadFile(openWrtOpkgFeedsPath); err == nil {
+		feedContents = append(feedContents, string(raw))
+	}
+	for _, p := range openWrtApkReposPaths {
+		if raw, err := os.ReadFile(p); err == nil {
+			feedContents = append(feedContents, string(raw))
+		}
+	}
+	if len(feedContents) > 0 {
+		return ParseOpenWrtFeedsSeries(strings.Join(feedContents, "\n"))
+	}
+	return ""
+}
+
+// HostOpenWrtABI 提取 OpenWrt 宿主机原生包架构标识（如 "aarch64_cortex-a53"、"aarch64_generic"、"x86_64"）。
+// 优先采用显式环境变量 MYNET_OPENWRT_ABI，其次读取 /etc/openwrt_release 中的 DISTRIB_ARCH。
+func HostOpenWrtABI() string {
+	if override := strings.TrimSpace(os.Getenv("MYNET_OPENWRT_ABI")); override != "" {
+		override = strings.ToLower(override)
+		if reTargetABIV2.MatchString(override) {
+			return override
+		}
+	}
 	raw, err := os.ReadFile(openWrtReleasePath)
 	if err != nil {
 		return ""
 	}
-	return ParseOpenWrtSeries(string(raw))
+	return ParseOpenWrtABI(string(raw))
+}
+
+// ParseOpenWrtABI 从 /etc/openwrt_release 内容中提取合法的 DISTRIB_ARCH。
+func ParseOpenWrtABI(releaseContent string) string {
+	for _, line := range strings.Split(releaseContent, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "DISTRIB_ARCH=") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "DISTRIB_ARCH="))
+			val = strings.ToLower(strings.Trim(val, `"'`))
+			if reTargetABIV2.MatchString(val) {
+				return val
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 // ParseOpenWrtSeries 从 /etc/openwrt_release 内容或版本号串中提取 major.minor（如 "25.12"）。
@@ -181,7 +251,48 @@ func ParseOpenWrtSeries(releaseContent string) string {
 			break
 		}
 	}
-	parts := strings.Split(val, ".")
+	return parseMajorMinorSeries(val)
+}
+
+// ParseOSReleaseSeries 从 /etc/os-release 内容中提取 VERSION_ID 对应的 major.minor。
+func ParseOSReleaseSeries(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "VERSION_ID=") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "VERSION_ID="))
+			val = strings.Trim(val, `"'`)
+			return parseMajorMinorSeries(val)
+		}
+	}
+	return ""
+}
+
+// ParseOpenWrtFeedsSeries 从 opkg distfeeds.conf 或 apk repositories 中提取唯一的 /releases/<major>.<minor>。
+// 若无匹配或存在多个冲突的发行系列（如同时混配 23.05 与 24.10），返回空串。
+func ParseOpenWrtFeedsSeries(content string) string {
+	found := ""
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, m := range reOpenWrtFeedSeries.FindAllStringSubmatch(line, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			series := m[1]
+			if found == "" {
+				found = series
+			} else if found != series {
+				return ""
+			}
+		}
+	}
+	return found
+}
+
+func parseMajorMinorSeries(val string) string {
+	parts := strings.Split(strings.TrimSpace(val), ".")
 	if len(parts) < 2 {
 		return ""
 	}

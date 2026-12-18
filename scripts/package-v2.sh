@@ -53,8 +53,12 @@ case "$kind" in
     mynet-agent|mynet-updater)
         [ "$repo" = "$tool_root" ] || { echo "请从 mynet_agent 仓库运行" >&2; exit 1; }
         check_source
-        goos=$os goarch=$arch tags=
-        [ "$arch" != mipsel ] || goarch=mipsle
+        goos=$os goarch=$arch goarm= tags=
+        case "$arch" in
+            mipsel) goarch=mipsle ;;
+            mips64el) goarch=mips64le ;;
+            armv7|armv7-hardfp|armv7-softfp) goarch=arm goarm=7 ;;
+        esac
         [ "$os" != openwrt ] || goos=linux
         if [ "$kind" = mynet-agent ]; then
             programs="mynet mynetd"
@@ -89,9 +93,15 @@ case "$kind" in
         fi
         module=github.com/mynet-club/mynet_agent
         for name in $programs; do
-            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -buildvcs=true -tags "$tags" \
+            GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -buildvcs=true -tags "$tags" \
                 -ldflags "-s -w -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.GnbBaseline=${GNB_BASELINE:-dev} -X $module/shared/utils.GnbPatchStack=${GNB_PATCHES:-dev} -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
                 -o "$payload/bin/$name$ext" "./cmd/$name"
+            go version -m "$payload/bin/$name$ext" >/dev/null
+            if [ "$os" = linux ] || [ "$os" = openwrt ]; then
+                if command -v readelf >/dev/null 2>&1; then
+                    readelf -S "$payload/bin/$name$ext" >/dev/null
+                fi
+            fi
         done
         check_source
         ;;
@@ -101,7 +111,13 @@ case "$kind" in
         [ "$os" != windows ] || gnb_os=mingw
         set --
         case "$os" in
-            linux|darwin)
+            linux)
+                if [ "$os" != "$native_os" ] || [ "$arch" != "$native_arch" ]; then
+                    : "${PACKAGE_CC:?交叉构建 Linux GNB 需设置 PACKAGE_CC}"
+                    set -- --make-var "CC=$PACKAGE_CC"
+                    [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP"
+                fi ;;
+            darwin)
                 [ "$os" = "$native_os" ] && [ "$arch" = "$native_arch" ] || {
                     echo "GNB $os/$arch 需要匹配的本机构建机" >&2; exit 1;
                 } ;;
@@ -109,10 +125,13 @@ case "$kind" in
                 [ "$arch" = amd64 ] || { echo "Windows GNB 只支持 amd64" >&2; exit 1; }
                 # Match mynet_gnb build_windows.yml for MinGW.
                 export CFLAGS="${CFLAGS:-} -DSIGALRM=14"
-                set -- --make-var "CC=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}"                     --make-var "WINDRES=${PACKAGE_WINDRES:-x86_64-w64-mingw32-windres}" ;;
+                set -- --make-var "CC=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}" \
+                    --make-var "WINDRES=${PACKAGE_WINDRES:-x86_64-w64-mingw32-windres}" ;;
             openwrt)
                 : "${PACKAGE_CC:?set PACKAGE_CC to the SDK C compiler}" "${PACKAGE_SDK_SERIES:?set PACKAGE_SDK_SERIES}"
-                set -- --make-var "CC=$PACKAGE_CC" ;;
+                set -- --make-var "CC=$PACKAGE_CC"
+                [ -z "${PACKAGE_LDFLAGS:-}" ] || set -- "$@" --make-var "LDFLAGS=$PACKAGE_LDFLAGS"
+                [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP" ;;
             *) echo "不支持的 GNB 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
         sh scripts/gnb-dist.sh --channel main --os "$gnb_os" --arch "$arch" \
