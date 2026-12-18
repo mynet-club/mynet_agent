@@ -253,17 +253,26 @@ case "$kind" in
                     [ -n "$_utc_cc" ] || { echo "交叉构建 Linux utc-client ($arch) 需设置 PACKAGE_CC" >&2; exit 1; }
                     set -- "$@" "CC=$_utc_cc" DISABLE_LIBURING=1
                     [ -z "$_utc_ar" ] || set -- "$@" "AR=$_utc_ar"
+                    if [ -z "$_ssl_prefix" ] && [ "$arch" = arm64 ] && [ -d /opt/openssl-linux-arm64 ]; then
+                        _ssl_prefix=/opt/openssl-linux-arm64
+                    fi
+                    if [ -z "${PACKAGE_STATIC:-}" ]; then
+                        set -- "$@" "STATIC=0"
+                    fi
                 fi
                 [ -z "${PACKAGE_STATIC:-}" ] || set -- "$@" "STATIC=$PACKAGE_STATIC"
                 [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
             openwrt)
                 : "${OPENWRT_SDK:?交叉构建 OpenWrt utc-client 需设置 OPENWRT_SDK}"
-                [ -n "$_ssl_prefix" ] || { echo "交叉构建 OpenWrt utc-client 需设置 OPENSSL_PREFIX（或 PACKAGE_OPENSSL_PREFIX）" >&2; exit 1; }
                 case "$arch" in
                     amd64) _owrt_arch=x86_64 ;;
                     arm64) _owrt_arch=aarch64 ;;
                     *) echo "OpenWrt utc-client 仅支持 amd64/arm64，收到: $arch" >&2; exit 1 ;;
                 esac
+                if [ -z "$_ssl_prefix" ] && [ -d "/opt/openwrt-sdk/openssl/3.0.16/$_owrt_arch" ]; then
+                    _ssl_prefix="/opt/openwrt-sdk/openssl/3.0.16/$_owrt_arch"
+                fi
+                [ -n "$_ssl_prefix" ] || { echo "交叉构建 OpenWrt utc-client 需设置 OPENSSL_PREFIX（或 PACKAGE_OPENSSL_PREFIX）" >&2; exit 1; }
                 set -- "$@" "OPENWRT_SDK=$OPENWRT_SDK" "OPENWRT_ARCH=$_owrt_arch" "OPENSSL_PREFIX=$_ssl_prefix" ;;
             darwin)
                 case "$arch" in
@@ -289,15 +298,31 @@ case "$kind" in
                         fi
                     fi
                     [ -n "$_utc_cc" ] || { echo "跨平台构建 Darwin utc-client ($arch) 需设置 PACKAGE_CC（如 oa64-clang/o64-clang）" >&2; exit 1; }
+                    _utc_ar=${PACKAGE_AR:-}
+                    if [ -z "$_utc_ar" ]; then
+                        _cc_dir=$(dirname "$(command -v "$_utc_cc")")
+                        for _cand in "$_cc_dir/${_apple_arch}-apple-darwin"*-ar; do
+                            if [ -x "$_cand" ]; then
+                                _utc_ar="$_cand"
+                                break
+                            fi
+                        done
+                    fi
                     set -- "$@" "CC=$_utc_cc"
-                    [ -z "${PACKAGE_AR:-}" ] || set -- "$@" "AR=$PACKAGE_AR"
+                    [ -z "$_utc_ar" ] || set -- "$@" "AR=$_utc_ar"
+                    if [ -z "$_ssl_prefix" ] && [ -d "/opt/openssl-darwin-$arch" ]; then
+                        _ssl_prefix="/opt/openssl-darwin-$arch"
+                    fi
                 fi
                 [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
             windows)
                 case "$arch" in
                     amd64)
                         _win_cc=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}
-                        _win_ar=${PACKAGE_AR:-x86_64-w64-mingw32-ar} ;;
+                        _win_ar=${PACKAGE_AR:-x86_64-w64-mingw32-ar}
+                        if [ -z "$_ssl_prefix" ] && [ -d /opt/openssl-mingw64 ]; then
+                            _ssl_prefix=/opt/openssl-mingw64
+                        fi ;;
                     arm64)
                         _win_cc=${PACKAGE_CC:-aarch64-w64-mingw32-gcc}
                         _win_ar=${PACKAGE_AR:-aarch64-w64-mingw32-ar} ;;
@@ -307,7 +332,8 @@ case "$kind" in
                 [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
             *) echo "不支持的 utc-client 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
-        make "$@" "$payload/bin/utcd$ext" "$payload/bin/utc-edge$ext"
+        _jobs=$(nproc 2>/dev/null || echo 4)
+        make -j"$_jobs" "$@" "$payload/bin/utcd$ext" "$payload/bin/utc-edge$ext"
         verify_binary_arch "$payload/bin/utcd$ext" "$os" "$arch"
         verify_binary_arch "$payload/bin/utc-edge$ext" "$os" "$arch"
         check_source
