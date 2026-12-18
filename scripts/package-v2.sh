@@ -47,6 +47,43 @@ payload="$stage/payload"
 mkdir -p "$payload/bin"
 ext=
 [ "$os" != windows ] || ext=.exe
+
+verify_binary_arch() {
+    _file=$1
+    _target_os=$2
+    _target_arch=$3
+    if ! command -v file >/dev/null 2>&1; then
+        return 0
+    fi
+    _desc=$(file -b "$_file" 2>/dev/null || true)
+    case "$_target_os/$_target_arch" in
+        linux/amd64|openwrt/amd64)
+            printf '%s' "$_desc" | grep -Eiq 'ELF.*(x86-64|x86_64|AMD64)' || {
+                echo "二进制架构不匹配（期望 $_target_os/$_target_arch）: $_file => $_desc" >&2; exit 1;
+            } ;;
+        linux/arm64|openwrt/arm64)
+            printf '%s' "$_desc" | grep -Eiq 'ELF.*(aarch64|ARM aarch64)' || {
+                echo "二进制架构不匹配（期望 $_target_os/$_target_arch）: $_file => $_desc" >&2; exit 1;
+            } ;;
+        darwin/amd64)
+            printf '%s' "$_desc" | grep -Eiq 'Mach-O.*x86_64' || {
+                echo "二进制架构不匹配（期望 $_target_os/$_target_arch）: $_file => $_desc" >&2; exit 1;
+            } ;;
+        darwin/arm64)
+            printf '%s' "$_desc" | grep -Eiq 'Mach-O.*arm64' || {
+                echo "二进制架构不匹配（期望 $_target_os/$_target_arch）: $_file => $_desc" >&2; exit 1;
+            } ;;
+        windows/amd64)
+            printf '%s' "$_desc" | grep -Eiq 'PE32\+.*(x86-64|AMD64)' || {
+                echo "二进制架构不匹配（期望 $_target_os/$_target_arch）: $_file => $_desc" >&2; exit 1;
+            } ;;
+        windows/arm64)
+            printf '%s' "$_desc" | grep -Eiq 'PE32\+.*(Aarch64|ARM64)' || {
+                echo "二进制架构不匹配（期望 $_target_os/$_target_arch）: $_file => $_desc" >&2; exit 1;
+            } ;;
+    esac
+}
+
 set -- # product-specific packer options
 
 case "$kind" in
@@ -102,6 +139,7 @@ case "$kind" in
                     readelf -S "$payload/bin/$name$ext" >/dev/null
                 fi
             fi
+            verify_binary_arch "$payload/bin/$name$ext" "$os" "$arch"
         done
         check_source
         ;;
@@ -113,20 +151,52 @@ case "$kind" in
         case "$os" in
             linux)
                 if [ "$os" != "$native_os" ] || [ "$arch" != "$native_arch" ]; then
-                    : "${PACKAGE_CC:?交叉构建 Linux GNB 需设置 PACKAGE_CC}"
-                    set -- --make-var "CC=$PACKAGE_CC"
+                    _gnb_cc=${PACKAGE_CC:-}
+                    if [ -z "$_gnb_cc" ] && [ "$arch" = arm64 ] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+                        _gnb_cc=aarch64-linux-gnu-gcc
+                    fi
+                    [ -n "$_gnb_cc" ] || { echo "交叉构建 Linux GNB ($arch) 需设置 PACKAGE_CC" >&2; exit 1; }
+                    set -- --make-var "CC=$_gnb_cc"
                     [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP"
                 fi ;;
             darwin)
-                [ "$os" = "$native_os" ] && [ "$arch" = "$native_arch" ] || {
-                    echo "GNB $os/$arch 需要匹配的本机构建机" >&2; exit 1;
-                } ;;
+                case "$arch" in
+                    amd64) _apple_arch=x86_64 ;;
+                    arm64) _apple_arch=arm64 ;;
+                    *) echo "Darwin GNB 仅支持 amd64/arm64，收到: $arch" >&2; exit 1 ;;
+                esac
+                if [ "$native_os" = darwin ]; then
+                    if [ -n "${PACKAGE_CC:-}" ]; then
+                        set -- --make-var "CC=$PACKAGE_CC"
+                    elif [ "$arch" != "$native_arch" ]; then
+                        set -- --make-var "CC=clang -arch $_apple_arch"
+                    fi
+                else
+                    _gnb_cc=${PACKAGE_CC:-}
+                    if [ -z "$_gnb_cc" ]; then
+                        if [ "$arch" = arm64 ] && command -v oa64-clang >/dev/null 2>&1; then
+                            _gnb_cc=oa64-clang
+                        elif [ "$arch" = amd64 ] && command -v o64-clang >/dev/null 2>&1; then
+                            _gnb_cc=o64-clang
+                        fi
+                    fi
+                    [ -n "$_gnb_cc" ] || { echo "跨平台构建 Darwin GNB ($arch) 需设置 PACKAGE_CC（如 oa64-clang/o64-clang）" >&2; exit 1; }
+                    set -- --make-var "CC=$_gnb_cc"
+                fi
+                [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP" ;;
             windows)
-                [ "$arch" = amd64 ] || { echo "Windows GNB 只支持 amd64" >&2; exit 1; }
+                case "$arch" in
+                    amd64)
+                        _win_cc=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}
+                        _win_windres=${PACKAGE_WINDRES:-x86_64-w64-mingw32-windres} ;;
+                    arm64)
+                        _win_cc=${PACKAGE_CC:-aarch64-w64-mingw32-gcc}
+                        _win_windres=${PACKAGE_WINDRES:-aarch64-w64-mingw32-windres} ;;
+                    *) echo "Windows GNB 仅支持 amd64/arm64，收到: $arch" >&2; exit 1 ;;
+                esac
                 # Match mynet_gnb build_windows.yml for MinGW.
                 export CFLAGS="${CFLAGS:-} -DSIGALRM=14"
-                set -- --make-var "CC=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}" \
-                    --make-var "WINDRES=${PACKAGE_WINDRES:-x86_64-w64-mingw32-windres}" ;;
+                set -- --make-var "CC=$_win_cc" --make-var "WINDRES=$_win_windres" ;;
             openwrt)
                 : "${PACKAGE_CC:?set PACKAGE_CC to the SDK C compiler}" "${PACKAGE_SDK_SERIES:?set PACKAGE_SDK_SERIES}"
                 set -- --make-var "CC=$PACKAGE_CC"
@@ -137,7 +207,10 @@ case "$kind" in
         sh scripts/gnb-dist.sh --channel main --os "$gnb_os" --arch "$arch" \
             --sdk-series "${PACKAGE_SDK_SERIES:-}" --tag "v$version" --out "$stage/gnb" "$@"
         commit=$(sed -n 's/^release_source_commit=//p' "$stage/gnb/MANIFEST")
-        for name in gnb gnb_ctl gnb_es gnb_crypto; do cp "$stage/gnb/$name$ext" "$payload/bin/"; done
+        for name in gnb gnb_ctl gnb_es gnb_crypto; do
+            cp "$stage/gnb/$name$ext" "$payload/bin/"
+        done
+        verify_binary_arch "$payload/bin/gnb$ext" "$os" "$arch"
         if [ "$os" = windows ]; then
             : "${WINTUN_DLL:?set WINTUN_DLL to a verified local copy}"
             sh "$tool_root/../mynet_desktop/scripts/fetch-wintun.sh" "$payload/bin" "$WINTUN_DLL"
@@ -146,15 +219,82 @@ case "$kind" in
         ;;
     utc-client)
         [ -f apps/utcd/main.c ] || { echo "请从 mynet_utc 仓库运行" >&2; exit 1; }
-        [ "$os" = "$native_os" ] && [ "$arch" = "$native_arch" ] || {
-            echo "UTC 客户端小包需要匹配的本机构建机" >&2; exit 1;
-        }
         check_source
         utc_platform=$os
         [ "$os" != darwin ] || utc_platform=macos
-        make PLATFORM="$utc_platform" OBJ_DIR="$stage/obj" LIB_DIR="$stage/lib" BIN_DIR="$payload/bin" \
-            "$payload/bin/utcd" "$payload/bin/utc-edge"
+        set -- PLATFORM="$utc_platform" OBJ_DIR="$stage/obj" LIB_DIR="$stage/lib" BIN_DIR="$payload/bin"
+        _ssl_prefix=${PACKAGE_OPENSSL_PREFIX:-${OPENSSL_PREFIX:-}}
+        case "$os" in
+            linux)
+                if [ "$os" != "$native_os" ] || [ "$arch" != "$native_arch" ]; then
+                    _utc_cc=${PACKAGE_CC:-}
+                    _utc_ar=${PACKAGE_AR:-}
+                    if [ -z "$_utc_cc" ] && [ "$arch" = arm64 ] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+                        _utc_cc=aarch64-linux-gnu-gcc
+                        [ -n "$_utc_ar" ] || _utc_ar=aarch64-linux-gnu-ar
+                    fi
+                    [ -n "$_utc_cc" ] || { echo "交叉构建 Linux utc-client ($arch) 需设置 PACKAGE_CC" >&2; exit 1; }
+                    set -- "$@" "CC=$_utc_cc" DISABLE_LIBURING=1
+                    [ -z "$_utc_ar" ] || set -- "$@" "AR=$_utc_ar"
+                fi
+                [ -z "${PACKAGE_STATIC:-}" ] || set -- "$@" "STATIC=$PACKAGE_STATIC"
+                [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
+            openwrt)
+                : "${OPENWRT_SDK:?交叉构建 OpenWrt utc-client 需设置 OPENWRT_SDK}"
+                [ -n "$_ssl_prefix" ] || { echo "交叉构建 OpenWrt utc-client 需设置 OPENSSL_PREFIX（或 PACKAGE_OPENSSL_PREFIX）" >&2; exit 1; }
+                case "$arch" in
+                    amd64) _owrt_arch=x86_64 ;;
+                    arm64) _owrt_arch=aarch64 ;;
+                    *) echo "OpenWrt utc-client 仅支持 amd64/arm64，收到: $arch" >&2; exit 1 ;;
+                esac
+                set -- "$@" "OPENWRT_SDK=$OPENWRT_SDK" "OPENWRT_ARCH=$_owrt_arch" "OPENSSL_PREFIX=$_ssl_prefix" ;;
+            darwin)
+                case "$arch" in
+                    amd64) _apple_arch=x86_64 ;;
+                    arm64) _apple_arch=arm64 ;;
+                    *) echo "Darwin utc-client 仅支持 amd64/arm64，收到: $arch" >&2; exit 1 ;;
+                esac
+                if [ "$native_os" = darwin ]; then
+                    if [ -n "${PACKAGE_CC:-}" ]; then
+                        set -- "$@" "CC=$PACKAGE_CC"
+                    fi
+                    if [ "$arch" != "$native_arch" ]; then
+                        set -- "$@" "MACOS_ARCH=$_apple_arch"
+                    fi
+                    [ -z "${PACKAGE_AR:-}" ] || set -- "$@" "AR=$PACKAGE_AR"
+                else
+                    _utc_cc=${PACKAGE_CC:-}
+                    if [ -z "$_utc_cc" ]; then
+                        if [ "$arch" = arm64 ] && command -v oa64-clang >/dev/null 2>&1; then
+                            _utc_cc=oa64-clang
+                        elif [ "$arch" = amd64 ] && command -v o64-clang >/dev/null 2>&1; then
+                            _utc_cc=o64-clang
+                        fi
+                    fi
+                    [ -n "$_utc_cc" ] || { echo "跨平台构建 Darwin utc-client ($arch) 需设置 PACKAGE_CC（如 oa64-clang/o64-clang）" >&2; exit 1; }
+                    set -- "$@" "CC=$_utc_cc"
+                    [ -z "${PACKAGE_AR:-}" ] || set -- "$@" "AR=$PACKAGE_AR"
+                fi
+                [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
+            windows)
+                case "$arch" in
+                    amd64)
+                        _win_cc=${PACKAGE_CC:-x86_64-w64-mingw32-gcc}
+                        _win_ar=${PACKAGE_AR:-x86_64-w64-mingw32-ar} ;;
+                    arm64)
+                        _win_cc=${PACKAGE_CC:-aarch64-w64-mingw32-gcc}
+                        _win_ar=${PACKAGE_AR:-aarch64-w64-mingw32-ar} ;;
+                    *) echo "Windows utc-client 仅支持 amd64/arm64，收到: $arch" >&2; exit 1 ;;
+                esac
+                set -- "$@" "CC=$_win_cc" "AR=$_win_ar"
+                [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
+            *) echo "不支持的 utc-client 构建目标 $os/$arch" >&2; exit 1 ;;
+        esac
+        make "$@" "$payload/bin/utcd$ext" "$payload/bin/utc-edge$ext"
+        verify_binary_arch "$payload/bin/utcd$ext" "$os" "$arch"
+        verify_binary_arch "$payload/bin/utc-edge$ext" "$os" "$arch"
         check_source
+        set -- # clear make args before passing to mynet-pack
         ;;
     mynet-gui)
         [ -f dev-tools/build-embed.mjs ] || { echo "请从 mynet_gui 仓库运行" >&2; exit 1; }
