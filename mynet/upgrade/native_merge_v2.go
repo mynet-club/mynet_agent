@@ -141,10 +141,7 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 	if err = e.Runtime.Stop(tx.Services); err != nil {
 		return tx, err
 	}
-	if err = putAtomicV2(filepath.Join(e.Root, "active"), []byte(next.ID), 0644); err != nil {
-		return tx, err
-	}
-	if err = syncActiveLinkV2(e.Root, next.ID); err != nil {
+	if err = e.activateGeneration(next); err != nil {
 		return tx, err
 	}
 	if err = e.record(&tx, "ACTIVATED"); err != nil {

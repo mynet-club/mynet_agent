@@ -243,10 +243,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	if err = e.Runtime.Stop(tx.Services); err != nil {
 		return tx, err
 	}
-	if err = putAtomicV2(filepath.Join(e.Root, "active"), []byte(next.ID), 0644); err != nil {
-		return tx, err
-	}
-	if err = syncActiveLinkV2(e.Root, next.ID); err != nil {
+	if err = e.activateGeneration(next); err != nil {
 		return tx, err
 	}
 	if err = e.record(&tx, "ACTIVATED"); err != nil {
@@ -377,3 +374,15 @@ type bootRuntimeV2 struct{ RuntimeV2 }
 func (bootRuntimeV2) Stop([]string) error                        { return nil }
 func (bootRuntimeV2) StartAndCheck(GenerationV2, []string) error { return nil }
 func (bootRuntimeV2) StartOnly([]string) error                   { return nil }
+
+// activateGeneration is called only after PREPARED is durable. Replacing the
+// stable updater during preflight would leave it ahead of active on failure.
+func (e ExecutorV2) activateGeneration(next GenerationV2) error {
+	if err := syncUpdaterBinaryV2(e.Root, next); err != nil {
+		return err
+	}
+	if err := putAtomicV2(filepath.Join(e.Root, "active"), []byte(next.ID), 0644); err != nil {
+		return err
+	}
+	return syncActiveLinkV2(e.Root, next.ID)
+}

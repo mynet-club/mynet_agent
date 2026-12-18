@@ -105,7 +105,7 @@ func installEntryV2(root, genID, prog, src string) error {
 	}
 	entry := filepath.Join(root, "bin", prog)
 	if prog == "mynet-updater" {
-		return replaceUpdaterEntryV2(entry, src)
+		return nil
 	}
 	// All launchers resolve exactly one active pointer, including after rollback.
 	script := "#!/bin/sh\nset -eu\nexport MYNET_INSTALL_ROOT='" + strings.ReplaceAll(root, "'", "'\\''") + "'\ngen=$(cat \"$MYNET_INSTALL_ROOT/active\")\nbin=\"$MYNET_INSTALL_ROOT/generations/$gen/bin\"\nexport MYNET_PREFIX=\"$MYNET_INSTALL_ROOT\" MYNET_BIN=\"$MYNET_INSTALL_ROOT/bin/mynet\"\nexport PATH=\"$bin:$PATH\"\nexec \"$bin/" + prog + "\" \"$@\"\n"

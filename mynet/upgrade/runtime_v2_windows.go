@@ -150,8 +150,7 @@ func installEntryV2(root, genID, prog, src string) error {
 		return fmt.Errorf("stage generation executable %s: %w", exeName, err)
 	}
 	if prog == "mynet-updater" {
-		entry := filepath.Join(root, "bin", exeName)
-		return replaceUpdaterEntryV2(entry, src)
+		return nil
 	}
 	// Stable Windows launcher shim resolves the single active generation pointer.
 	shimPath := filepath.Join(root, "bin", prog+".cmd")
