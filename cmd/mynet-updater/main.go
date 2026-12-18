@@ -60,13 +60,23 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 	executor := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2(root)}
 	opts := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
-	case "status", "recover":
+	case "recover":
+		boot := opts.Bool("boot", false, "restore the active pointer before services start")
+		if err := opts.Parse(args[1:]); err != nil || opts.NArg() != 0 {
+			return tx, errors.New("unexpected recover arguments")
+		}
+		if *boot {
+			if os.Geteuid() != 0 {
+				return tx, errors.New("boot recovery requires root")
+			}
+			return executor.RecoverAtBoot()
+		}
+		return executor.Recover()
+	case "status":
 		if len(args) != 1 {
 			return tx, errors.New("unexpected arguments")
 		}
-		if args[0] == "recover" {
-			return executor.Recover()
-		}
+
 		return upgrade.StatusV2(root)
 	case "rollback":
 		generation := opts.String("generation", "", "generation to restore")

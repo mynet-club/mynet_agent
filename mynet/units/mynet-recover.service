@@ -1,0 +1,9 @@
+[Unit]
+Description=MyNet managed installation boot recovery
+Before=mynetd.service mynet_gnb.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=__MYNET_HOME__
+ExecStart=__MYNET_UPDATER__ recover --boot --root __MYNET_ROOT__

@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"github.com/mynet-club/mynet_agent/mynet/upgrade"
 )
 
 // Linux（systemd）服务装配后端 —— 编译期只进 `linux && !openwrt`（playbook §4.1）。
@@ -64,6 +67,15 @@ func platformDescriptor() PlatformDescriptor {
 }
 
 func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int {
+	root, err := managedSystemdRoot(prefix)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "托管安装状态:", err)
+		return 1
+	}
+	if root != "" {
+		prefix = root
+		gnbBin = filepath.Join(root, "bin", "gnb")
+	}
 	if err := assertSystemdUnitsEmbedded(); err != nil {
 		fmt.Fprintln(os.Stderr, "内嵌单元异常：", err)
 		return 1
@@ -77,7 +89,11 @@ func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int
 		fmt.Printf("  写 %s/%s\n", unitDir, unitFileName(u))
 	}
 	fmt.Printf("  检查二进制已在位（安装包负责）: %s/{mynet,mynetd}\n", binDir)
-	fmt.Printf("  置备 gnb 四件套到标准位 %s/bin（源: 旧 home 树/包内位 → /usr/local/bin → --gnb-bin 同目录）\n", prefix)
+	if root == "" {
+		fmt.Printf("  置备 gnb 四件套到标准位 %s/bin（源: 旧 home 树/包内位 → /usr/local/bin → --gnb-bin 同目录）\n", prefix)
+	} else {
+		fmt.Printf("  写 %s/%s，并在启动前核对已签安装代\n", unitDir, unitFileName(managedRecoveryUnit))
+	}
 	fmt.Printf("  写 %s/conf/gateways.json（网关列表）+ 把 MYNET_HOME=%s 写进 unit（不再有 env 文件）\n",
 		home, home)
 	fmt.Printf("  建 %s/{conf,var}\n", home)
@@ -104,7 +120,11 @@ func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int
 	// 0) 二进制必须已由安装包放好。缺了就去装包，不在这里 copy。
 	mynetPath := filepath.Join(binDir, "mynet")
 	mynetdPath := filepath.Join(binDir, "mynetd")
-	for _, bin := range []string{mynetPath, mynetdPath} {
+	required := []string{mynetPath, mynetdPath}
+	if root != "" {
+		required = append(required, gnbBin, filepath.Join(binDir, "mynet-updater"))
+	}
+	for _, bin := range required {
 		if !fileExists(bin) {
 			fmt.Fprintf(os.Stderr, "✗ 缺二进制 %s\n", bin)
 			fmt.Fprintln(os.Stderr, "  文件落地归安装包（deb/rpm/pkg/MSI/dist），mynet install 只装服务")
@@ -137,7 +157,9 @@ func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int
 	provisionProxyIfStamped(home)
 
 	// 2d) gnb 四件套置备到「标准位」
-	provisionDriverAndReport(prefix, home, gnbBin)
+	if root == "" {
+		provisionDriverAndReport(prefix, home, gnbBin)
+	}
 
 	// 3) 网关列表（conf/gateways.json）+ 4) 单元（MYNET_HOME 写进 unit，不再有 env 文件）
 	if err := writeGatewaysFile(home, gateways); err != nil {
@@ -145,7 +167,7 @@ func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int
 		return 1
 	}
 	fmt.Println("installed", filepath.Join(home, "conf", "gateways.json"))
-	if err := writeSystemdUnits(unitDir, gnbBin, home, mynetPath); err != nil {
+	if err := writeSystemdUnitsForInstall(unitDir, gnbBin, home, mynetPath, root); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -174,9 +196,11 @@ func installSystemd(prefix, home, gateways, gnbBin string, enable, dry bool) int
 }
 
 func uninstallSystemd(home string, keepBin, dry bool) int {
+	units := append([]string{}, SystemdUnitNames...)
+	units = append(units, managedRecoveryUnit)
 	printInstallActionsHeader("", dry)
 	fmt.Println("  systemctl disable --now mynetd mynet_gnb")
-	for _, u := range SystemdUnitNames {
+	for _, u := range units {
 		fmt.Printf("  删 /etc/systemd/system/%s\n", unitFileName(u))
 	}
 	fmt.Println("  删 /etc/mynet/mynetd.env")
@@ -196,7 +220,7 @@ func uninstallSystemd(home string, keepBin, dry bool) int {
 	if _, err := runSystemctl("disable", "--now", "mynetd", "mynet_gnb"); err != nil {
 		fmt.Fprintf(os.Stderr, "⚠️ systemctl disable --now: %v（继续删文件）\n", err)
 	}
-	for _, u := range SystemdUnitNames {
+	for _, u := range units {
 		p := filepath.Join("/etc/systemd/system", unitFileName(u))
 		if err := os.Remove(p); err == nil {
 			fmt.Println("removed", p)
@@ -231,11 +255,27 @@ func writeSystemdUnits(unitDir, gnbBin, home string, launcher ...string) error {
 	if len(launcher) > 0 {
 		mynetBin = launcher[0]
 	}
+	return writeSystemdUnitsForInstall(unitDir, gnbBin, home, mynetBin, "")
+}
+
+func writeSystemdUnitsForInstall(unitDir, gnbBin, home, mynetBin, root string) error {
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		return err
 	}
+	if root != "" {
+		recovery := strings.NewReplacer("__MYNET_HOME__", unitArgument("MYNET_HOME="+home), "__MYNET_UPDATER__", unitArgument(filepath.Join(root, "bin", "mynet-updater")), "__MYNET_ROOT__", unitArgument(root)).Replace(unitMynetRecover)
+		if err := os.WriteFile(filepath.Join(unitDir, unitFileName(managedRecoveryUnit)), []byte(recovery), 0644); err != nil {
+			return err
+		}
+	}
 	for _, u := range SystemdUnitNames {
 		body, _ := systemdUnit(u)
+		if root != "" {
+			body = strings.Replace(body, "[Unit]", "[Unit]\nRequires=mynet-recover.service\nAfter=mynet-recover.service", 1)
+			if u == "mynetd" {
+				body = strings.Replace(body, "ExecStart=/opt/mynet/bin/mynetd", "ExecStart="+unitArgument(filepath.Join(root, "bin", "mynetd")), 1)
+			}
+		}
 		if u == "mynet_gnb" {
 			body = strings.ReplaceAll(body, "/usr/local/bin/gnb", gnbBin)
 			body = strings.ReplaceAll(body, "__GNB_CONF__", gnbConfPath(home))
@@ -262,6 +302,28 @@ func writeSystemdUnits(unitDir, gnbBin, home string, launcher ...string) error {
 // gnbConfPath 在 cmd_helpers.go（无 build-tag，迁移命令与 install 共用）。
 
 // runSystemctl 调 systemd。
+const managedRecoveryUnit = "mynet-recover"
+
+func managedSystemdRoot(prefix string) (string, error) {
+	root := prefix
+	if prefix == defaultPrefix() {
+		root = upgrade.InstallRootV2()
+	}
+	generation, err := upgrade.LoadGenerationV2(root)
+	if err != nil {
+		return "", err
+	}
+	if generation.ID == "" {
+		return "", nil
+	}
+	return root, nil
+}
+
+// Escaping follows systemd command argument syntax, including unit specifiers.
+func unitArgument(path string) string {
+	return strconv.Quote(strings.ReplaceAll(path, "%", "%%"))
+}
+
 func runSystemctl(args ...string) ([]byte, error) {
 	return exec.Command("systemctl", args...).CombinedOutput()
 }

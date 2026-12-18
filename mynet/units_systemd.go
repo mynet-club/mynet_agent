@@ -13,6 +13,9 @@ var unitMynetd string
 //go:embed units/mynet_gnb.service
 var unitMynetGNB string
 
+//go:embed units/mynet-recover.service
+var unitMynetRecover string
+
 // systemdUnit 按名字取单元正文。名字与 install/uninstall 的参数一致。
 func systemdUnit(name string) (string, bool) {
 	switch name {

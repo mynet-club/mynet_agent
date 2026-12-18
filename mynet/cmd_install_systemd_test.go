@@ -157,3 +157,70 @@ func TestWriteSystemdUnitsWarnsWhenModeJsonMissing(t *testing.T) {
 		t.Fatalf("身份已定不该告警，stderr=%q", warn2)
 	}
 }
+
+func TestPU17ManagedSystemdUnits(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	dir := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	mynetBin := filepath.Join(bin, "mynet")
+	gnbBin := filepath.Join(bin, "gnb")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gnbBin, []byte("signed generation launcher"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := managedSystemdRoot(root)
+	if err != nil || legacy != "" {
+		t.Fatalf("legacy prefix: %q %v", legacy, err)
+	}
+	generation := filepath.Join(root, "generations")
+	if err = os.MkdirAll(generation, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(generation, "generation-one.json"), []byte(`{"id":"generation-one","packages":{"gnb":{"build_id":"test-build","version":"1.0.0"}}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "active"), []byte("generation-one"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := managedSystemdRoot(root)
+	if err != nil || got != root {
+		t.Fatalf("managed prefix: %q %v", got, err)
+	}
+	if err = writeSystemdUnitsForInstall(dir, gnbBin, home, mynetBin, root); err != nil {
+		t.Fatal(err)
+	}
+	readUnit := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, name+".service"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	gnb := readUnit("mynet_gnb")
+	daemon := readUnit("mynetd")
+	recovery := readUnit(managedRecoveryUnit)
+	for _, svc := range []string{gnb, daemon} {
+		if !strings.Contains(svc, "Requires=mynet-recover.service\nAfter=mynet-recover.service") {
+			t.Fatalf("missing recovery prerequisite %s", svc)
+		}
+	}
+	if !strings.Contains(gnb, "ExecStart="+mynetBin+" utc driver-run --binary "+gnbBin) {
+		t.Fatal("GNB does not use stable managed launcher")
+	}
+	if !strings.Contains(daemon, "ExecStart="+unitArgument(filepath.Join(bin, "mynetd"))) {
+		t.Fatal("daemon does not use stable managed launcher")
+	}
+	if !strings.Contains(recovery, "Before=mynetd.service mynet_gnb.service") || strings.Contains(recovery, "Requires=") || strings.Contains(recovery, "After=") || !strings.Contains(recovery, "RemainAfterExit=yes") {
+		t.Fatalf("wrong boot recovery ordering: %s", recovery)
+	}
+	if !strings.Contains(recovery, "ExecStart="+unitArgument(filepath.Join(bin, "mynet-updater"))+" recover --boot --root "+unitArgument(root)) {
+		t.Fatalf("wrong boot recovery command: %s", recovery)
+	}
+	if data, err := os.ReadFile(gnbBin); err != nil || string(data) != "signed generation launcher" {
+		t.Fatalf("managed launcher was overwritten: %q %v", data, err)
+	}
+}
