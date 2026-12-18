@@ -114,7 +114,23 @@ func linkOrCopyFileV2(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
-	_ = os.Remove(dst)
+	// Rollback may revisit a generation whose EXE/DLL is still mapped.
+	// Reuse the verified hard link or an identical fallback copy.
+	if d, err := os.Lstat(dst); err == nil && d.Mode().IsRegular() {
+		if s, err := os.Stat(src); err == nil && s.Size() == d.Size() {
+			if os.SameFile(s, d) {
+				return nil
+			}
+			if want, err := fileSHA256Hex(src); err == nil {
+				if got, err := fileSHA256Hex(dst); err == nil && got == want {
+					return nil
+				}
+			}
+		}
+	}
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err := os.Link(src, dst); err == nil {
 		return nil
 	}

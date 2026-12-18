@@ -31,6 +31,15 @@ func TestWindowsGenerationWithLockedDLL(t *testing.T) {
 		}
 	}
 	for i, id := range []string{"original", "candidate", "original"} {
+		if i == 2 {
+			release := filepath.Join(root, "packages", "gnb", id)
+			if err := installEntryV2(root, id, "gnb", filepath.Join(release, "bin", "gnb.exe")); err != nil {
+				t.Fatal(err)
+			}
+			if err := stageExtraPackageAssetsV2(root, id, "gnb", release); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := syncActiveLinkV2(root, id); err != nil {
 			t.Fatal(err)
 		}
