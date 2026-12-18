@@ -19,9 +19,9 @@ func TestOpenWrtOwnershipBoundary(t *testing.T) {
 
 	writeReceipt := func(owner string) {
 		raw, _ := json.Marshal(InstallReceiptV2{
-			SchemaVersion: 1,
-			InstallMode:   "openwrt",
-			Owner:         owner,
+			Schema:      2,
+			InstallMode: "openwrt",
+			Owner:       owner,
 		})
 		if err := os.WriteFile(filepath.Join(root, "receipt.json"), raw, 0644); err != nil {
 			t.Fatal(err)
