@@ -3,11 +3,15 @@ package mynet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc"
@@ -135,17 +139,147 @@ func UpgradeUTCHealthy(home, unit string) error {
 		_, err := utc.UTCDStatus(ctx, sock)
 		return err
 	case "utc-edge":
-		if sock := os.Getenv("MYNET_UTC_EDGE_SOCK"); sock != "" {
-			conn, err := net.DialTimeout("unix", sock, 2*time.Second)
-			if err != nil {
-				return fmt.Errorf("utc-edge control socket not ready: %w", err)
-			}
-			_ = conn.Close()
-		}
-		return nil
+		return checkUTCEdgeHealthy(home)
 	default:
 		return nil
 	}
+}
+
+func checkUTCEdgeHealthy(home string) error {
+	if sock := strings.TrimSpace(os.Getenv("MYNET_UTC_EDGE_SOCK")); sock != "" {
+		return dialUnixControlSocket(sock, "utc-edge")
+	}
+	if sock := resolveUTCEdgeSocket(home); sock != "" {
+		return dialUnixControlSocket(sock, "utc-edge")
+	}
+	if checked, err := probeUTCRelayLocalAPI(); checked {
+		return err
+	}
+	if port := resolveUTCEdgeListenPort(home); port > 0 {
+		return dialLocalLoopbackPort(port)
+	}
+	return errors.New("utc-edge health probe failed: no control socket, localapi relay status, or listen_endpoint")
+}
+
+func dialUnixControlSocket(sock, label string) error {
+	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("%s control socket not ready: %w", label, err)
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func dialLocalLoopbackPort(port uint16) error {
+	var lastErr error
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))), 2*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = err
+	}
+	return fmt.Errorf("utc-edge local listener port %d not ready: %w", port, lastErr)
+}
+
+func probeUTCRelayLocalAPI() (bool, error) {
+	base := strings.TrimSpace(os.Getenv("MYNET_LOCAL_API"))
+	if base == "" {
+		base = "127.0.0.1:8096"
+	}
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "http://" + base
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(strings.TrimRight(base, "/") + "/api/v1/utc/relay/status")
+	if err != nil {
+		return false, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, nil
+	}
+	var env struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Enabled    bool   `json:"enabled"`
+			Running    bool   `json:"running"`
+			ListenPort uint16 `json:"listen_port"`
+			LastError  string `json:"last_error"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil || !env.Success {
+		return false, nil
+	}
+	if !env.Data.Enabled {
+		return false, nil
+	}
+	if !env.Data.Running {
+		return true, errors.New("utc-edge relay is enabled but not running")
+	}
+	if msg := strings.TrimSpace(env.Data.LastError); msg != "" {
+		return true, fmt.Errorf("utc-edge relay reported error: %s", msg)
+	}
+	if env.Data.ListenPort > 0 {
+		if err := dialLocalLoopbackPort(env.Data.ListenPort); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+func resolveUTCEdgeSocket(home string) string {
+	var candidates []string
+	if home != "" {
+		candidates = append(candidates, filepath.Join(home, "var", "utc", "edge.sock"))
+	}
+	candidates = append(candidates, "/run/utc/edge.sock", "/var/run/utc/edge.sock")
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
+}
+
+func resolveUTCEdgeListenPort(home string) uint16 {
+	cfgPath := strings.TrimSpace(os.Getenv("MYNET_UTC_RELAY_CONFIG"))
+	if cfgPath == "" && home != "" {
+		cfgPath = filepath.Join(home, "conf", "utc", "edge.conf")
+	}
+	if cfgPath != "" {
+		if raw, err := os.ReadFile(cfgPath); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				key, val, ok := strings.Cut(trimmed, "=")
+				if !ok || strings.TrimSpace(key) != "listen_endpoint" {
+					continue
+				}
+				if _, portStr, err := net.SplitHostPort(strings.Trim(strings.TrimSpace(val), "\"'")); err == nil {
+					if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 {
+						return uint16(p)
+					}
+				}
+			}
+		}
+	}
+	if home != "" {
+		statePath := filepath.Join(home, "conf", "local", "utc_relay_state.json")
+		if raw, err := os.ReadFile(statePath); err == nil {
+			var st struct {
+				Enabled    bool   `json:"enabled"`
+				ListenPort uint16 `json:"listen_port"`
+			}
+			if json.Unmarshal(raw, &st) == nil && st.Enabled && st.ListenPort > 0 {
+				return st.ListenPort
+			}
+		}
+	}
+	return 0
 }
 
 func resolveUTCDControlSocket(home string) string {
