@@ -170,3 +170,79 @@ func TestCheckClearsStaleCandidate(t *testing.T) {
 		t.Fatal("unavailable version still advertised")
 	}
 }
+
+func TestUpgradeManager_StatusPopulatesV2PackagesAndBundleVersion(t *testing.T) {
+	v2Root := t.TempDir()
+	genDir := filepath.Join(v2Root, "generations")
+	if err := os.MkdirAll(genDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v2Root, "active"), []byte("gen-rc16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	genJSON := `{
+		"id": "gen-rc16",
+		"packages": {
+			"mynet-agent": {"version": "0.5.0-rc.16", "build_id": "agent-1"},
+			"mynet-gui": {"version": "0.5.0-rc.15", "build_id": "gui-1"},
+			"gnb": {"version": "1.6.9", "build_id": "gnb-1"},
+			"utc-client": {"version": "1.3.0-rc.16", "build_id": "utc-1"},
+			"mynet-updater": {"version": "1.1.1", "build_id": "upd-1"}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(genDir, "gen-rc16.json"), []byte(genJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgrade.SaveInstallReceiptV2(v2Root, upgrade.InstallReceiptV2{
+		Schema:        2,
+		Edition:       "mynet",
+		InstallMode:   "macos-pkg",
+		Owner:         "mynet-updater",
+		Generation:    "gen-rc16",
+		NativeVersion: "v0.5.0-rc.16",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &upgradeManager{
+		confDir:   t.TempDir(),
+		stateDir:  t.TempDir(),
+		binDir:    t.TempDir(),
+		prefixDir: t.TempDir(),
+		v2Root:    v2Root,
+		clientHello: &upgrade.ClientHello{
+			ClientType:     "desktop",
+			DesktopVersion: "0.5.0-rc.15",
+		},
+	}
+	st := mgr.Status()
+	if st.InstalledProductVersion != "0.5.0-rc.16" {
+		t.Fatalf("InstalledProductVersion = %q, want 0.5.0-rc.16", st.InstalledProductVersion)
+	}
+	if st.InstallMode != "macos-pkg" {
+		t.Fatalf("InstallMode = %q, want macos-pkg", st.InstallMode)
+	}
+	if !st.ManifestLoaded || !st.ManifestAligned {
+		t.Fatalf("expected ManifestLoaded && ManifestAligned, got loaded=%v aligned=%v", st.ManifestLoaded, st.ManifestAligned)
+	}
+	want := []struct {
+		name string
+		ver  string
+	}{
+		{"desktop_shell", "0.5.0-rc.15"},
+		{"agent", "0.5.0-rc.16"},
+		{"embedded_gui", "0.5.0-rc.15"},
+		{"gnb", "1.6.9"},
+		{"utc", "1.3.0-rc.16"},
+		{"updater", "1.1.1"},
+	}
+	if len(st.ManifestComponents) != len(want) {
+		t.Fatalf("ManifestComponents count = %d, want %d: %+v", len(st.ManifestComponents), len(want), st.ManifestComponents)
+	}
+	for i, w := range want {
+		got := st.ManifestComponents[i]
+		if got.Name != w.name || got.ActualVersion != w.ver || !got.Aligned || !got.Required {
+			t.Fatalf("ManifestComponents[%d] = %+v, want name=%s ver=%s aligned=true required=true", i, got, w.name, w.ver)
+		}
+	}
+}

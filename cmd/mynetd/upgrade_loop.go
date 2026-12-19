@@ -30,6 +30,7 @@ type upgradeManager struct {
 	stateDir     string
 	binDir       string
 	prefixDir    string
+	v2Root       string
 	ops          func(argv []string) (any, error)
 	tryExclusive func(fn func() error) bool
 	commitGrace  time.Duration
@@ -250,7 +251,28 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 			Reason:          c.Reason,
 		})
 	}
+	manifestLoaded := align.ManifestLoaded
+	manifestAligned := align.Aligned
+	installMode := align.InstallMode
 	installedProdVer := align.ProductVersion
+	if !manifestLoaded && len(manifestComps) == 0 {
+		v2Root := m.v2Root
+		if v2Root == "" {
+			v2Root = upgrade.InstallRootV2()
+		}
+		v2Comps, v2NativeVer, v2InstallMode := buildV2ComponentStatuses(v2Root, helloCopy)
+		if len(v2Comps) > 0 {
+			manifestComps = v2Comps
+			manifestLoaded = true
+			manifestAligned = true
+		}
+		if v2NativeVer != "" {
+			installedProdVer = v2NativeVer
+		}
+		if v2InstallMode != "" {
+			installMode = v2InstallMode
+		}
+	}
 	if installedProdVer == "" {
 		installedProdVer = utils.AppVersion
 	}
@@ -271,17 +293,76 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 		PendingRollback:         st.Pending != nil,
 		Components:              st.Components,
 		ComponentStates:         compStates,
-		InstallMode:             align.InstallMode,
+		InstallMode:             installMode,
 		InstalledProductVersion: installedProdVer,
 		TargetProductVersion:    st.AvailableVersion,
-		ManifestLoaded:          align.ManifestLoaded,
-		ManifestAligned:         align.Aligned,
+		ManifestLoaded:          manifestLoaded,
+		ManifestAligned:         manifestAligned,
 		MisalignedComponents:    align.Misaligned,
 		ManifestComponents:      manifestComps,
 		MCPToolsDigest:          mcpDigest,
 		GUITreeSHA256:           guiTreeSHA,
 		ClientHello:             helloResp,
 	}
+}
+
+// buildV2ComponentStatuses projects active v2 generation packages and install
+// receipt metadata into read-only component rows so GUI/Desktop dialogs display
+// every installed small package alongside the bundle baseline version.
+func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello) ([]localapi.UpgradeManifestComponentStatus, string, string) {
+	if strings.TrimSpace(v2Root) == "" {
+		return nil, "", ""
+	}
+	receipt, _ := upgrade.LoadInstallReceiptV2(v2Root)
+	nativeVer := strings.TrimPrefix(strings.TrimSpace(receipt.NativeVersion), "v")
+	installMode := strings.TrimSpace(receipt.InstallMode)
+	gen, err := upgrade.LoadGenerationV2(v2Root)
+	if err != nil || gen.ID == "" || len(gen.Packages) == 0 {
+		return nil, nativeVer, installMode
+	}
+	order := []struct {
+		pkg string
+		key string
+	}{
+		{"mynet-desktop", "desktop_shell"},
+		{"mynet-agent", "agent"},
+		{"mynet-gui", "embedded_gui"},
+		{"mynet-tray", "tray"},
+		{"gnb", "gnb"},
+		{"utc-client", "utc"},
+		{"mynet-updater", "updater"},
+		{"luci-app-mynet", "luci"},
+	}
+	rows := make([]localapi.UpgradeManifestComponentStatus, 0, len(gen.Packages)+1)
+	if hello != nil && hello.ClientType == "desktop" && strings.TrimSpace(hello.DesktopVersion) != "" {
+		if _, hasDesktopPkg := gen.Packages["mynet-desktop"]; !hasDesktopPkg {
+			rows = append(rows, localapi.UpgradeManifestComponentStatus{
+				Name:          "desktop_shell",
+				Required:      true,
+				Aligned:       true,
+				ActualVersion: strings.TrimPrefix(strings.TrimSpace(hello.DesktopVersion), "v"),
+				Delivery:      "v2",
+			})
+		}
+	}
+	for _, item := range order {
+		rel, ok := gen.Packages[item.pkg]
+		if !ok {
+			continue
+		}
+		ver := strings.TrimPrefix(strings.TrimSpace(rel.Version), "v")
+		if ver == "" {
+			continue
+		}
+		rows = append(rows, localapi.UpgradeManifestComponentStatus{
+			Name:          item.key,
+			Required:      true,
+			Aligned:       true,
+			ActualVersion: ver,
+			Delivery:      "v2",
+		})
+	}
+	return rows, nativeVer, installMode
 }
 
 // CheckNow 立即执行一次只读版本检查（不落盘替换）。
