@@ -2,7 +2,6 @@ package mynet
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"os"
@@ -77,7 +76,7 @@ func interactiveUpdate(args []string) int {
 	if run == nil {
 		return 0
 	}
-	return printUpdaterResult(upgrade.RunUpdaterCommandV2(context.Background(), "run", *run))
+	return printUpdaterResult(runConfirmedUpdate("run", *run))
 }
 
 func confirmPlan(p upgrade.PlanV2, in io.Reader, out io.Writer) (*upgrade.ExecuteRequestV2, error) {

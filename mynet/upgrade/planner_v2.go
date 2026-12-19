@@ -238,7 +238,7 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 				p.Availability = "updates_available"
 			}
 			m := projectedManifest(name, c)
-			if ValidateInstallRequirementsV2(&m, in.UpdaterVersion, nil) != nil || c.Install.RebootRequired || name == "mynet-desktop" || name == "mynet-tray" || name == "mynet-updater" || name == "luci-app-mynet" {
+			if ValidateInstallRequirementsV2(&m, in.UpdaterVersion, nil) != nil || c.Install.RebootRequired || name == "mynet-desktop" || name == "mynet-tray" || name == "luci-app-mynet" {
 				continue
 			}
 			options[name] = append(options[name], c)
@@ -267,7 +267,7 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 			return
 		}
 		if i == len(names) {
-			if len(selected) == 0 {
+			if len(selected) == 0 || (len(selected) > 1 && selected["mynet-updater"].BuildID != "") {
 				return
 			}
 			if in.Request.Package != "" && selected[in.Request.Package].BuildID == "" {

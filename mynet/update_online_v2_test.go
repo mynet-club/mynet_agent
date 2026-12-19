@@ -1,4 +1,4 @@
-package main
+package mynet
 
 import (
 	"crypto/sha256"

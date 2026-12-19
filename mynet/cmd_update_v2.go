@@ -75,7 +75,7 @@ func tryUpdateV2(args []string) (code int, handled bool) {
 		raw, err := json.Marshal(result)
 		return printUpdaterResult(raw, err), true
 	}
-	return printUpdaterResult(upgrade.RunUpdaterCommandV2(context.Background(), action, req)), true
+	return printUpdaterResult(runConfirmedUpdate(action, req)), true
 }
 
 func printUpdaterResult(raw json.RawMessage, err error) int {

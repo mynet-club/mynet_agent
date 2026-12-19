@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,6 +24,11 @@ func RunUpdaterCommandV2(ctx context.Context, action string, req ExecuteRequestV
 		return nil, err
 	}
 	return runUpdaterV2(ctx, args)
+}
+
+func ValidateRunRequestV2(req ExecuteRequestV2) error {
+	_, err := updaterArgsV2("run", req)
+	return err
 }
 
 func isLowerSHA256V2(value string) bool {
@@ -96,5 +102,14 @@ func QueueServiceUpgradeV2(ctx context.Context, action string, req ExecuteReques
 		return nil, err
 	}
 	executable := filepath.Join(InstallRootV2(), "bin", platformExecutableNameV2("mynet-updater"))
+	if action == "run" && (req.Package == "mynet-updater" || req.Package == "") {
+		// Run the same confirmed CLI path outside the service. Do not queue it again.
+		executable = filepath.Join(InstallRootV2(), "bin", "mynet")
+		if runtime.GOOS == "windows" {
+			executable = filepath.Join(InstallRootV2(), "current", "bin", "mynet.exe")
+		}
+		args = append([]string{"update"}, args[1:]...)
+		args = append(args, "--confirm")
+	}
 	return queueServiceUpgradePlatformV2(ctx, executable, action, req, args)
 }

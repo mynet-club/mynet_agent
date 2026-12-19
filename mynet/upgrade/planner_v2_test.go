@@ -115,7 +115,7 @@ func TestRC15ToRC16VersionContinuityAndLuciSemVer(t *testing.T) {
 
 	// 3. Upgrade from rc.15 installed state to rc.16 candidates on linux/amd64:
 	//    - mynet-agent: 0.5.0-rc.15 -> 0.5.0-rc.16
-	//    - mynet-updater: 1.1.0 -> UpdaterVersionV2 (1.1.1)
+	//    - mynet-updater: 1.1.0 -> UpdaterVersionV2
 	//    - gnb: 1.6.9-rc.15 -> 1.6.9
 	//    - utc-client: 1.3.0-rc.15 -> 1.3.0-rc.16
 	//    - mynet-gui: 0.5.0-rc.15 (unchanged, must NOT be forced to update)
@@ -184,7 +184,7 @@ func TestRC15ToRC16VersionContinuityAndLuciSemVer(t *testing.T) {
 	if guiPlan.Availability != "current" || len(guiPlan.Changes) != 0 {
 		t.Fatalf("unchanged mynet-gui must not be scheduled for update, got %+v", guiPlan)
 	}
-	// mynet-updater (1.1.0 -> 1.1.1) routes cleanly to bundle without any implicit downgrade in rc16Bundle.
+	// Updater can upgrade independently, even with an available native bundle.
 	updPlan := PlanUpgradeV2(PlanInputV2{
 		Request:        PlanRequestV2{Package: "mynet-updater", Channel: "beta"},
 		Installed:      installed,
@@ -194,8 +194,21 @@ func TestRC15ToRC16VersionContinuityAndLuciSemVer(t *testing.T) {
 		Candidates:     rc16Cands,
 		Bundle:         rc16Bundle,
 	})
-	if updPlan.Strategy != "bundle" || updPlan.Availability != "updates_available" {
-		t.Fatalf("mynet-updater 1.1.0 -> %s must route cleanly to bundle, got %+v", UpdaterVersionV2, updPlan)
+	if updPlan.Strategy != "components" || len(updPlan.Changes) != 1 || updPlan.Changes[0].Package != "mynet-updater" || updPlan.Changes[0].To != UpdaterVersionV2 || len(updPlan.Changes[0].Restart) != 0 {
+		t.Fatalf("mynet-updater 1.1.0 -> %s must update independently, got %+v", UpdaterVersionV2, updPlan)
+	}
+
+	onlyUpdater := PlanInputV2{
+		Request: PlanRequestV2{Channel: "beta"}, Installed: installed, Target: target,
+		UpdaterVersion: "1.1.0", IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{"mynet-updater": rc16Cands["mynet-updater"]},
+	}
+	if p := PlanUpgradeV2(onlyUpdater); p.Strategy != "components" || len(p.Changes) != 1 || p.Changes[0].Package != "mynet-updater" {
+		t.Fatalf("all should find a standalone updater without a bundle: %+v", p)
+	}
+	onlyUpdater.UpdaterVersion = "0.9.0"
+	if p := PlanUpgradeV2(onlyUpdater); p.Strategy != "blocked" || len(p.Changes) != 0 {
+		t.Fatalf("minimum updater requirement ignored: %+v", p)
 	}
 
 	// 4. On darwin/arm64 where gnb is already 1.6.9, gnb must NOT be downgraded or re-updated.
