@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPU13PlanReadOnlyRoute(t *testing.T) {
@@ -80,5 +81,37 @@ func TestPU16ExecutionRequiresOperatorBearerAndConfirmation(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("updater called %d times", calls)
+	}
+}
+
+func TestBrowserUpgradeGrant(t *testing.T) {
+	s := NewServer(Config{Token: "browser-session"})
+	s.UpgradeOperatorToken = strings.Repeat("a", 32)
+	s.UpgradeStatus = func() UpgradeStatusResponse { return UpgradeStatusResponse{Channel: "beta"} }
+	s.UpgradeExecuteV2 = func(_ context.Context, action string, req upgradeprotocol.ExecuteRequest) (any, error) {
+		if action != "run" || req.Package != "gnb" || !req.Confirmed {
+			t.Fatal(action, req)
+		}
+		return map[string]string{"phase": "QUEUED"}, nil
+	}
+	const origin = "http://127.0.0.1:8096"
+	grant := upgradeprotocol.BrowserGrant(s.UpgradeOperatorToken, time.Now())
+	for _, tc := range []struct {
+		action, origin, remote, grant string
+		status                        int
+	}{
+		{"run", origin, "127.0.0.1", grant, 200}, {"run", origin, "192.0.2.3", grant, 403}, {"rollback", origin, "127.0.0.1", grant, 403},
+		{"run", "http://localhost:8096", "127.0.0.1", grant, 403}, {"run", origin, "127.0.0.1", upgradeprotocol.BrowserGrant(s.UpgradeOperatorToken, time.Now().Add(-11*time.Minute)), 403},
+	} {
+		req := httptest.NewRequest("POST", origin+"/api/v1/upgrade/"+tc.action, strings.NewReader(`{"plan_id":"test","package":"gnb","channel":"beta","confirmed":true}`))
+		req.RemoteAddr = tc.remote + ":1234"
+		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("X-MyNet-Upgrade-Grant", tc.grant)
+		req.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
+		rec := httptest.NewRecorder()
+		s.mux.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Errorf("%s %s: %d %s", tc.action, tc.remote, rec.Code, rec.Body)
+		}
 	}
 }

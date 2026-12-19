@@ -15,6 +15,9 @@ func tryUpdateV2(args []string) (code int, handled bool) {
 	if len(args) == 0 {
 		return 0, false
 	}
+	if !strings.HasPrefix(args[0], "-") {
+		return interactiveUpdate(args), true
+	}
 	if len(args) == 1 && (args[0] == "--status" || args[0] == "--v2-status") {
 		generation, err := upgrade.LoadGenerationV2(upgrade.InstallRootV2())
 		if err != nil {
