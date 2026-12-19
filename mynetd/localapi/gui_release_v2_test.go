@@ -1,4 +1,4 @@
-//go:build linux && embed && !openwrt
+//go:build (linux || darwin || windows) && embed && !openwrt
 
 package localapi
 
@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -100,8 +101,10 @@ func TestManagedGUIReleaseSwitchAndRescue(t *testing.T) {
 	get(host, "", "/gui/", http.StatusServiceUnavailable, "MyNet 救援")
 	get(host, "", "/gui/assets/"+currentChunk, http.StatusServiceUnavailable, "MyNet 救援")
 	write(filepath.Join(current, "gui", "assets", currentChunk), "current UI")
-	if err := os.Chmod(filepath.Join(current, "gui"), 0o777); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(current, "gui"), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		get(host, "", "/gui/", http.StatusServiceUnavailable, "MyNet 救援")
 	}
-	get(host, "", "/gui/", http.StatusServiceUnavailable, "MyNet 救援")
 }

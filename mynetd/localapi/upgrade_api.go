@@ -122,6 +122,12 @@ func (s *Server) handleUpgradeStatus(w http.ResponseWriter, r *http.Request) {
 	if s.UpgradeStatusV2 != nil {
 		result, enabled, err := s.UpgradeStatusV2(r.Context())
 		if enabled || err != nil {
+			if err == nil && s.UpgradeStatus != nil {
+				if merged, ok := mergeUpgradeStatusWithV2(s.UpgradeStatus(), result); ok {
+					writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": merged})
+					return
+				}
+			}
 			writeUpdaterResponse(w, result, err)
 			return
 		}
@@ -137,6 +143,32 @@ func (s *Server) handleUpgradeStatus(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"data":    s.UpgradeStatus(),
 	})
+}
+
+// mergeUpgradeStatusWithV2 merges legacy policy/status fields (channel, enabled,
+// current_version, etc.) with the V2 transaction payload so desktop/GUI/MCP callers
+// can read both policy metadata and V2 transaction state from /api/v1/upgrade/status.
+func mergeUpgradeStatusWithV2(base UpgradeStatusResponse, v2 any) (map[string]any, bool) {
+	baseRaw, err := json.Marshal(base)
+	if err != nil {
+		return nil, false
+	}
+	var merged map[string]any
+	if err := json.Unmarshal(baseRaw, &merged); err != nil {
+		return nil, false
+	}
+	v2Raw, err := json.Marshal(v2)
+	if err != nil {
+		return nil, false
+	}
+	var tx map[string]any
+	if err := json.Unmarshal(v2Raw, &tx); err != nil || tx == nil {
+		return nil, false
+	}
+	for k, v := range tx {
+		merged[k] = v
+	}
+	return merged, true
 }
 
 func (s *Server) handleUpgradeCheck(w http.ResponseWriter, r *http.Request) {

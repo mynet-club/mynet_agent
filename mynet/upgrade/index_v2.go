@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -109,15 +110,27 @@ func (c *indexClient) signedIndex(scope IndexScopeV2, keys []string) (indexDocum
 	if err != nil {
 		return indexDocument{}, nil, err
 	}
-	// The latest pointer may move between the two HTTP requests.
+	// The latest pointer may move between the two HTTP requests; fetch both concurrently
+	// to cut per-scope latency in half while keeping the retry on transient mismatch.
 	for attempt := 0; attempt < 2; attempt++ {
-		raw, e := c.getBytes(path + q)
-		if e != nil {
-			return indexDocument{}, nil, e
+		var raw, sig []byte
+		var rawErr, sigErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			raw, rawErr = c.getBytes(path + q)
+		}()
+		go func() {
+			defer wg.Done()
+			sig, sigErr = c.getBytes(path + ".sig" + q)
+		}()
+		wg.Wait()
+		if rawErr != nil {
+			return indexDocument{}, nil, rawErr
 		}
-		sig, e := c.getBytes(path + ".sig" + q)
-		if e != nil {
-			return indexDocument{}, nil, e
+		if sigErr != nil {
+			return indexDocument{}, nil, sigErr
 		}
 		err = VerifyRawSignatureV2(domain, raw, string(sig), keys)
 		if err != nil {
@@ -170,29 +183,54 @@ func fetchSnapshot(base, state string, scopes []IndexScopeV2, keys []string, clo
 			snap.signers[KeyID(pub)] = true
 		}
 	}
+	uniqueScopes := make([]IndexScopeV2, 0, len(scopes))
+	seenScopes := make(map[IndexScopeV2]bool, len(scopes))
 	for _, scope := range scopes {
-		if _, ok := snap.raw[scope]; ok {
-			continue
+		if !seenScopes[scope] {
+			seenScopes[scope] = true
+			uniqueScopes = append(uniqueScopes, scope)
 		}
-		doc, raw, err := c.signedIndex(scope, keys)
-		if err != nil {
-			return empty, err
+	}
+	type fetchResult struct {
+		doc indexDocument
+		raw []byte
+		err error
+	}
+	results := make([]fetchResult, len(uniqueScopes))
+	const maxFetchConcurrency = 6
+	sem := make(chan struct{}, maxFetchConcurrency)
+	var wg sync.WaitGroup
+	for i, scope := range uniqueScopes {
+		wg.Add(1)
+		go func(idx int, sc IndexScopeV2) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			doc, raw, fetchErr := c.signedIndex(sc, keys)
+			results[idx] = fetchResult{doc: doc, raw: raw, err: fetchErr}
+		}(i, scope)
+	}
+	wg.Wait()
+	for i, scope := range uniqueScopes {
+		res := results[i]
+		if res.err != nil {
+			return empty, res.err
 		}
 		path, q, _, _ := scope.endpoint()
-		digest := sha256.Sum256(raw)
-		pin := IndexPinV2{doc.Sequence, hex.EncodeToString(digest[:]), doc.KeyID, doc.Expires.UTC()}
-		if err = recordIndex(state, path+q, pin, doc, clock().UTC()); err != nil {
+		digest := sha256.Sum256(res.raw)
+		pin := IndexPinV2{res.doc.Sequence, hex.EncodeToString(digest[:]), res.doc.KeyID, res.doc.Expires.UTC()}
+		if err = recordIndex(state, path+q, pin, res.doc, clock().UTC()); err != nil {
 			return empty, err
 		}
-		for _, a := range doc.Recommended {
+		for _, a := range res.doc.Recommended {
 			snap.required = append(snap.required, a.SHA256)
 		}
 		snap.pins[path+q] = pin
-		snap.raw[scope] = string(raw)
+		snap.raw[scope] = string(res.raw)
 		snap.allowed[scope] = map[string]bool{}
-		entries := doc.Candidates
-		if doc.Edition != "" {
-			entries = doc.Installers
+		entries := res.doc.Candidates
+		if res.doc.Edition != "" {
+			entries = res.doc.Installers
 		}
 		for _, a := range entries {
 			if !a.Paused && !a.Revoked {

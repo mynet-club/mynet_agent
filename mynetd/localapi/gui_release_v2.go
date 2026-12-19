@@ -1,4 +1,4 @@
-//go:build linux && embed && !openwrt
+//go:build (linux || darwin || windows) && embed && !openwrt
 
 package localapi
 
@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/upgrade" // GUARD-OK 只读已安装代、签名与撤销验证，升级执行由独立 updater 负责
@@ -27,6 +26,11 @@ var (
 	guiResources = regexp.MustCompile(`(?:src|href)="/gui/(assets/[^"]+)"`)
 	guiChunk     = regexp.MustCompile(`-[A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+$`)
 )
+
+func hasManagedGUI() bool {
+	_, err := os.Lstat(filepath.Join(upgrade.InstallRootV2(), "active"))
+	return err == nil
+}
 
 func serveManagedGUI(w http.ResponseWriter, r *http.Request, requestPath string) bool {
 	return serveManagedGUIAt(w, r, requestPath, upgrade.InstallRootV2(), utils.StateDir(), upgrade.TrustedReleasePublicKeys)
@@ -185,37 +189,6 @@ func (g signedGUI) read(name string) ([]byte, error) {
 		return nil, errors.New("GUI payload hash mismatch")
 	}
 	return raw, nil
-}
-
-func protectedGUIPath(root, relative string, dir bool) error {
-	verify := func(p string, directory bool) error {
-		info, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		infoOS, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || (infoOS.Uid != 0 && infoOS.Uid != uint32(os.Geteuid())) ||
-			info.Mode().Perm()&0o022 != 0 || info.Mode()&os.ModeSymlink != 0 ||
-			(directory && !info.IsDir()) || (!directory && !info.Mode().IsRegular()) {
-			return errors.New("unprotected GUI path")
-		}
-		return nil
-	}
-	if !filepath.IsAbs(root) || !fs.ValidPath(filepath.ToSlash(relative)) {
-		return errors.New("invalid GUI path")
-	}
-	if err := verify(root, true); err != nil {
-		return err
-	}
-	parts := strings.Split(relative, string(os.PathSeparator))
-	p := root
-	for i, part := range parts {
-		p = filepath.Join(p, part)
-		if err := verify(p, dir || i < len(parts)-1); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func serveGUIRescue(w http.ResponseWriter, r *http.Request) {

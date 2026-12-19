@@ -429,7 +429,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	accept := r.Header.Get("Accept")
 	if hasWebUI && strings.Contains(accept, "text/html") {
 		target := "/ui/"
-		if hasEmbeddedGUI() {
+		if hasEmbeddedGUI() || hasManagedGUI() {
 			target = "/gui/"
 		}
 		http.Redirect(w, r, target, http.StatusFound)

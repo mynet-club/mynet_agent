@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -112,5 +113,43 @@ func TestUpgradeAPINotConfiguredReturns501(t *testing.T) {
 		if rec.Code != http.StatusNotImplemented {
 			t.Fatalf("%s %s: got %d want 501", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+func TestUpgradeAPIStatusV2MergesPolicyFields(t *testing.T) {
+	srv := NewServer(Config{})
+	srv.UpgradeStatus = func() UpgradeStatusResponse {
+		return UpgradeStatusResponse{
+			Enabled:        true,
+			Channel:        "beta",
+			Mode:           "silent",
+			CurrentVersion: "0.5.0-rc.16",
+		}
+	}
+	srv.UpgradeStatusV2 = func(context.Context) (any, bool, error) {
+		return json.RawMessage(`{"transaction_id":"tx-123","plan_id":"native-bundle","phase":"COMMITTED","generation":"tx-123"}`), true, nil
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/upgrade/status", nil)
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status GET: got %d want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Success {
+		t.Fatalf("expected success=true, got %+v", resp)
+	}
+	if resp.Data["channel"] != "beta" || resp.Data["enabled"] != true || resp.Data["current_version"] != "0.5.0-rc.16" {
+		t.Fatalf("missing merged policy fields: %+v", resp.Data)
+	}
+	if resp.Data["transaction_id"] != "tx-123" || resp.Data["phase"] != "COMMITTED" || resp.Data["generation"] != "tx-123" {
+		t.Fatalf("missing v2 transaction fields: %+v", resp.Data)
 	}
 }

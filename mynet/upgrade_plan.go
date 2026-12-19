@@ -87,9 +87,14 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 	if index == "" {
 		index = "https://ctl.mynet.club"
 	}
+	var indexErr error
 	snap, err := upgrade.FetchIndexSnapshotV2(index, state, scopes)
-	if err == nil {
-		in.IndexAvailable = upgrade.DecodePlanIndexesV2(snap, scopes, &in) == nil
+	if err != nil {
+		indexErr = err
+	} else if decErr := upgrade.DecodePlanIndexesV2(snap, scopes, &in); decErr != nil {
+		indexErr = decErr
+	} else {
+		in.IndexAvailable = true
 	}
 	if in.IndexAvailable && target.OS == "linux" {
 		// A CLI bundle is optional during independent package rollout.
@@ -97,13 +102,22 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 		if combined, e := upgrade.FetchIndexSnapshotV2(index, state, withBundle); e == nil {
 			if e = upgrade.DecodePlanIndexesV2(combined, withBundle, &in); e != nil {
 				in.IndexAvailable = false
+				indexErr = e
 			} else {
 				snap = combined
 			}
 		}
 	}
-	if in.Trust, err = upgrade.LoadIndexTrustV2(state); err != nil || (in.IndexAvailable && snap.CheckCurrent(state) != nil) {
+	if in.Trust, err = upgrade.LoadIndexTrustV2(state); err != nil {
 		in.IndexAvailable = false
+		if indexErr == nil {
+			indexErr = err
+		}
+	} else if in.IndexAvailable {
+		if checkErr := snap.CheckCurrent(state); checkErr != nil {
+			in.IndexAvailable = false
+			indexErr = checkErr
+		}
 	}
 	for name, release := range generation.Packages {
 		if in.Trust.Artifacts[release.ArchiveSHA256] || in.Trust.Keys[release.Signer] {
@@ -114,9 +128,23 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 	}
 	p := upgrade.PlanUpgradeV2(in)
 	if !in.IndexAvailable {
+		if indexErr != nil {
+			p.Warnings = append(p.Warnings, "索引拉取异常: "+summarizePlanIndexError(indexErr))
+		}
 		return p, empty, nil
 	}
 	return p, snap, nil
+}
+
+func summarizePlanIndexError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(err.Error())
+	if len(msg) > 180 {
+		msg = msg[:180] + "…"
+	}
+	return msg
 }
 
 func checkInstalledPlanPackage(root, name string, release upgrade.ReleaseV2) upgrade.InstalledPackageV2 {
