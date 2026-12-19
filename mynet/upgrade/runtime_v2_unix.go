@@ -63,29 +63,9 @@ func controlV2(action, unit string) error {
 		if !ok {
 			return errors.New("unknown darwin launchd service")
 		}
-		plist := "/Library/LaunchDaemons/" + label + ".plist"
-		switch action {
-		case "is-active":
-			if err := exec.CommandContext(ctx, "/bin/launchctl", "print", "system/"+label).Run(); err != nil {
-				return ErrUnitInactiveV2
-			}
-			return nil
-		case "stop":
-			// bootout returns non-zero if already unloaded; treat missing job as stopped.
-			_ = exec.CommandContext(ctx, "/bin/launchctl", "bootout", "system/"+label).Run()
-			return nil
-		case "start":
-			if _, err := os.Stat(plist); err != nil {
-				return fmt.Errorf("missing launchd plist %s: %w", plist, err)
-			}
-			if err := exec.CommandContext(ctx, "/bin/launchctl", "bootstrap", "system", plist).Run(); err != nil {
-				// If already bootstrapped, kickstart it.
-				return exec.CommandContext(ctx, "/bin/launchctl", "kickstart", "-k", "system/"+label).Run()
-			}
-			return nil
-		default:
-			return fmt.Errorf("unsupported launchd action %q", action)
-		}
+		return controlLaunchdV2(ctx, action, label, func(args ...string) error {
+			return exec.CommandContext(ctx, "/bin/launchctl", args...).Run()
+		})
 	default:
 		return fmt.Errorf("unsupported unix platform %s", runtime.GOOS)
 	}
@@ -221,5 +201,60 @@ func queueServiceUpgradePlatformV2(ctx context.Context, executable, action strin
 		return map[string]string{"phase": "QUEUED", "unit": applyLabel(stage)}, nil
 	default:
 		return nil, fmt.Errorf("queued service upgrade unsupported on %s", runtime.GOOS)
+	}
+}
+
+// bootout can return while launchd is still removing the old job. A kickstart
+// during that interval fails with exit 37 and can also break rollback.
+func controlLaunchdV2(ctx context.Context, action, label string, run func(...string) error) error {
+	target := "system/" + label
+	loaded := func() bool { return run("print", target) == nil }
+	switch action {
+	case "is-active":
+		if !loaded() {
+			return ErrUnitInactiveV2
+		}
+		return nil
+	case "stop":
+		if err := run("bootout", target); err != nil && loaded() {
+			return fmt.Errorf("bootout %s: %w", label, err)
+		}
+		for loaded() {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("waiting for %s unload: %w", label, ctx.Err())
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		return ctx.Err()
+	case "start":
+		plist := "/Library/LaunchDaemons/" + label + ".plist"
+		if _, err := os.Stat(plist); err != nil {
+			return err
+		}
+		return startLaunchdV2(ctx, target, plist, run)
+	default:
+		return fmt.Errorf("unsupported launchd action %q", action)
+	}
+}
+
+func startLaunchdV2(ctx context.Context, target, plist string, run func(...string) error) error {
+	for {
+		err := run("bootstrap", "system", plist)
+		if err == nil {
+			return nil
+		}
+		if run("print", target) == nil {
+			if kick := run("kickstart", "-k", target); kick == nil {
+				return nil
+			} else {
+				err = fmt.Errorf("bootstrap: %v, kickstart: %w", err, kick)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("start %s: %w", target, err)
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 }

@@ -334,16 +334,18 @@ func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello) ([]loca
 		{"luci-app-mynet", "luci"},
 	}
 	rows := make([]localapi.UpgradeManifestComponentStatus, 0, len(gen.Packages)+1)
+	// After an Agent restart the desktop may not have sent another hello yet.
+	shellVersion := ""
+	if receipt.Edition == "mynet" {
+		shellVersion = nativeVer
+	}
 	if hello != nil && hello.ClientType == "desktop" && strings.TrimSpace(hello.DesktopVersion) != "" {
-		if _, hasDesktopPkg := gen.Packages["mynet-desktop"]; !hasDesktopPkg {
-			rows = append(rows, localapi.UpgradeManifestComponentStatus{
-				Name:          "desktop_shell",
-				Required:      true,
-				Aligned:       true,
-				ActualVersion: strings.TrimPrefix(strings.TrimSpace(hello.DesktopVersion), "v"),
-				Delivery:      "v2",
-			})
-		}
+		shellVersion = strings.TrimPrefix(strings.TrimSpace(hello.DesktopVersion), "v")
+	}
+	if _, packaged := gen.Packages["mynet-desktop"]; !packaged && shellVersion != "" {
+		rows = append(rows, localapi.UpgradeManifestComponentStatus{
+			Name: "desktop_shell", Required: true, Aligned: true, ActualVersion: shellVersion, Delivery: "v2",
+		})
 	}
 	for _, item := range order {
 		rel, ok := gen.Packages[item.pkg]

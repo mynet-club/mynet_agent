@@ -245,4 +245,19 @@ func TestUpgradeManager_StatusPopulatesV2PackagesAndBundleVersion(t *testing.T) 
 			t.Fatalf("ManifestComponents[%d] = %+v, want name=%s ver=%s aligned=true required=true", i, got, w.name, w.ver)
 		}
 	}
+	mgr.clientHello = nil
+	rows := mgr.Status().ManifestComponents
+	if len(rows) != len(want) || rows[0].Name != "desktop_shell" || rows[0].ActualVersion != "0.5.0-rc.16" {
+		t.Fatalf("after daemon restart: %+v", rows)
+	}
+	for _, edition := range []string{"mynet-lite", "mynet-cli"} {
+		if err := upgrade.SaveInstallReceiptV2(v2Root, upgrade.InstallReceiptV2{
+			Edition: edition, NativeVersion: "v0.5.0-rc.16", InstallMode: "native-v2", Owner: "native-installer",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if rows := mgr.Status().ManifestComponents; len(rows) != len(want)-1 || rows[0].Name != "agent" {
+			t.Fatalf("%s unexpectedly includes desktop: %+v", edition, rows)
+		}
+	}
 }
