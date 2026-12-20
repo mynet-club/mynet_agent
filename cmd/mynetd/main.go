@@ -165,6 +165,35 @@ func resolveUpgradeOperatorToken() string {
 	return tok
 }
 
+// resolveAssistantToken returns the local trusted-host bearer token for
+// /api/v1/assistant/operations/{confirm,execute,cancel,status}. It prefers
+// MYNET_ASSISTANT_OPERATOR_TOKEN and otherwise persists a 0600 random token
+// under $MYNET_HOME/var/assistant-operator.token for trusted local hosts
+// (Desktop/Tray native shell) without exposing it to WebUI or external MCP.
+func resolveAssistantToken() string {
+	if tok := strings.TrimSpace(os.Getenv("MYNET_ASSISTANT_OPERATOR_TOKEN")); len(tok) >= 32 {
+		return tok
+	}
+	varDir := shared.VarDir()
+	if strings.TrimSpace(varDir) == "" {
+		return ""
+	}
+	tokPath := filepath.Join(varDir, "assistant-operator.token")
+	if raw, err := os.ReadFile(tokPath); err == nil {
+		if tok := strings.TrimSpace(string(raw)); len(tok) >= 32 {
+			return tok
+		}
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return ""
+	}
+	tok := hex.EncodeToString(buf[:])
+	_ = os.MkdirAll(varDir, 0700)
+	_ = os.WriteFile(tokPath, []byte(tok+"\n"), 0600)
+	return tok
+}
+
 func runAgent(ctx context.Context) {
 	api := localapi.NewServer(localapi.Config{
 		Listen: *flagListen,
@@ -221,6 +250,7 @@ func runAgent(ctx context.Context) {
 	api.UpgradeClientHello = upgradeMgr.RecordClientHello
 	api.UpgradePlan = upgradeMgr.Plan
 	api.UpgradeOperatorToken = resolveUpgradeOperatorToken()
+	api.SetAssistantToken(resolveAssistantToken())
 	api.UpgradeExecuteV2 = upgradeMgr.ExecuteV2
 	api.UpgradeStatusV2 = upgradeMgr.StatusV2
 
