@@ -1,10 +1,7 @@
 package localapi
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -22,47 +19,10 @@ import (
 )
 
 const (
-	assistantGrantHeader    = "X-MyNet-Assistant-Grant"
-	assistantGrantTTL       = 5 * time.Minute
 	maxOperationHistoryRows = 100
 )
 
 var domainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-
-// issueAssistantBrowserGrant generates a short-lived HMAC-SHA256 grant for same-origin
-// loopback WebUI sessions so browsers never receive the raw assistant operator token.
-func issueAssistantBrowserGrant(assistantToken, cookieToken string, exp time.Time) string {
-	if len(assistantToken) < minStrongTokenLen || len(cookieToken) < minStrongTokenLen {
-		return ""
-	}
-	expStr := strconv.FormatInt(exp.UTC().Unix(), 10)
-	mac := hmac.New(sha256.New, []byte(assistantToken))
-	mac.Write([]byte("webui-assistant-grant:"))
-	mac.Write([]byte(cookieToken))
-	mac.Write([]byte(":"))
-	mac.Write([]byte(expStr))
-	return expStr + "." + hex.EncodeToString(mac.Sum(nil))
-}
-
-func validAssistantBrowserGrant(assistantToken, cookieToken, grant string, now time.Time) bool {
-	if len(assistantToken) < minStrongTokenLen || len(cookieToken) < minStrongTokenLen {
-		return false
-	}
-	parts := strings.SplitN(strings.TrimSpace(grant), ".", 2)
-	if len(parts) != 2 {
-		return false
-	}
-	expUnix, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		return false
-	}
-	exp := time.Unix(expUnix, 0).UTC()
-	if !now.UTC().Before(exp) || exp.Sub(now.UTC()) > assistantGrantTTL+time.Minute {
-		return false
-	}
-	expected := issueAssistantBrowserGrant(assistantToken, cookieToken, exp)
-	return expected != "" && subtle.ConstantTimeCompare([]byte(grant), []byte(expected)) == 1
-}
 
 func (s *Server) isTrustedLoopbackBrowser(r *http.Request, requireOrigin bool) bool {
 	if src := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Mynet-Client-Source"))); src == "mcp" || src == "model" || src == "llm" {
@@ -100,45 +60,6 @@ func (s *Server) isTrustedLoopbackBrowser(r *http.Request, requireOrigin bool) b
 	return subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(tok)) == 1
 }
 
-// handleAssistantSessionGrant issues a short-lived HMAC browser grant for same-origin
-// loopback WebUI/Lite sessions holding the HttpOnly mynet_local cookie.
-func (s *Server) handleAssistantSessionGrant(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "code": "method_not_allowed", "message": "GET only"})
-		return
-	}
-	if !s.isTrustedLoopbackBrowser(r, false) {
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"success": false,
-			"code":    "untrusted_browser_session",
-			"message": "仅本机回环同源页面可获取确认会话凭据",
-		})
-		return
-	}
-	s.mu.Lock()
-	assistantTok := s.assistantToken
-	revoked := s.localAuthRevoked
-	s.mu.Unlock()
-	if revoked || len(assistantTok) < minStrongTokenLen {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"success": false,
-			"code":    "assistant_auth_unavailable",
-			"message": "本机可信确认通道尚未初始化或已撤销",
-		})
-		return
-	}
-	exp := s.now().UTC().Add(assistantGrantTTL)
-	grant := issueAssistantBrowserGrant(assistantTok, s.Token(), exp)
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success":    true,
-		"channel":    "webui_loopback",
-		"grant":      grant,
-		"expires_at": exp.Format(time.RFC3339),
-	})
-}
-
-// normalizeAndValidateDomain cleans a domain entry and checks standard DNS hostname syntax.
 func normalizeAndValidateDomain(raw string) (string, bool) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.TrimSuffix(s, ".")
@@ -260,6 +181,7 @@ func computeDomainDiff(action string, existing []string, batch domainBatchResult
 
 // OperationHistoryEntry stores a redacted, compact record of completed assistant actions (AS16).
 type OperationHistoryEntry struct {
+	SessionID         string         `json:"session_id,omitempty"`
 	OperationID       string         `json:"operation_id"`
 	ActionID          string         `json:"action_id"`
 	TargetIdentity    string         `json:"target_identity"`
@@ -422,6 +344,7 @@ func (m *assistantOperationManager) recordHistoryLocked(op *AssistantOperation) 
 	m.loadHistoryLocked()
 	recoverable, rbAction, rbArgs := buildRollbackSpecForHistory(op)
 	entry := OperationHistoryEntry{
+		SessionID:         op.SessionID,
 		OperationID:       op.OperationID,
 		ActionID:          op.ActionID,
 		TargetIdentity:    op.TargetIdentity,
@@ -477,6 +400,9 @@ func (s *Server) handleAssistantOperationHistory(w http.ResponseWriter, r *http.
 	mgr.loadHistoryLocked()
 	items := make([]OperationHistoryEntry, 0, limit)
 	for _, entry := range mgr.history {
+		if entry.SessionID != r.URL.Query().Get("session_id") {
+			continue
+		}
 		if targetFilter != "" && entry.TargetIdentity != targetFilter {
 			continue
 		}

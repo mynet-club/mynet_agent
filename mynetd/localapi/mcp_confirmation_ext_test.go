@@ -7,9 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/domain"
 )
@@ -28,58 +26,12 @@ func newTestAssistantServer(t *testing.T) (*Server, string) {
 	return s, tok
 }
 
-func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
+func TestAssistantNativeConfirmationLifecycle(t *testing.T) {
 	s, assistantTok := newTestAssistantServer(t)
 	localHost := "127.0.0.1:8096"
 	sameOrigin := "http://" + localHost
-	otherOrigin := "http://" + "cross-origin.invalid"
 
-	// 1. Non-loopback or MCP source must be rejected for session-grant
-	reqBadIP := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/operations/session-grant", nil)
-	reqBadIP.Host = localHost
-	reqBadIP.RemoteAddr = "192.0.2.5:12345"
-	reqBadIP.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
-	rec := httptest.NewRecorder()
-	s.mux.ServeHTTP(rec, reqBadIP)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-loopback, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	reqMCP := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/operations/session-grant", nil)
-	reqMCP.Host = localHost
-	reqMCP.RemoteAddr = "127.0.0.1:54321"
-	reqMCP.Header.Set("X-Mynet-Client-Source", "mcp")
-	reqMCP.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
-	rec = httptest.NewRecorder()
-	s.mux.ServeHTTP(rec, reqMCP)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for mcp source, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	// 2. Valid loopback browser with HttpOnly cookie gets short-lived grant (never raw assistantToken)
-	reqOK := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/operations/session-grant", nil)
-	reqOK.RemoteAddr = "127.0.0.1:54321"
-	reqOK.Host = localHost
-	reqOK.Header.Set("Origin", sameOrigin)
-	reqOK.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
-	rec = httptest.NewRecorder()
-	s.mux.ServeHTTP(rec, reqOK)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for valid loopback browser, got %d: %s", rec.Code, rec.Body.String())
-	}
-	if strings.Contains(rec.Body.String(), assistantTok) {
-		t.Fatalf("session-grant leaked raw assistantToken")
-	}
-	var grantResp map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &grantResp); err != nil {
-		t.Fatalf("decode grant resp: %v", err)
-	}
-	grant, _ := grantResp["grant"].(string)
-	if grant == "" {
-		t.Fatalf("expected non-empty grant, got %v", grantResp)
-	}
-
-	// 3. Preview + Confirm + Execute batch DNS domains via WebUI grant
+	// 3. Preview + Confirm + Execute batch DNS domains via native confirmation
 	previewBody, _ := json.Marshal(map[string]any{
 		"name":       "local.accel.domains.manage",
 		"actor_id":   "webui-user",
@@ -111,7 +63,22 @@ func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected diff preview: added=%v invalid=%v ignored=%v", added, invalid, ignored)
 	}
 
-	// Cross-origin confirm with valid grant must fail
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/operations/status?operation_id="+prevEnv.Preview["operation_id"].(string), nil)
+	statusReq.Host = localHost
+	statusReq.RemoteAddr = "127.0.0.1:54321"
+	statusReq.Header.Set("Origin", sameOrigin)
+	statusReq.Header.Set("Authorization", "Bearer "+assistantTok)
+	statusRec := httptest.NewRecorder()
+	s.mux.ServeHTTP(statusRec, statusReq)
+	var status map[string]any
+	if json.Unmarshal(statusRec.Body.Bytes(), &status) != nil || status["state"] != "awaiting_confirm" {
+		t.Fatalf("native preview HTTP %d state=%v code=%v", statusRec.Code, status["state"], status["code"])
+	}
+	preflight := status["redacted_evidence"].(map[string]any)["preflight"].(map[string]any)
+	if preflight["action"] != "add" || len(toStringSlice(preflight["added_domains"])) != 2 {
+		t.Fatal("native prompt missing domain changes")
+	}
+	// Same-origin browser without native authorization must fail
 	confirmPayload, _ := json.Marshal(map[string]any{
 		"operation_id":             prevEnv.Preview["operation_id"],
 		"actor_id":                 "webui-user",
@@ -126,21 +93,21 @@ func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
 	reqCross := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/operations/confirm", bytes.NewReader(confirmPayload))
 	reqCross.RemoteAddr = "127.0.0.1:54321"
 	reqCross.Host = localHost
-	reqCross.Header.Set("Origin", otherOrigin)
-	reqCross.Header.Set(assistantGrantHeader, grant)
+	reqCross.Header.Set("Origin", sameOrigin)
+	reqCross.Header.Set("X-MyNet-Assistant-Grant", "obsolete")
 	reqCross.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
 	recCross := httptest.NewRecorder()
 	s.mux.ServeHTTP(recCross, reqCross)
 	if recCross.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for cross-origin grant, got %d", recCross.Code)
+		t.Fatalf("expected 401 for browser cookie, got %d", recCross.Code)
 	}
 
-	// Same-origin confirm with valid grant succeeds
+	// Native confirmation succeeds
 	reqConf := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/operations/confirm", bytes.NewReader(confirmPayload))
 	reqConf.RemoteAddr = "127.0.0.1:54321"
 	reqConf.Host = localHost
 	reqConf.Header.Set("Origin", sameOrigin)
-	reqConf.Header.Set(assistantGrantHeader, grant)
+	reqConf.Header.Set("Authorization", "Bearer "+assistantTok)
 	reqConf.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
 	recConf := httptest.NewRecorder()
 	s.mux.ServeHTTP(recConf, reqConf)
@@ -154,7 +121,7 @@ func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
 		t.Fatalf("expected confirmation_nonce, got %v", confResp)
 	}
 
-	// Execute with valid grant + nonce
+	// Execute with native bearer + nonce
 	execPayload, _ := json.Marshal(map[string]any{
 		"operation_id":             prevEnv.Preview["operation_id"],
 		"confirmation_nonce":       nonce,
@@ -168,7 +135,7 @@ func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
 	reqExec.RemoteAddr = "127.0.0.1:54321"
 	reqExec.Host = localHost
 	reqExec.Header.Set("Origin", sameOrigin)
-	reqExec.Header.Set(assistantGrantHeader, grant)
+	reqExec.Header.Set("Authorization", "Bearer "+assistantTok)
 	reqExec.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
 	recExec := httptest.NewRecorder()
 	s.mux.ServeHTTP(recExec, reqExec)
@@ -186,7 +153,7 @@ func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
 	if _, err := os.Stat(histPath); err != nil {
 		t.Fatalf("expected history file at %s: %v", histPath, err)
 	}
-	reqHist := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/operations/history", nil)
+	reqHist := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/operations/history?session_id=sess-1", nil)
 	reqHist.RemoteAddr = "127.0.0.1:54321"
 	reqHist.Host = localHost
 	reqHist.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
@@ -206,9 +173,10 @@ func TestAssistantWebUISessionGrantAndLifecycle(t *testing.T) {
 		t.Fatalf("expected recoverable rollback spec in history, got %+v", histResp.Items[0])
 	}
 
-	// 5. Rotating assistant token immediately invalidates old grant
-	s.RotateAssistantToken()
-	if validAssistantBrowserGrant(s.assistantToken, s.Token(), grant, time.Now()) {
-		t.Fatalf("expected old grant to be invalid after token rotation")
+	reqHist.URL.RawQuery = "session_id=other"
+	recHist = httptest.NewRecorder()
+	s.mux.ServeHTTP(recHist, reqHist)
+	if json.Unmarshal(recHist.Body.Bytes(), &histResp) != nil || !histResp.Success || len(histResp.Items) != 0 {
+		t.Fatal("history leaked across sessions")
 	}
 }

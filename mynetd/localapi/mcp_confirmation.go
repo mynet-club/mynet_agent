@@ -324,14 +324,6 @@ func (s *Server) verifyLocalAuth(r *http.Request) (string, string) {
 		sum := sha256.Sum256([]byte(candidate))
 		return hex.EncodeToString(sum[:]), ""
 	}
-	// 路径 B：本机回环同源浏览器 WebUI/Lite 会话凭据（HttpOnly Cookie + 短时 HMAC Grant），绝不暴露原始 assistantToken。
-	if grant := strings.TrimSpace(r.Header.Get(assistantGrantHeader)); grant != "" && authHeader == "" {
-		if s.isTrustedLoopbackBrowser(r, true) && validAssistantBrowserGrant(expected, s.Token(), grant, s.now()) {
-			sum := sha256.Sum256([]byte(expected))
-			return hex.EncodeToString(sum[:]), ""
-		}
-		return "", "invalid_browser_grant"
-	}
 	return "", "unauthenticated"
 }
 
@@ -2187,7 +2179,6 @@ func isSafeUserEventID(id string) bool {
 }
 
 func (s *Server) registerAssistantOperationRoutes() {
-	s.mux.HandleFunc("/api/v1/assistant/operations/session-grant", s.handleAssistantSessionGrant)
 	s.mux.HandleFunc("/api/v1/assistant/operations/preview", s.handleAssistantOperationPreview)
 	s.mux.HandleFunc("/api/v1/assistant/operations/confirm", s.handleAssistantOperationConfirm)
 	s.mux.HandleFunc("/api/v1/assistant/operations/execute", s.handleAssistantOperationExecute)
