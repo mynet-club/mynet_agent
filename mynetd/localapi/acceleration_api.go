@@ -262,6 +262,16 @@ func (s *Server) handleAcceleration(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
+	if cfg.Enabled && cfg.GlobalMode {
+		if s.Ops == nil {
+			writeJSON(w, 503, map[string]any{"success": false, "message": "无法检查 PC 路由"})
+			return
+		}
+		if _, err := s.Ops([]string{"proxy", "check-global"}); err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+	}
 	st.Desktop = &cfg
 	p := domain.ProxyPolicy{Enabled: cfg.Enabled, LocalOnly: true, Role: domain.ProxyRoleClient, Region: domain.ProxyRegionDomestic, Policy: domain.ProxyPolicyWhitelist, DomainRules: &domain.ProxyDomainRules{CustomDomains: domains}}
 	if st.Local != nil {
@@ -294,8 +304,8 @@ func (s *Server) handleAccelerationApply(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if s.Ops != nil {
-		wanted := st.Desktop.Enabled && st.Desktop.DNSEnabled
-		if err := s.applyDesktopHook(wanted); err != nil {
+		wanted := st.Desktop.Enabled && (st.Desktop.DNSEnabled || st.Desktop.GlobalMode)
+		if err := s.applyDesktopHook(wanted, st.Desktop.GlobalMode && !st.Desktop.DNSEnabled, st.Desktop.Enabled); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "reason_code": "DNS_HOOK_APPLY_FAILED", "retryable": true, "message": err.Error()})
 			return
 		}
@@ -453,18 +463,28 @@ func migrateDesktopConfig(st *domain.ProxyIntentState) *domain.DesktopAccelerati
 	return cfg
 }
 
-func (s *Server) applyDesktopHook(wanted bool) error {
-	current := false
+func (s *Server) applyDesktopHook(wanted, routesOnly, enabled bool) error {
+	current, wasRoutesOnly := false, false
 	if out, err := s.Ops([]string{"proxy", "dns-hook", "status"}); err == nil {
 		if envelope, ok := out.(map[string]any); ok {
 			stdout, _ := envelope["stdout"].(string)
-			current = strings.Contains(stdout, "state=running") || strings.Contains(stdout, "active=true")
+			wasRoutesOnly = strings.Contains(stdout, "routes_only=true")
+			current = wasRoutesOnly || strings.Contains(stdout, "alive=true") || strings.Contains(stdout, "state=running") || strings.Contains(stdout, "active=true")
 		}
+	}
+	if current && wanted && wasRoutesOnly != routesOnly {
+		if _, err := s.Ops([]string{"proxy", "dns-hook", "stop", "--preserve-intent"}); err != nil {
+			return err
+		}
+		current = false
 	}
 	if current == wanted {
 		return nil
 	}
 	command := []string{"proxy", "dns-hook", "stop"}
+	if wasRoutesOnly && enabled {
+		command = append(command, "--preserve-intent")
+	}
 	if wanted {
 		command = []string{"proxy", "dns-hook", "start"}
 	}

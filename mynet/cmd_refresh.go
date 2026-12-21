@@ -262,9 +262,11 @@ func planFromBundle(env *domain.BundleEnvelope) (ApplyPlan, error) {
 	// 否则 ParseInt 恒 0、旧 generation 重放会被当成最新。
 	StampCloudIntent(env.Network.Proxy, domain.GenerationRevision(env.Generation))
 	var proxyPolicy *domain.ProxyPolicy
+	var sourceACL *domain.SourceACL
 	if st, err := LoadProxyState(); err == nil && st != nil && (st.Local != nil || st.Cloud != nil) {
 		if eff := st.Effective(); eff != nil {
 			proxyPolicy = &eff.Policy
+			sourceACL = st.SourceACL
 		}
 	} else if env.Network.Proxy != nil && env.Network.Proxy.Enabled {
 		p := env.Network.Proxy.AsCloudPolicy()
@@ -273,6 +275,10 @@ func planFromBundle(env *domain.BundleEnvelope) (ApplyPlan, error) {
 	if proxyPolicy != nil {
 		rt := ProxyRuntime{
 			TunDevice: dev,
+			SourceACL: sourceACL,
+		}
+		if sourceACL != nil && sourceACL.Enabled {
+			rt.SourceNodes = sourceNodeIPs(env)
 		}
 		if ex := firstEnabledExit(proxyPolicy); ex != nil {
 			rt.ExitVia = resolveExitVia(env, ex)

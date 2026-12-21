@@ -61,6 +61,9 @@ func accelerationStartGate() error {
 // dnsHookStartGate 启动 dns-hook 前的门禁：DNS 解析可用。
 // 在 accelerationStartGate 通过之后调用（先节点、后 DNS）。
 func dnsHookStartGate() error {
+	if pcRoutesOnly() {
+		return nil
+	}
 	if !dnsResolutionReady() {
 		return fmt.Errorf("等待 DNS 解析可用")
 	}

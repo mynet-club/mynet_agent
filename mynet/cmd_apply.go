@@ -39,7 +39,11 @@ import (
 // --auto 是给守护进程用的：mynetd 收到 bundle_changed 后要「刷配置 → 起驱动 →
 // 装路由」一条龙，中间不该出现一个临时 plan 文件（多一个落盘点就多一处
 // 「打印的计划」与「真执行的」可能不一致的地方）。两条路径共用 planFromBundle()。
-func cmdApply(args []string) int {
+func cmdApply(args []string) int { return applyCommand(args, false) }
+
+// During a driver restart keep the classifier and forward guard in place.
+// The kernel drops the tunnel route when the link disappears.
+func applyCommand(args []string, restarting bool) int {
 	// C3：apply 写 driver 投影 / OS 路由，必须显式 MYNET_HOME
 	if _, code := requireHome(); code != 0 {
 		return code
@@ -104,6 +108,12 @@ func cmdApply(args []string) int {
 	// --clear：只清**自己装的**隧道路由（dev = 隧道口上的），与 --auto 对称。
 	// 绝不按目的地盲删 —— 见 apply_plan.go 的所有权闸。
 	if clear {
+		if !restarting {
+			if err := retireSourceACL(snap, dry); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
 		return clearTunnelRoutes(snap, dry)
 	}
 
@@ -319,7 +329,7 @@ func cmdService(args []string) int {
 			return 1
 		}
 		// 重载前先回收旧隧道口路由：macOS 下 gnb 重启会换 utun 编号，先清旧口可避免残留路由指向已失效 utun。
-		_ = cmdApply([]string{"--clear"})
+		_ = applyCommand([]string{"--clear"}, true)
 		_ = os.Setenv("MYNET_SKIP_POST_START_APPLY", "1")
 		defer os.Unsetenv("MYNET_SKIP_POST_START_APPLY")
 		if err := d.Reload(); err != nil {

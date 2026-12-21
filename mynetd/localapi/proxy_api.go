@@ -13,6 +13,7 @@ package localapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -40,10 +41,12 @@ func (s *Server) registerProxyRoutes() {
 	// 若不加锁就与 config/apply、LuCI 写、后台 stamp 并发改同一份
 	// proxy_intent + 驱动投影 → 丢更新/半装（O7 并发护序）。
 	// GET（读状态）不受影响：withConfigMutation 放行 GET/HEAD。
+	s.mux.HandleFunc("/api/v1/plugin/proxy/sources", s.withConfigMutation(s.postProxySources))
 	s.mux.HandleFunc("/api/v1/plugin/proxy", s.withConfigMutation(s.handlePluginProxy))
 }
 
 type proxyStatusBody struct {
+	SourceACL *domain.SourceACL          `json:"source_acl,omitempty"`
 	Effective *domain.StampedProxyPolicy `json:"effective,omitempty"`
 	Local     *domain.StampedProxyPolicy `json:"local,omitempty"`
 	Cloud     *domain.StampedProxyPolicy `json:"cloud,omitempty"`
@@ -86,6 +89,7 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body := proxyStatusBody{
+			SourceACL: st.SourceACL,
 			Effective: st.Effective(),
 			Local:     st.Local,
 			Cloud:     st.Cloud,
@@ -125,6 +129,12 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"success": false, "message": err.Error()})
 		return
+	}
+	if st.SourceACL != nil && st.SourceACL.Enabled && p.IsClientLike() && (p.FullTunnel || p.DoHMode == "tunnel") {
+		if form, err := s.opsJSON([]string{"config", "form", "--json"}); err == nil && form["mode"] == "gw" {
+			writeJSON(w, 400, map[string]any{"success": false, "message": "请先停用来源控制，再启用全隧道或 DoH 强制隧道"})
+			return
+		}
 	}
 	now := time.Now()
 	if err := st.ApplyLocal(p, now); err != nil {
@@ -245,4 +255,62 @@ func ApplyCloudIntent(load ProxyIntentLoader, save ProxyIntentSaver, dir string,
 
 func itoa64(v int64) string {
 	return strconv.FormatInt(v, 10)
+}
+
+// Source ACL edits never enter plugin projection or the cloud writeback path.
+func (s *Server) postProxySources(w http.ResponseWriter, r *http.Request) {
+	reject := func(code int, msg string) { writeJSON(w, code, map[string]any{"success": false, "message": msg}) }
+	if r.Method != http.MethodPost {
+		reject(405, "POST only")
+		return
+	}
+	var acl *domain.SourceACL
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&acl); err != nil || acl == nil || dec.Decode(new(any)) != io.EOF {
+		reject(400, "来源规则格式无效")
+		return
+	}
+	if err := acl.Validate(); err != nil {
+		reject(400, err.Error())
+		return
+	}
+	form, err := s.opsJSON([]string{"config", "form", "--json"})
+	if err != nil || form["mode"] != "gw" || form["source_acl"] != true {
+		reject(409, "需要已支持来源控制的 nftables 网关")
+		return
+	}
+	st, dir, err := s.loadProxyState()
+	if err != nil {
+		reject(500, err.Error())
+		return
+	}
+	active := st.Local != nil && st.Local.Policy.IsClientLike()
+	if active && acl.Enabled && (st.Local.Policy.FullTunnel || st.Local.Policy.DoHMode == "tunnel") {
+		reject(400, "请先关闭全隧道和 DoH 强制隧道")
+		return
+	}
+	old := st.SourceACL
+	st.SourceACL = acl
+	if err := s.saveProxyState(dir, st); err != nil {
+		reject(500, err.Error())
+		return
+	}
+	if active {
+		if _, err := s.Ops([]string{"proxy", "apply", "--sources"}); err != nil {
+			// apply may have stamped a newer cloud revision. Only undo the source field.
+			latest, _, loadErr := s.loadProxyState()
+			if loadErr == nil {
+				latest.SourceACL = old
+				loadErr = s.saveProxyState(dir, latest)
+			}
+			if loadErr != nil {
+				reject(500, "来源策略未生效，恢复原配置失败："+loadErr.Error())
+				return
+			}
+			reject(409, "来源规则未生效，已恢复原配置："+err.Error())
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{"applied": active}})
 }

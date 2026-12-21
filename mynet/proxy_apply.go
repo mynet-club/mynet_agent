@@ -23,8 +23,11 @@ import (
 // 同机（消费者=入口）必须防自环（proxy-split.md §1.0）：
 // 隧道自身 UDP / 出口物理 endpoint 绝不能被 mark 进 table。
 type ProxyRuntime struct {
-	TunDevice string // 逻辑隧道口，如 gnb_tun
-	ExitVia   string // 出口 peer VIP，策略路由 default via
+	retireSources bool
+	SourceACL     *domain.SourceACL `json:"source_acl,omitempty"`
+	SourceNodes   map[string]string `json:"source_nodes,omitempty"`
+	TunDevice     string            // 逻辑隧道口，如 gnb_tun
+	ExitVia       string            // 出口 peer VIP，策略路由 default via
 	// ExitEndpoint 出口对端的**物理** endpoint IP（可选）。
 	// 非空时钉物理口，防止被策略路由卷回隧道。
 	ExitEndpoint string
@@ -221,6 +224,12 @@ func proxyMarkCmds(snap *shared.SystemSnapshot, p *domain.ProxyPolicy, rt ProxyR
 			// 又技术上不成立（2026-10-11 真机实证：强制走隧道成功、打标路径本地必然失败）。
 			{argv: []string{"nft", "add", "chain", FirewallNatFamily, FirewallProxyTable, ProxyChainMark,
 				"{ type filter hook prerouting priority -150; }"}, optional: true},
+		}
+		if sourceActive(snap, p, rt) {
+			return append(cmds, sourceNftRules(p, rt, true)...)
+		}
+		if rt.retireSources {
+			cmds = append(cmds, sourceNftRules(p, rt, false)...)
 		}
 		// LAN 回包不重打 mark（防路由回环）
 		if rt.LANBridge != "" {
