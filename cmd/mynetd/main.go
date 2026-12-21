@@ -248,6 +248,7 @@ func runAgent(ctx context.Context) {
 	api.UpgradeConfigure = upgradeMgr.Configure
 	api.UpgradeRun = upgradeMgr.RunNow
 	api.UpgradeClientHello = upgradeMgr.RecordClientHello
+	api.DesktopConfirm = confirmDesktopUpdate
 	api.UpgradePlan = upgradeMgr.Plan
 	api.UpgradeOperatorToken = resolveUpgradeOperatorToken()
 	api.SetAssistantToken(resolveAssistantToken())

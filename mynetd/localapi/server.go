@@ -107,6 +107,7 @@ type Server struct {
 	RemoteMonitorSet func(enabled bool) error
 	// UpgradeStatus / UpgradeCheck / UpgradeConfigure / UpgradeRun / UpgradeClientHello 静默安全升级状态、巡检、策略配置、执行与客户端版本握手（组合根注入）。
 	UpgradeOperatorToken string
+	DesktopConfirm       func(context.Context, string) error
 	UpgradeExecuteV2     func(ctx context.Context, action string, req upgradeprotocol.ExecuteRequest) (any, error)
 	UpgradeStatusV2      func(ctx context.Context) (any, bool, error)
 	UpgradePlan          func(channel, product string) (any, error)

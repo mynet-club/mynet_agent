@@ -25,7 +25,15 @@ func tryUpdateV2(args []string) (code int, handled bool) {
 			return 1, true
 		}
 		if generation.ID != "" {
-			return printUpdaterResult(upgrade.RunUpdaterCommandV2(context.Background(), "status", upgrade.ExecuteRequestV2{})), true
+			status, err := upgrade.VisibleStatusV2(upgrade.InstallRootV2())
+			if err != nil {
+				return printUpdaterResult(nil, err), true
+			}
+			raw, _ := json.Marshal(status)
+			if status.Phase == "" {
+				raw = []byte("null")
+			}
+			return printUpdaterResult(raw, nil), true
 		}
 		if args[0] == "--v2-status" {
 			fmt.Println("null")

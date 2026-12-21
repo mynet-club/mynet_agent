@@ -31,6 +31,37 @@ func (s *Server) authorizedUpgradeV2(r *http.Request) bool {
 }
 
 func (s *Server) browserUpgrade(r *http.Request, req upgradeprotocol.ExecuteRequest) bool {
+	return s.localUpgradeSession(r, req) && upgradeprotocol.ValidBrowserGrant(s.UpgradeOperatorToken, r.Header.Get("X-MyNet-Upgrade-Grant"), time.Now())
+}
+
+// The header requests a native prompt. Only the console user's approval authorizes this plan.
+func (s *Server) desktopUpgrade(r *http.Request, req upgradeprotocol.ExecuteRequest) bool {
+	if !req.Confirmed || s.DesktopConfirm == nil || s.UpgradePlan == nil || r.Header.Get("X-MyNet-Desktop-Confirm") != "1" || !s.localUpgradeSession(r, req) {
+		return false
+	}
+	v, err := s.UpgradePlan(req.Channel, req.Package)
+	if err != nil {
+		return false
+	}
+	b, err := json.Marshal(v)
+	var plan struct {
+		ID                            string `json:"plan_id"`
+		Package                       string `json:"requested_package"`
+		Channel, Generation, Strategy string
+		Expires                       time.Time `json:"expires_at"`
+		Changes                       []struct{ Package, From, To string }
+	}
+	if err != nil || json.Unmarshal(b, &plan) != nil || plan.ID != req.PlanID || plan.Generation != req.Generation || plan.Channel != req.Channel || plan.Package != req.Package || !time.Now().Before(plan.Expires) || len(plan.Changes) == 0 || (plan.Strategy != "components" && plan.Strategy != "repair") {
+		return false
+	}
+	message := "允许 MyNet 安装 " + plan.Channel + " 更新吗？服务可能短暂重启。"
+	for _, c := range plan.Changes {
+		message += "\n" + c.Package + "  " + c.From + " → " + c.To
+	}
+	return s.DesktopConfirm(r.Context(), message) == nil
+}
+
+func (s *Server) localUpgradeSession(r *http.Request, req upgradeprotocol.ExecuteRequest) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || !net.ParseIP(host).IsLoopback() || r.Header.Get("Origin") != "http://"+r.Host || r.Header.Get("Authorization") != "" {
 		return false
@@ -43,12 +74,11 @@ func (s *Server) browserUpgrade(r *http.Request, req upgradeprotocol.ExecuteRequ
 	if err != nil || cookie.Value == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.Token())) != 1 {
 		return false
 	}
-	return upgradeprotocol.ValidBrowserGrant(s.UpgradeOperatorToken, r.Header.Get("X-MyNet-Upgrade-Grant"), time.Now()) &&
-		s.UpgradeStatus != nil && req.Channel != "" && req.Channel == s.UpgradeStatus().Channel && req.PlanID != ""
+	return s.UpgradeStatus != nil && req.Channel != "" && req.Channel == s.UpgradeStatus().Channel && req.PlanID != ""
 }
 
 func (s *Server) executeUpgradeV2(w http.ResponseWriter, r *http.Request, action string, req upgradeprotocol.ExecuteRequest) {
-	if !s.authorizedUpgradeV2(r) && !(action == "run" && s.browserUpgrade(r, req)) {
+	if !s.authorizedUpgradeV2(r) && !(action == "run" && (s.browserUpgrade(r, req) || s.desktopUpgrade(r, req))) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "error": "local upgrade authorization required"})
 		return
 	}

@@ -102,7 +102,20 @@ func QueueServiceUpgradeV2(ctx context.Context, action string, req ExecuteReques
 		return nil, err
 	}
 	executable := filepath.Join(InstallRootV2(), "bin", platformExecutableNameV2("mynet-updater"))
-	if action == "run" && (req.Package == "mynet-updater" || req.Package == "") {
+	if action == "run" {
+		root := InstallRootV2()
+		progress, unlock, err := reserveDownload(root, req, true)
+		if err != nil {
+			return nil, err
+		}
+		unlock()
+		defer func() {
+			if err != nil {
+				progress.Reason = "无法启动后台更新服务"
+				_ = progress.Save(root, "FAILED")
+			}
+		}()
+
 		// Run the same confirmed CLI path outside the service. Do not queue it again.
 		executable = filepath.Join(InstallRootV2(), "bin", "mynet")
 		if runtime.GOOS == "windows" {
@@ -110,6 +123,9 @@ func QueueServiceUpgradeV2(ctx context.Context, action string, req ExecuteReques
 		}
 		args = append([]string{"update"}, args[1:]...)
 		args = append(args, "--confirm")
+		var result map[string]string
+		result, err = queueServiceUpgradePlatformV2(ctx, executable, action, req, args)
+		return result, err
 	}
 	return queueServiceUpgradePlatformV2(ctx, executable, action, req, args)
 }

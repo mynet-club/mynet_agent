@@ -20,6 +20,11 @@ func TestPU12PlanSelectsCompatibleChanges(t *testing.T) {
 	in := PlanInputV2{Request: PlanRequestV2{Package: "gnb", Channel: "stable"}, Installed: map[string]InstalledPackageV2{"mynet-agent": {Version: agent.Version, Manifest: &agent}, "gnb": {Version: gnb.Version, Manifest: &gnb}}, Target: target, UpdaterVersion: "1.0.0", IndexAvailable: true, Candidates: map[string][]CandidateV2{
 		"gnb": {gnbCandidate("2.0.0"), gnbCandidate("1.5.0")}, "mynet-agent": {agentCandidate},
 	}}
+	all := in
+	all.Request.Package = ""
+	if joint := PlanUpgradeV2(all); len(joint.Changes) != 2 {
+		t.Fatalf("all should combine compatible upgrades: %+v", joint)
+	}
 	p := PlanUpgradeV2(in)
 	if p.Strategy != "components" || p.Health != "healthy" || len(p.Changes) != 1 || p.Changes[0].To != "1.5.0" {
 		t.Fatalf("expected compatible single change: %+v", p)
