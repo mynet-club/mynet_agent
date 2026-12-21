@@ -1168,6 +1168,12 @@ func normalizeBSDDest(d string) string {
 }
 
 // firewall 批量写入仍由 L6 的唯一执行入口持有，stdin 不经 shell 插值。
+// loadProxyNFT is the L6 commit point for validated gateway classifiers
+// and the PC session's temporary IPv6 filter. "-" consumes one atomic batch.
+func loadProxyNFT(run proxyFirewallRun, path, batch string) (string, error) {
+	return run([]string{"nft", "-f", path}, batch)
+}
+
 func runProxyFirewall(dry bool, argv []string, input string) (string, error) {
 	if len(argv) == 0 {
 		return "", fmt.Errorf("empty firewall argv")

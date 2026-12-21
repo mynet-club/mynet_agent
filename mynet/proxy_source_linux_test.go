@@ -43,7 +43,7 @@ func TestSourceNetworkNamespace(t *testing.T) {
 		run("ip link add " + dev + " type dummy")
 		run("ip link set " + dev + " up")
 	}
-	run("ip route add default dev wan0")
+	run("ip route add default dev wan0") // GUARD-OK isolated netns test fixture, never a host route
 	run("ip link add lan0 type veth peer name client")
 	run("ip addr add 192.0.2.1/24 dev lan0")
 	run("ip link set lan0 up")
@@ -71,7 +71,7 @@ func TestSourceNetworkNamespace(t *testing.T) {
 	for i := 2; i <= 6; i++ {
 		run(ns + fmt.Sprintf("ip addr add 192.0.2.%d/24 dev client", i))
 	}
-	run(ns + "ip route add default via 192.0.2.1")
+	run(ns + "ip route add default via 192.0.2.1") // GUARD-OK isolated netns test fixture, never a host route
 	run("sysctl -w net.ipv4.ip_forward=1")
 	run("nft add table ip unrelated")
 	run("nft add chain ip unrelated out { type filter hook forward priority 5 ; }")
@@ -177,7 +177,7 @@ func TestSourceNetworkNamespace(t *testing.T) {
 	if strings.Contains(run("nft list table ip mynet_proxy"), "src_") {
 		t.Fatal("stale ACL")
 	}
-	run("ip route add 198.18.0.0/16 dev wan0 table 200")
+	run("ip route add 198.18.0.0/16 dev wan0 table 200") // GUARD-OK isolated netns test fixture, never a host route
 	rt.ExitVia = "10.1.1.1"
 	rt.SourceACL.Enabled = true
 	apply()

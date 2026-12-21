@@ -234,7 +234,7 @@ func installSourceBatch(home, batch string, run proxyFirewallRun) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if _, err = run([]string{"nft", "-f", f.Name()}, ""); err != nil {
+	if _, err = loadProxyNFT(run, f.Name(), ""); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)
@@ -322,7 +322,7 @@ func applySourceBatch(home, set string, cmds []routeCmd, p *domain.ProxyPolicy, 
 	}
 	if err := installSourceBatch(home, batch, func(argv []string, in string) (string, error) {
 		if set != "" {
-			return run([]string{"nft", "-f", "-"}, set+batch)
+			return loadProxyNFT(run, "-", set+batch)
 		}
 		return run(argv, in)
 	}); err != nil {

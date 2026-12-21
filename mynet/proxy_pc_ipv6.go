@@ -51,10 +51,10 @@ func (g *pcIPv6Guard) apply(platform string, enable bool, run proxyFirewallRun) 
 	switch platform {
 	case "linux":
 		if enable {
-			_, err := run([]string{"nft", "-f", "-"}, pcIPv6NFT)
+			_, err := loadProxyNFT(run, "-", pcIPv6NFT)
 			return err
 		}
-		out, err := run([]string{"nft", "-f", "-"}, "delete table ip6 mynet_pc_v6\n")
+		out, err := loadProxyNFT(run, "-", "delete table ip6 mynet_pc_v6\n")
 		if proxyFirewallMissing(out, err) {
 			return nil
 		}
