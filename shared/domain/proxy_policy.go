@@ -133,6 +133,11 @@ type ProxyDNS struct {
 	// 网关也**不需要劫持** —— LAN 客户端本来就指网关当 DNS，只配上游即可。
 	Hijack string `json:"hijack,omitempty"`
 
+	// Gateway 网关形态（OpenWrt / Linux）DNS 接管与上游转发配置。
+	// 默认接管 dnsmasq 上游 → 127.0.0.1:1953，支持 smart（智能分流）与 all（全量转发到统一上游），
+	// 也支持显式 passthrough（不接管，仅展示当前 dnsmasq 链路）。
+	Gateway *GatewayDNSConfig `json:"gateway,omitempty"`
+
 	// ── 旧字段（gateway 形态兼容，新码优先用上面的三选一）──
 	// Mode 的旧值 none|redirect|resolv|split 仍被 gateway 侧解析逻辑读。
 	// Server 国外 DNS（redirect/resolv 目标上游，split 的国外 DNS）。
@@ -141,6 +146,74 @@ type ProxyDNS struct {
 	DomesticServers []string `json:"domestic_servers,omitempty"`
 	// RedirectTarget DNAT 目标（通常是出口 peer VIP）。mode=redirect 必填。
 	RedirectTarget string `json:"redirect_target,omitempty"`
+}
+
+// 网关 DNS 模式与上游策略常量。
+const (
+	GatewayDNSTakeover      = "takeover"       // 默认：接管 dnsmasq 上游 → mynet:1953
+	GatewayDNSPassthrough   = "passthrough"    // 不接管：不动 dnsmasq，仅探测并展示当前链路
+	GatewayDNSListenDefault = "127.0.0.1:1953" // 网关 mynet DNS 默认监听地址
+
+	GatewayDNSUpstreamSmart = "smart" // 默认智能：直连域名走国内/本地上游，代理域名走干净上游
+	GatewayDNSUpstreamAll   = "all"   // 全量转发：全部查询转发给统一上游（如本机 SmartDNS:6553 或干净上游）
+)
+
+// GatewayDNSConfig 网关（OpenWrt / Linux）DNS 接管配置。
+type GatewayDNSConfig struct {
+	// Mode: takeover（默认）| passthrough（不接管）。
+	Mode string `json:"mode,omitempty"`
+	// ListenAddr: mynet 网关 DNS 监听地址，默认 127.0.0.1:1953。
+	ListenAddr string `json:"listen_addr,omitempty"`
+	// UpstreamMode: smart（默认智能分流）| all（全量转发到统一上游）。
+	UpstreamMode string `json:"upstream_mode,omitempty"`
+	// DirectUpstreams: 国内/默认上游（支持 IP、IP:Port 如 127.0.0.1:6553、主机名、DoH URL）。
+	DirectUpstreams []string `json:"direct_upstreams,omitempty"`
+	// CleanUpstreams: 代理域名用的干净上游（支持 IP、IP:Port、主机名、DoH URL）。
+	CleanUpstreams []string `json:"clean_upstreams,omitempty"`
+	// UnifiedUpstreams: UpstreamMode=="all" 时的统一上游（可指向本机 SmartDNS 127.0.0.1:6553 或 DoH）。
+	UnifiedUpstreams []string `json:"unified_upstreams,omitempty"`
+}
+
+// EffectiveMode 返回生效的接管模式，默认 takeover。
+func (g *GatewayDNSConfig) EffectiveMode() string {
+	if g == nil || g.Mode == "" {
+		return GatewayDNSTakeover
+	}
+	return g.Mode
+}
+
+// EffectiveListenAddr 返回生效的监听地址，默认 127.0.0.1:1953。
+func (g *GatewayDNSConfig) EffectiveListenAddr() string {
+	if g == nil || g.ListenAddr == "" {
+		return GatewayDNSListenDefault
+	}
+	return g.ListenAddr
+}
+
+// EffectiveUpstreamMode 返回生效的上游分发模式，默认 smart。
+func (g *GatewayDNSConfig) EffectiveUpstreamMode() string {
+	if g == nil || g.UpstreamMode == "" {
+		return GatewayDNSUpstreamSmart
+	}
+	return g.UpstreamMode
+}
+
+// Validate 校验网关 DNS 配置枚举。
+func (g *GatewayDNSConfig) Validate() error {
+	if g == nil {
+		return nil
+	}
+	switch g.EffectiveMode() {
+	case GatewayDNSTakeover, GatewayDNSPassthrough:
+	default:
+		return fmt.Errorf("gateway dns mode 非法: %q（合法 takeover|passthrough）", g.Mode)
+	}
+	switch g.EffectiveUpstreamMode() {
+	case GatewayDNSUpstreamSmart, GatewayDNSUpstreamAll:
+	default:
+		return fmt.Errorf("gateway dns upstream_mode 非法: %q（合法 smart|all）", g.UpstreamMode)
+	}
+	return nil
 }
 
 // DNSServer 一个 DNS 上游条目（三选一的来源，spec §13.4）。
@@ -377,6 +450,9 @@ func (p *ProxyPolicy) Validate() error {
 		}
 		if p.DNS.Mode == "redirect" && p.DNS.RedirectTarget == "" {
 			return fmt.Errorf("proxy dns redirect 缺 redirect_target")
+		}
+		if err := p.DNS.Gateway.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil

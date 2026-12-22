@@ -307,28 +307,71 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 				}
 			}
 		}
-		// P0-b：写 DNS 产物（网关 dnsmasq 片段 / PC resolv）
-		dnsForm := DNSFormGateway
-		if plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack == "local" {
-			// 只劫本机时按 PC 形态配上游
-			dnsForm = DNSFormPC
-		}
-		if !isPCProxyForm(snap) && (plan.Proxy.Policy.DomainRules != nil || (plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack != "" && plan.Proxy.Policy.DNS.Hijack != "off")) {
-			reloads, derr := ApplyProxyDNSFiles(plan.Proxy.Policy, dnsForm, ProxyDNSConfPath(rt.IPSetFile), "")
-			if derr != nil {
-				fmt.Fprintf(os.Stderr, "proxy dns files: %v\n", derr)
-				fail = 1
+		// P0-b：写 DNS 产物（网关 dnsmasq 接管片段 / 旧版 split / PC resolv）
+		if !isPCProxyForm(snap) && plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Gateway != nil {
+			gwCfg := plan.Proxy.Policy.DNS.Gateway
+			if !dry {
+				if gwCfg.EffectiveMode() == domain.GatewayDNSPassthrough {
+					// 不接管：清理历史接管片段，保留用户原有 dnsmasq 上游不动
+					if derr := RemoveGatewayDnsmasqTakeover(""); derr != nil {
+						fmt.Fprintf(os.Stderr, "proxy gateway dns passthrough cleanup: %v\n", derr)
+					} else {
+						for _, rc := range DNSSplitReloadCmds("") {
+							_ = runOp(dry, rc)
+						}
+					}
+				} else {
+					// 默认接管：切换 dnsmasq 上游指向 mynet:1953
+					if derr := ApplyGatewayDnsmasqTakeover("", gwCfg.EffectiveListenAddr()); derr != nil {
+						fmt.Fprintf(os.Stderr, "proxy gateway dns takeover: %v\n", derr)
+						fail = 1
+					} else {
+						for _, rc := range DNSSplitReloadCmds("") {
+							_ = runOp(dry, rc)
+						}
+					}
+				}
 			}
-			for _, rc := range reloads {
-				_ = runOp(dry, rc) // reload 失败不阻断 apply
+		} else {
+			dnsForm := DNSFormGateway
+			if plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack == "local" {
+				// 只劫本机时按 PC 形态配上游
+				dnsForm = DNSFormPC
+			}
+			if !isPCProxyForm(snap) && (plan.Proxy.Policy.DomainRules != nil || (plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack != "" && plan.Proxy.Policy.DNS.Hijack != "off")) {
+				reloads, derr := ApplyProxyDNSFiles(plan.Proxy.Policy, dnsForm, ProxyDNSConfPath(rt.IPSetFile), "")
+				if derr != nil {
+					fmt.Fprintf(os.Stderr, "proxy dns files: %v\n", derr)
+					fail = 1
+				}
+				for _, rc := range reloads {
+					_ = runOp(dry, rc) // reload 失败不阻断 apply
+				}
 			}
 		}
-		// P0-c：动态 ipset（DNS 回答钩子写入的文件）增量入集
+		// P0-b2：加载强制直连/强制代理静态集合（仅 flush 强制集，不动默认智能底表 @mynet_proxy）
+		if !retiredSources && !isPCProxyForm(snap) && snap.Capabilities["nft"] {
+			forceSet := NftForceSetFragment(plan.Proxy.Policy.DomainRules)
+			if sourceBatch {
+				sourceSet = forceSet + sourceSet
+			} else if !dry {
+				home := utils.GetMyNetHome()
+				if err := PersistProxyForceSetArtifact(home, forceSet); err != nil {
+					fmt.Fprintf(os.Stderr, "proxy 强制集合产物: %v\n", err)
+					fail = 1
+				} else if err := runOp(dry, []string{"nft", "-f", FirewallProxyForceSetNftPath(home)}); err != nil {
+					fmt.Fprintf(os.Stderr, "proxy force set nft -f: %v\n", err)
+					fail = 1
+				}
+			}
+		}
+		// P0-c：动态 ipset（DNS 回答钩子写入的文件）增量写入 @mynet_force_proxy_dyn，
+		// 绝不污染默认智能底表 @mynet_proxy（inverted 模式下往底表塞 IP 会变成反向直连）。
 		if dyn, err := LoadDynamicIPSetFile(DynamicIPSetFilePath("")); err == nil && len(dyn) > 0 && !isPCProxyForm(snap) && !retiredSources {
 			if sourceBatch {
-				sourceSet = withSourceAnswers(sourceSet, dyn)
+				sourceSet += NftDynamicForceElements(ProxySetForceProxyDyn, dyn)
 			} else {
-				for _, c := range DynamicIPSetCmds(snap, dyn, "", "", "") {
+				for _, c := range DynamicIPSetCmds(snap, dyn, FirewallProxyTable, ProxySetForceProxyDyn, "") {
 					if err := runOp(dry, c.argv); err != nil && !c.optional {
 						fail = 1
 					}

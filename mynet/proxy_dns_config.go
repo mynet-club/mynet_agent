@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/mynet-club/mynet_agent/shared/config"
@@ -15,6 +17,158 @@ import (
 // Device-local preference, deliberately separate from cloud-synchronized proxy intent.
 type hookDNSConfig struct {
 	CleanDNS []string `json:"clean_dns,omitempty"`
+}
+
+func gatewayDNSConfigPath() string { return filepath.Join(ProxyStateDir(), "gateway_dns.json") }
+
+// validateGatewayDNSEndpoint 校验网关 DNS 上游端点：
+// 支持：
+//   - DoH URL（https://dns.google/dns-query）
+//   - IP:Port（允许 127.0.0.1:6553 等本机 DNS 服务，但禁止指回自身 listenAddr 或 127.0.0.1:53 防环路）
+//   - 裸 IPv4/IPv6（禁止回环/未指定/组播）
+//   - 主机名（如 dns.mynet.club）
+func validateGatewayDNSEndpoint(raw string, listenAddr string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("网关 DNS 上游不能为空")
+	}
+	if strings.HasPrefix(s, "https://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("无效的 DoH URL: %q", raw)
+		}
+		return s, nil
+	}
+	if listenAddr == "" {
+		listenAddr = domain.GatewayDNSListenDefault
+	}
+	// 支持 dnsmasq 风格 host#port 自动归一化为 host:port
+	if strings.Contains(s, "#") && !strings.Contains(s, ":") {
+		s = strings.Replace(s, "#", ":", 1)
+	}
+	if host, portStr, err := net.SplitHostPort(s); err == nil {
+		port, perr := strconv.Atoi(portStr)
+		if perr != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("无效的网关 DNS 端口: %q", raw)
+		}
+		ip := net.ParseIP(host)
+		if ip != nil {
+			if ip.IsUnspecified() || ip.IsMulticast() {
+				return "", fmt.Errorf("网关 DNS 不能指向未指定/组播地址: %q", raw)
+			}
+			norm := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+			if norm == listenAddr {
+				return "", fmt.Errorf("网关 DNS 上游不能指向自身监听地址 %s（防环路）", listenAddr)
+			}
+			if ip.IsLoopback() && port == 53 {
+				return "", fmt.Errorf("网关 DNS 上游不能指向本机 53 端口 %s（防 dnsmasq 环路）", norm)
+			}
+			return norm, nil
+		}
+		d, derr := blockDomain(host)
+		if derr != nil || strings.HasPrefix(host, ".") || strings.HasPrefix(host, "*") {
+			return "", fmt.Errorf("无效的网关 DNS 主机名: %q", raw)
+		}
+		return net.JoinHostPort(d, strconv.Itoa(port)), nil
+	}
+	// 无端口：复用基础 IP/主机名校验
+	return validateHookDNSEndpoint(s)
+}
+
+func validateGatewayDNSList(list []string, listenAddr string) ([]string, error) {
+	if len(list) > 8 {
+		return nil, fmt.Errorf("每组网关 DNS 上游最多 8 个")
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range list {
+		norm, err := validateGatewayDNSEndpoint(raw, listenAddr)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out, nil
+}
+
+// LoadGatewayDNSConfig 读取本机持久化的网关 DNS 配置（不存在返回默认 takeover 配置）。
+func LoadGatewayDNSConfig() (domain.GatewayDNSConfig, error) {
+	cfg := domain.GatewayDNSConfig{
+		Mode:         domain.GatewayDNSTakeover,
+		ListenAddr:   domain.GatewayDNSListenDefault,
+		UpstreamMode: domain.GatewayDNSUpstreamSmart,
+	}
+	raw, err := os.ReadFile(gatewayDNSConfigPath())
+	if os.IsNotExist(err) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	if len(raw) > 16384 {
+		return cfg, fmt.Errorf("gateway DNS config exceeds 16 KiB")
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, err
+	}
+	cfg.Mode = cfg.EffectiveMode()
+	cfg.ListenAddr = cfg.EffectiveListenAddr()
+	cfg.UpstreamMode = cfg.EffectiveUpstreamMode()
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	if cfg.DirectUpstreams, err = validateGatewayDNSList(cfg.DirectUpstreams, cfg.ListenAddr); err != nil {
+		return cfg, err
+	}
+	if cfg.CleanUpstreams, err = validateGatewayDNSList(cfg.CleanUpstreams, cfg.ListenAddr); err != nil {
+		return cfg, err
+	}
+	if cfg.UnifiedUpstreams, err = validateGatewayDNSList(cfg.UnifiedUpstreams, cfg.ListenAddr); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+// SaveGatewayDNSConfig 原子写入本机网关 DNS 配置。
+func SaveGatewayDNSConfig(cfg domain.GatewayDNSConfig) error {
+	cfg.Mode = cfg.EffectiveMode()
+	cfg.ListenAddr = cfg.EffectiveListenAddr()
+	cfg.UpstreamMode = cfg.EffectiveUpstreamMode()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	var err error
+	if cfg.DirectUpstreams, err = validateGatewayDNSList(cfg.DirectUpstreams, cfg.ListenAddr); err != nil {
+		return err
+	}
+	if cfg.CleanUpstreams, err = validateGatewayDNSList(cfg.CleanUpstreams, cfg.ListenAddr); err != nil {
+		return err
+	}
+	if cfg.UnifiedUpstreams, err = validateGatewayDNSList(cfg.UnifiedUpstreams, cfg.ListenAddr); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(ProxyStateDir(), 0o700); err != nil {
+		return err
+	}
+	raw, _ := json.MarshalIndent(cfg, "", "  ")
+	f, err := os.CreateTemp(ProxyStateDir(), ".gateway-dns-config-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, err = f.Write(raw)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp, gatewayDNSConfigPath())
 }
 
 type hookDNSSelection struct {

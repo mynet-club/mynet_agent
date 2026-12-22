@@ -105,3 +105,38 @@ func TestSourceRejectedBatchKeepsReplay(t *testing.T) {
 		t.Fatal("lost old batch")
 	}
 }
+
+func TestSourceThreeLayerPrecedence(t *testing.T) {
+	s, p, rt := sourceFixture(t)
+	batch, _ := SplitNftCmds(proxyAllCmds(s, p, rt))
+
+	// 两个智能链（src_white / src_black）必须先判强直连、再判强代理、最后落回默认基线 @mynet_proxy
+	for _, chain := range []string{"src_white", "src_black"} {
+		prefix := "add rule ip mynet_proxy " + chain + " "
+		var lines []string
+		for _, line := range strings.Split(batch, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				lines = append(lines, line)
+			}
+		}
+		seg := strings.Join(lines, "\n")
+		tokens := []string{
+			"ip daddr @mynet_force_direct goto src_direct",
+			"ip daddr @mynet_force_direct_dyn goto src_direct",
+			"ip daddr @mynet_force_proxy goto src_proxy",
+			"ip daddr @mynet_force_proxy_dyn goto src_proxy",
+			"@mynet_proxy",
+		}
+		prev := -1
+		for _, tok := range tokens {
+			idx := strings.Index(seg, tok)
+			if idx < 0 {
+				t.Fatalf("%s missing %q:\n%s", chain, tok, seg)
+			}
+			if idx <= prev {
+				t.Fatalf("%s wrong order for %q:\n%s", chain, tok, seg)
+			}
+			prev = idx
+		}
+	}
+}

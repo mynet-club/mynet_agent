@@ -169,9 +169,17 @@ func sourceNftRules(p *domain.ProxyPolicy, rt ProxyRuntime, enabled bool) []rout
 	rule("src_proxy", "meta mark set "+mark+" counter return")
 	rule("src_direct", "ct mark 0 ct mark set "+sourceDirectCT)
 	rule("src_direct", "counter return")
-	rule("src_white", "ip daddr @mynet_proxy goto src_proxy")
+	rule("src_white", "ip daddr @"+ProxySetForceDirect+" goto src_direct")
+	rule("src_white", "ip daddr @"+ProxySetForceDirectDyn+" goto src_direct")
+	rule("src_white", "ip daddr @"+ProxySetForceProxy+" goto src_proxy")
+	rule("src_white", "ip daddr @"+ProxySetForceProxyDyn+" goto src_proxy")
+	rule("src_white", "ip daddr @"+ProxySetBaseline+" goto src_proxy")
 	rule("src_white", "goto src_direct")
-	rule("src_black", "ip daddr @mynet_proxy goto src_direct")
+	rule("src_black", "ip daddr @"+ProxySetForceDirect+" goto src_direct")
+	rule("src_black", "ip daddr @"+ProxySetForceDirectDyn+" goto src_direct")
+	rule("src_black", "ip daddr @"+ProxySetForceProxy+" goto src_proxy")
+	rule("src_black", "ip daddr @"+ProxySetForceProxyDyn+" goto src_proxy")
+	rule("src_black", "ip daddr @"+ProxySetBaseline+" goto src_direct")
 	rule("src_black", "goto src_proxy")
 	rule(ProxyChainMark, "ct direction reply return")
 	rule(ProxyChainMark, "fib daddr type { local, broadcast, multicast } return")
@@ -334,42 +342,4 @@ func applySourceBatch(home, set string, cmds []routeCmd, p *domain.ProxyPolicy, 
 		}
 	}
 	return nil
-}
-
-// Dynamic DNS answers may already be inside a static interval. nft rejects
-// overlapping intervals when loading the entire set in one transaction.
-func withSourceAnswers(set string, answers []string) string {
-	if set == "" || len(answers) == 0 {
-		return set
-	}
-	covered := make(map[netip.Prefix]bool)
-	for _, line := range strings.Split(set, "\n") {
-		raw, ok := strings.CutPrefix(line, "add element ip mynet_proxy mynet_proxy { ")
-		if !ok {
-			continue
-		}
-		raw = strings.TrimSuffix(raw, " }")
-		if addr, err := netip.ParseAddr(raw); err == nil {
-			covered[netip.PrefixFrom(addr, 32)] = true
-		} else if prefix, err := netip.ParsePrefix(raw); err == nil {
-			covered[prefix.Masked()] = true
-		}
-	}
-	var b strings.Builder
-	b.WriteString(set)
-next:
-	for _, raw := range answers {
-		addr, err := netip.ParseAddr(raw)
-		if err != nil || !addr.Is4() {
-			continue
-		}
-		for n := 32; n >= 0; n-- {
-			if covered[netip.PrefixFrom(addr, n).Masked()] {
-				continue next
-			}
-		}
-		covered[netip.PrefixFrom(addr, 32)] = true
-		fmt.Fprintf(&b, "add element ip mynet_proxy mynet_proxy { %s }\n", addr)
-	}
-	return b.String()
 }
