@@ -159,7 +159,7 @@ func macShareFilter(vip string, ips []string) error {
 		return os.ErrPermission
 	}
 	rules, err := exec.Command("/sbin/pfctl", "-sr").Output()
-	if err != nil || !strings.Contains(string(rules), `anchor "com.apple/*"`) {
+	if err != nil || !strings.Contains("\n"+string(rules), "\n"+`anchor "com.apple/*"`) {
 		return os.ErrPermission
 	}
 	cmd := exec.Command("/sbin/pfctl", "-a", shareAnchor, "-f", "-")

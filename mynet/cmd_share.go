@@ -226,12 +226,19 @@ func cmdShareServe(args []string) int {
 			printShareJSON(cfg)
 			return 0
 		}
+		if err := stopPlatformSMB(cfg); err != nil {
+			cfg.ErrorCode = "SHARE_STOP_FAILED"
+			cfg.Guidance = "无法确认系统共享已停止，请检查系统共享设置"
+			printShareJSON(cfg)
+			return 1
+		}
 		cfg.Enabled = false
 		cfg.Running = false
 		cfg.ErrorCode = ""
 		cfg.Guidance = ""
-		stopPlatformSMB(cfg)
-		_ = saveShareConfig(cfg)
+		if err := saveShareConfig(cfg); err != nil {
+			return 1
+		}
 		printShareJSON(cfg)
 		return 0
 
@@ -477,18 +484,62 @@ valid users = %s
 	}
 }
 
-func stopPlatformSMB(cfg ShareConfig) {
+// Older installations use the directory basename as the record name.
+func macShareRecord(raw []byte, cfg ShareConfig) (string, error) {
+	var records map[string]struct {
+		Path string `json:"path"`
+		Name string `json:"smb_name"`
+	}
+	if err := json.Unmarshal(raw, &records); err != nil {
+		return "", err
+	}
+	if records == nil {
+		return "", os.ErrInvalid
+	}
+	for record, entry := range records {
+		if strings.EqualFold(entry.Name, cfg.ShareName) {
+			if filepath.Clean(entry.Path) != filepath.Clean(cfg.Path) || record == "" {
+				return "", os.ErrPermission
+			}
+			return record, nil
+		}
+	}
+	return "", nil
+}
+
+func lookupMacShare(cfg ShareConfig) (string, error) {
+	raw, err := exec.Command("/usr/sbin/sharing", "-l", "-f", "json").Output()
+	if err != nil {
+		return "", err
+	}
+	return macShareRecord(raw, cfg)
+}
+
+func stopPlatformSMB(cfg ShareConfig) error {
 	switch runtime.GOOS {
 	case "darwin":
-		if exec.Command("sharing", "-r", cfg.ShareName).Run() == nil {
-			clearMacShareFilter()
+		record, err := lookupMacShare(cfg)
+		if err != nil {
+			return err
 		}
+		if record != "" {
+			if err := exec.Command("/usr/sbin/sharing", "-r", record).Run(); err != nil {
+				return err
+			}
+			if remaining, err := lookupMacShare(cfg); err != nil || remaining != "" {
+				return os.ErrPermission
+			}
+		}
+		clearMacShareFilter()
 	case "windows":
-		_ = exec.Command("net", "share", cfg.ShareName, "/DELETE", "/Y").Run()
+		if err := exec.Command("net", "share", cfg.ShareName, "/DELETE", "/Y").Run(); err != nil {
+			return err
+		}
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=MyNetShareTemp").Run()
 	default:
-		_ = exec.Command("pkill", "-f", "smb-mynet.conf").Run()
+		return exec.Command("pkill", "-f", "smb-mynet.conf").Run()
 	}
+	return nil
 }
 
 type shareDesktopUser struct {

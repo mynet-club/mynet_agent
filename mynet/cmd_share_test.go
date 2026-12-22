@@ -333,3 +333,18 @@ func TestShareRefusesNonEmptyMountPoint(t *testing.T) {
 		t.Fatal("existing file hidden")
 	}
 }
+
+func TestShareMacLegacyRecord(t *testing.T) {
+	cfg := ShareConfig{Path: "/Users/alice/MyNet 共享", ShareName: "MyNetShare"}
+	raw := []byte(`{"MyNet 共享":{"path":"/Users/alice/MyNet 共享","smb_name":"MyNetShare"}}`)
+	if v, err := macShareRecord(raw, cfg); err != nil || v != "MyNet 共享" {
+		t.Fatal(v, err)
+	}
+	cfg.Path = "/Users/alice/Other"
+	if _, err := macShareRecord(raw, cfg); err == nil {
+		t.Fatal("unrelated share matched")
+	}
+	if _, err := macShareRecord([]byte("invalid"), cfg); err == nil {
+		t.Fatal("invalid share listing accepted")
+	}
+}
