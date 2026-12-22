@@ -59,6 +59,7 @@ grep -RnE '(^|[^a-zA-Z_])(nft (add|insert|delete|flush|-f)|iptables |ip6tables )
     | grep -v 'mynet_agent/mynet/proxy_exit_firewall.go:' \
     | grep -v 'mynet_agent/mynet/proxy_iplist.go:' \
     | grep -v 'mynet_agent/mynet/proxy_dns' \
+    | grep -v 'mynet_agent/mynet/dns_gateway_forwarder.go:' \
     | grep -v 'mynet_agent/scripts/e2e/' \
     | grep -v 'route_policy.sh:' \
     | grep -v 'proxy.lua:' \
