@@ -84,7 +84,7 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 	if _, err := os.Lstat(out); !os.IsNotExist(err) {
 		return fmt.Errorf("output directory already exists or is inaccessible: %s", out)
 	}
-	version, err := upgrade.ParseVersionV2(strings.TrimPrefix(spec.Version, "v"), false)
+	version, err := upgrade.ParsePackageVersionV2(spec.Package, strings.TrimPrefix(spec.Version, "v"))
 	if err != nil {
 		return fmt.Errorf("package version: %w", err)
 	}

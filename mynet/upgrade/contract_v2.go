@@ -558,7 +558,7 @@ func ValidatePackageManifestV2Raw(raw []byte) (*PackageManifestV2, error) {
 	if !LogicalPackagesV2[m.Package] {
 		return nil, fmt.Errorf("manifest: 未知逻辑产品标识 %q", m.Package)
 	}
-	if _, err := ParseVersionV2(m.Version, false); err != nil {
+	if _, err := ParsePackageVersionV2(m.Package, m.Version); err != nil {
 		return nil, fmt.Errorf("manifest: version 非法: %w", err)
 	}
 	if !contractBuildID.MatchString(m.BuildID) {

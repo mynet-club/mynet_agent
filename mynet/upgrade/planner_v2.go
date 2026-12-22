@@ -221,7 +221,7 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 			if c.Paused || c.Revoked || in.Trust.Artifacts[c.SHA256] || !ChannelAllows(in.Request.Channel, c.Channel) || MatchPackageTargetV2(c.Target, in.Target) != nil {
 				continue
 			}
-			v, err := ParseVersionV2(c.Version, false)
+			v, err := ParsePackageVersionV2(name, c.Version)
 			if err != nil || (c.Channel == "stable" && len(v.Prerelease) > 0) {
 				continue
 			}
@@ -229,7 +229,11 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 				continue
 			}
 			if local.Version != "" {
-				cmp, e := CompareVersionsV2(c.Version, local.Version)
+				localBuildID := ""
+				if local.Manifest != nil {
+					localBuildID = local.Manifest.BuildID
+				}
+				cmp, e := ComparePackageVersionsV2(name, c.Version, c.BuildID, local.Version, localBuildID)
 				if e != nil || cmp < 0 || (cmp == 0 && local.Problem == "") {
 					continue
 				}
@@ -244,7 +248,7 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 			options[name] = append(options[name], c)
 		}
 		slices.SortFunc(options[name], func(a, b CandidateV2) int {
-			if cmp, _ := CompareVersionsV2(b.Version, a.Version); cmp != 0 {
+			if cmp, _ := ComparePackageVersionsV2(name, b.Version, b.BuildID, a.Version, a.BuildID); cmp != 0 {
 				return cmp
 			}
 			if cmp := strings.Compare(a.BuildID, b.BuildID); cmp != 0 {
@@ -364,7 +368,11 @@ func (b BundleBaselineV2) compareVersions(local map[string]InstalledPackageV2) s
 		if !ok {
 			continue
 		}
-		cmp, err := CompareVersionsV2(inst.Version, c.Version)
+		instBuildID := ""
+		if inst.Manifest != nil {
+			instBuildID = inst.Manifest.BuildID
+		}
+		cmp, err := ComparePackageVersionsV2(name, inst.Version, instBuildID, c.Version, c.BuildID)
 		if err != nil {
 			return "unknown"
 		}
@@ -389,7 +397,12 @@ func (b BundleBaselineV2) compareVersions(local map[string]InstalledPackageV2) s
 func (b BundleBaselineV2) usable(in PlanInputV2) bool {
 	if in.Request.Package != "" {
 		c, ok := b.Recommended[in.Request.Package]
-		cmp, e := CompareVersionsV2(c.Version, in.Installed[in.Request.Package].Version)
+		localReq := in.Installed[in.Request.Package]
+		localReqBID := ""
+		if localReq.Manifest != nil {
+			localReqBID = localReq.Manifest.BuildID
+		}
+		cmp, e := ComparePackageVersionsV2(in.Request.Package, c.Version, c.BuildID, localReq.Version, localReqBID)
 		if !ok || e != nil || cmp <= 0 {
 			return false
 		}
@@ -399,7 +412,11 @@ func (b BundleBaselineV2) usable(in PlanInputV2) bool {
 		if !ok {
 			return false
 		}
-		cmp, e := CompareVersionsV2(c.Version, local.Version)
+		localBID := ""
+		if local.Manifest != nil {
+			localBID = local.Manifest.BuildID
+		}
+		cmp, e := ComparePackageVersionsV2(name, c.Version, c.BuildID, local.Version, localBID)
 		if e != nil || cmp < 0 {
 			return false
 		}
