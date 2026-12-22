@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/shared/domain"
 )
 
 // Metrics 是心跳数据源：系统指标 + VPN/peer 状态。
@@ -34,12 +36,13 @@ type SystemMetrics struct {
 // VPNDriverMetrics 驱动侧状态。字段名不含驱动原生术语（AllowedIPs 等），
 // 只暴露统一视图；driver= 标识驱动类型（与 Envelope 一致，允许）。
 type VPNDriverMetrics struct {
-	Driver    string   `json:"driver"` // gnb | wireguard
-	Up        bool     `json:"up"`
-	Interface string   `json:"interface,omitempty"`
-	Peers     int      `json:"peers,omitempty"`
-	PeersUp   int      `json:"peers_up,omitempty"`
-	Addrs     []string `json:"addrs,omitempty"`
+	PeersStatus []domain.PeerSnapshot `json:"peers_status,omitempty"`
+	Driver      string                `json:"driver"` // gnb | wireguard
+	Up          bool                  `json:"up"`
+	Interface   string                `json:"interface,omitempty"`
+	Peers       int                   `json:"peers,omitempty"`
+	PeersUp     int                   `json:"peers_up,omitempty"`
+	Addrs       []string              `json:"addrs,omitempty"`
 	// RxBytes / TxBytes 是该驱动下**所有 peer 的累计流量**。
 	// 后端的心跳契约把 node_self.rx_bytes / tx_bytes 列为必填
 	// （HeartbeatRequest.php:104-105），而 driver 层本来就解析了每个 peer 的

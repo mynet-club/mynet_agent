@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/shared/domain"
 )
 
 // ── `mynet metrics --json` 的输出形状 ───────────────────────────
@@ -33,14 +35,15 @@ type metricsSnapshot struct {
 		DiskUsedPercent float64 `json:"disk_used_percent"`
 	} `json:"system"`
 	VPN []struct {
-		Driver    string   `json:"driver"`
-		Up        bool     `json:"up"`
-		Interface string   `json:"interface"`
-		Peers     int      `json:"peers"`
-		PeersUp   int      `json:"peers_up"`
-		Addrs     []string `json:"addrs"`
-		RxBytes   uint64   `json:"rx_bytes"`
-		TxBytes   uint64   `json:"tx_bytes"`
+		PeersStatus []domain.PeerSnapshot `json:"peers_status,omitempty"`
+		Driver      string                `json:"driver"`
+		Up          bool                  `json:"up"`
+		Interface   string                `json:"interface"`
+		Peers       int                   `json:"peers"`
+		PeersUp     int                   `json:"peers_up"`
+		Addrs       []string              `json:"addrs"`
+		RxBytes     uint64                `json:"rx_bytes"`
+		TxBytes     uint64                `json:"tx_bytes"`
 	} `json:"vpn"`
 	Proxy *struct {
 		Configured  bool   `json:"configured"`
@@ -85,7 +88,8 @@ type vpnIfaceHB struct {
 }
 
 type nodeMonitor struct {
-	NodeSelf nodeSelf `json:"node_self"`
+	PeersStatus []domain.PeerSnapshot `json:"peers_status,omitempty"`
+	NodeSelf    nodeSelf              `json:"node_self"`
 }
 
 // nodeSelf 的**七个**字段都是 required_with:node_monitor.node_self
@@ -215,6 +219,15 @@ func heartbeatBodiesWithWAN(nodeID, metricsJSON, wanIP string) (sendBody, signBo
 		ns.ShareName = sh.ShareName
 	}
 	p.NodeMonitor = &nodeMonitor{NodeSelf: ns}
+	for _, v := range snap.VPN {
+		if v.Up && normalizeDriver(v.Driver) == "gnb" {
+			for _, peer := range v.PeersStatus {
+				if peer.PeerID > 0 && peer.PeerID != id {
+					p.NodeMonitor.PeersStatus = append(p.NodeMonitor.PeersStatus, peer)
+				}
+			}
+		}
+	}
 
 	sendBody, err = encodeHeartbeat(p)
 	if err != nil {

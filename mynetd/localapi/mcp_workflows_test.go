@@ -300,7 +300,7 @@ func TestNetworkMonitorOptInAndRetention(t *testing.T) {
 }
 func TestNetworkDirectedEvidence(t *testing.T) {
 	s := networkFixture(t, 2, 0)
-	if normalizeTunnelRole("InDirect") != "relay" {
+	if normalizeTunnelRole("InDirect") != "unknown" {
 		t.Fatal("relay misreported")
 	}
 	s.network.tasks = map[string]*auditTask{"sample": {end: time.Now(), sections: map[string][]any{"matrix": {netArgs{"from_id": "1", "to_id": "2", "loss_pct": 0.0}}}}}

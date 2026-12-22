@@ -584,7 +584,9 @@ func normalizeTunnelRole(raw string) string {
 	switch {
 	case low == "":
 		return "unknown"
-	case strings.Contains(low, "indirect") || strings.Contains(low, "relay") || strings.Contains(low, "forward"):
+	case strings.Contains(low, "indirect"):
+		return "unknown"
+	case low == "relay":
 		return "relay"
 	case strings.Contains(low, "direct") || strings.Contains(low, "p2p"):
 		return "p2p"

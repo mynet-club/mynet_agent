@@ -181,3 +181,13 @@ func formatBytes(bytes uint64) string {
 		return fmt.Sprintf("%d B", bytes)
 	}
 }
+
+// PeerSnapshot carries only link evidence, never endpoint or key material.
+type PeerSnapshot struct {
+	PeerID   int64   `json:"peer_id"`
+	ConnType string  `json:"conn_type"`
+	Latency  float64 `json:"latency"`
+	Rx       uint64  `json:"rx"`
+	Tx       uint64  `json:"tx"`
+	Seen     int64   `json:"seen"`
+}

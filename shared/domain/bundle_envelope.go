@@ -188,11 +188,12 @@ type GnbRelayRoute struct {
 
 // GnbOptions node.conf 其余选项。
 type GnbOptions struct {
-	MultiSocket bool   `json:"multi_socket,omitempty"`
-	SafeIndex   bool   `json:"safe_index,omitempty"`
-	MTU         int    `json:"mtu,omitempty"`
-	Ifname      string `json:"ifname,omitempty"`
-	Passcode    string `json:"passcode,omitempty"`
+	IndexServiceWorker bool   `json:"index_service_worker,omitempty"`
+	MultiSocket        bool   `json:"multi_socket,omitempty"`
+	SafeIndex          bool   `json:"safe_index,omitempty"`
+	MTU                int    `json:"mtu,omitempty"`
+	Ifname             string `json:"ifname,omitempty"`
+	Passcode           string `json:"passcode,omitempty"`
 }
 
 // WireGuardIntent WireGuard 专属意图。

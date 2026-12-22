@@ -366,6 +366,11 @@ func TestNodeStatusPeerLinkFromGnbCtl(t *testing.T) {
 	if st.Peers[1].LatencyMs != 7 {
 		t.Fatalf("latency=%d want 7", st.Peers[1].LatencyMs)
 	}
+	p.pidAlive = func(int) bool { return false }
+	stopped := computeNodeStatus(p)
+	if stopped.Peers[1].Link != "offline" {
+		t.Fatal("stale map survived process shutdown")
+	}
 }
 
 func TestNodeStatusPeerLinkUnknownWhenNoCtl(t *testing.T) {

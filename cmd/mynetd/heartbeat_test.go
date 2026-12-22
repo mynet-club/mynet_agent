@@ -426,3 +426,18 @@ func TestHeartbeatInvalidateMetricsRefreshesNextBeat(t *testing.T) {
 		t.Fatalf("metrics 调用 %d 次，期望 2 次", metricsCalls)
 	}
 }
+
+func TestHeartbeatReportsMapPeerEvidenceOnlyInMonitor(t *testing.T) {
+	body, signed, err := heartbeatBodies("123", `{"vpn":[{"driver":"gnb","interface":"tun0","up":true,"peers_status":[{"peer_id":123,"conn_type":"local"},{"peer_id":456,"conn_type":"offline"},{"peer_id":789,"conn_type":"relay","seen":1770000000}]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload heartbeatPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	peers := payload.NodeMonitor.PeersStatus
+	if len(peers) != 2 || peers[0].ConnType != "offline" || peers[1].ConnType != "relay" || peers[1].Seen != 1770000000 || strings.Contains(string(signed), "peers_status") {
+		t.Fatal("invalid peer projection")
+	}
+}

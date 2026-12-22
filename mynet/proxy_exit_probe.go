@@ -51,7 +51,7 @@ type ExitProbeResult struct {
 	Reachable bool `json:"reachable"`
 	// RTTMs gnb addr4_ping_latency_usec；wg 无此字段则为 0。
 	RTTMs float64 `json:"rtt_ms"`
-	// LastPing gnb lastping（ping_ts_sec）。零值 = 未知/从未 ping 通。
+	// LastPing gnb 最近接收时间。零值 = 未知/从未 ping 通。
 	LastPing time.Time `json:"last_ping,omitempty"`
 	// LastHandshake wg latest-handshake。
 	LastHandshake time.Time `json:"last_handshake,omitempty"`

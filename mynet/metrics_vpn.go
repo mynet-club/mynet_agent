@@ -83,7 +83,7 @@ func probeGNB() []VPNDriverMetrics {
 		return downProbeFallback(domain.DriverTypeGNB)
 	}
 	d := driver.NewGNBDriver(0)
-	d.ConfDir = gnbConfDir()
+	d.ConfDir = gnbProbeMapDir()
 	peers, err := d.GetAllPeers()
 	if err != nil {
 		// gnb.map 是 0600 root:root（gnb 以 root 跑），而 mynetd 是非 root
@@ -232,6 +232,13 @@ func projectPeers(drv, iface string, peers []*domain.VPNPeer) VPNDriverMetrics {
 			continue // 本机自己不算 peer，否则 Peers 恒多 1
 		}
 		m.Peers++
+		if drv == "gnb" && p.NodeID > 0 {
+			row := domain.PeerSnapshot{PeerID: p.NodeID, ConnType: "offline", Rx: p.RxBytes, Tx: p.TxBytes}
+			if p.IsOnline() && !p.LastSeen.IsZero() {
+				row.ConnType, row.Latency, row.Seen = p.ConnectionType, p.LatencyMs, p.LastSeen.Unix()
+			}
+			m.PeersStatus = append(m.PeersStatus, row)
+		}
 		if p.IsOnline() {
 			m.PeersUp++
 		}

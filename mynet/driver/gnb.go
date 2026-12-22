@@ -838,7 +838,7 @@ func (d *GNBDriver) Status() (*domain.DriverStatus, error) {
 // conf_dir / node_num / wan*_port 不属于任何 peer。
 //
 // 直连判据用 `Direct Point to Point`（源码 gnb_ctl_dump.c:121-135：仅当对应地址族 PONG 位置位才输出）；
-// `InDirect` 仅表示该地址族尚未置位 PONG（未确认直连），不等于已确认中继，单独出现时记为 unknown；
+// `InDirect` 仅表示该地址族尚未置位 PONG（未确认直连），不等于已确认中继，单独出现时记为 offline；
 // `Local node` 是本机自己。
 //
 // ⚠️ 早先的实现把**每一行**都当成一个 peer（只按含不含 "PONG" 判状态），于是
@@ -848,9 +848,41 @@ func (d *GNBDriver) Status() (*domain.DriverStatus, error) {
 func parseGNBStatus(out string) []*domain.VPNPeer {
 	var peers []*domain.VPNPeer
 	var cur *domain.VPNPeer
+	now := time.Now().Unix()
+	fresh := func(ts int64) bool { return ts > 0 && ts <= now && now-ts <= 75 }
+	var rxFields bool
+	var relay, sent int64
 
 	flush := func() {
 		if cur != nil {
+			if !cur.IsLocal {
+				direct := cur.ConnectionType
+				cur.ConnectionStatus, cur.ConnectionType = "offline", ""
+				if rxFields {
+					if (direct == "direct_ipv4" || direct == "dual_stack") && fresh(cur.Addr4UpdateTsSec) {
+						markDirect(cur, "direct_ipv4")
+						cur.LastSeen = time.Unix(cur.Addr4UpdateTsSec, 0)
+					}
+					if (direct == "direct_ipv6" || direct == "dual_stack") && fresh(cur.Addr6UpdateTsSec) {
+						markDirect(cur, "direct_ipv6")
+						cur.LastSeen = time.Unix(max(cur.LastSeen.Unix(), cur.Addr6UpdateTsSec), 0)
+					}
+				} else if direct != "" && (sent == 0 || fresh(sent)) {
+					// Legacy ctl has PONG bits but no receive timestamps.
+					cur.ConnectionStatus, cur.ConnectionType = "online", direct
+				}
+				if fresh(relay) && relay > cur.LastSeen.Unix() {
+					cur.ConnectionStatus, cur.ConnectionType = "online", "relay"
+					cur.LastSeen = time.Unix(relay, 0)
+				}
+				if !cur.IsOnline() {
+					cur.ConnectionType = "offline"
+				}
+				if cur.ConnectionType != "direct_ipv4" && cur.ConnectionType != "dual_stack" {
+					cur.LatencyMs = 0
+				}
+			}
+			rxFields, relay, sent = false, 0, 0
 			peers = append(peers, cur)
 			cur = nil
 		}
@@ -886,12 +918,6 @@ func parseGNBStatus(out string) []*domain.VPNPeer {
 			markDirect(cur, "direct_ipv6")
 		case strings.HasPrefix(line, "ipv4 Direct Point to Point"):
 			markDirect(cur, "direct_ipv4")
-		case strings.HasPrefix(line, "ipv6 InDirect"), strings.HasPrefix(line, "ipv4 InDirect"):
-			// InDirect 仅表示该地址族未置位 PONG（连接未确认），不是已确认中继；
-			// 若另一地址族已判为 online（Direct），不得降级。
-			if cur.ConnectionStatus == "offline" {
-				cur.ConnectionStatus = "unknown"
-			}
 		case strings.HasPrefix(line, "in "), strings.HasPrefix(line, "in  "):
 			cur.RxBytes = firstUint(afterKey(line))
 		case strings.HasPrefix(line, "out "):
@@ -901,12 +927,16 @@ func parseGNBStatus(out string) []*domain.VPNPeer {
 			if cur.LatencyMs == 0 {
 				cur.LatencyMs = float64(firstUint(afterKey(line))) / 1000
 			}
-		case strings.HasPrefix(line, "ping_ts_sec"):
-			// lastping：`ping_ts_sec:1699999999(...)`（gnb_ctl_dump.c）。0 = 从未 ping 通。
-			if ts := int64(firstUint(afterKey(line))); ts > 0 {
-				cur.LastSeen = time.Unix(ts, 0)
-				cur.Addr4UpdateTsSec = ts
-			}
+		case strings.HasPrefix(line, "ping_ts_sec:"):
+			sent = int64(firstUint(afterKey(line)))
+		case strings.HasPrefix(line, "addr4_update_ts_sec:"):
+			rxFields = true
+			cur.Addr4UpdateTsSec = int64(firstUint(afterKey(line)))
+		case strings.HasPrefix(line, "addr6_update_ts_sec:"):
+			rxFields = true
+			cur.Addr6UpdateTsSec = int64(firstUint(afterKey(line)))
+		case strings.HasPrefix(line, "relay_rx_ts_sec:"):
+			relay = int64(firstUint(afterKey(line)))
 		}
 	}
 	flush()
@@ -992,6 +1022,7 @@ func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	}
 	b.WriteString(gnbDaemonLine())
 	b.WriteString(gnbPlatformConfKeys())
+	fmt.Fprintf(&b, "index-service-worker %s\n", onOff(g.Options != nil && g.Options.IndexServiceWorker))
 
 	if g.Options != nil {
 		if g.Options.MTU > 0 {
@@ -1358,7 +1389,7 @@ type PeerLink struct {
 	Overlay   string
 	Link      string
 	LatencyMs float64
-	// LastPing gnb 的 lastping（ping_ts_sec）。零值 = 从未 ping 通。
+	// LastPing 最近的收包证据。旧版 gnb_ctl 不提供接收时间，保留零值。
 	LastPing time.Time
 }
 
@@ -1371,7 +1402,7 @@ type PeerLink struct {
 //   - `Local node`   → local
 //   - `Direct`       → direct
 //   - 明确 relay 证据 → relay
-//   - `InDirect`     → unknown（该地址族未置位 PONG，连接未确认）
+//   - `InDirect`     → offline（该地址族未置位 PONG，连接未确认）
 //   - 其它/无状态    → offline
 func GnbPeerLinks(confDir string) map[int64]PeerLink {
 	d := NewGNBDriver(0)
@@ -1411,6 +1442,8 @@ func linkFromStatus(p *domain.VPNPeer) string {
 	switch {
 	case p.IsLocal, strings.Contains(p.ConnectionStatus, "Local"):
 		return "local"
+	case p.ConnectionType == "relay" && p.IsOnline():
+		return "relay"
 	case p.ConnectionStatus == "online",
 		strings.Contains(p.ConnectionStatus, "Direct") && !strings.Contains(p.ConnectionStatus, "InDirect"):
 		return "direct"

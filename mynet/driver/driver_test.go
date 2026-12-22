@@ -1,10 +1,12 @@
 package driver
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/utils"
@@ -183,7 +185,8 @@ detect_count 0
 `
 
 func TestParseGNBStatusRealFormat(t *testing.T) {
-	peers := parseGNBStatus(gnbStatusFixture)
+	now := time.Now().Unix()
+	peers := parseGNBStatus(strings.Replace(gnbStatusFixture, "ping_ts_sec:1699999999", fmt.Sprintf("addr4_update_ts_sec:%d\naddr6_update_ts_sec:%d\nping_ts_sec:1699999999", now, now), 1))
 
 	// 核心回归：早先的实现把**每一行**都当成一个 peer。
 	// 这个夹具的非空行数是 40+，所以「== 3」这一条同时锁住了那个 bug。
@@ -219,12 +222,8 @@ func TestParseGNBStatusRealFormat(t *testing.T) {
 	if direct.LatencyMs != 1.5 {
 		t.Fatalf("延迟应为 1500usec → 1.5ms，得到 %v", direct.LatencyMs)
 	}
-	// lastping：ping_ts_sec:1699999999 → LastSeen / Addr4UpdateTsSec
-	if direct.LastSeen.Unix() != 1699999999 {
-		t.Fatalf("lastping 应为 1699999999，得到 %v", direct.LastSeen)
-	}
-	if direct.Addr4UpdateTsSec != 1699999999 {
-		t.Fatalf("Addr4UpdateTsSec=%d want 1699999999", direct.Addr4UpdateTsSec)
+	if direct.LastSeen.Unix() != now || direct.Addr4UpdateTsSec != now {
+		t.Fatal("send timestamp replaced receive time")
 	}
 	if direct.IsLocal {
 		t.Fatal("第一个节点不该被判为本机")
@@ -234,8 +233,8 @@ func TestParseGNBStatusRealFormat(t *testing.T) {
 	if !unconfirmed.LastSeen.IsZero() {
 		t.Fatalf("ping_ts_sec:0 不应产生 lastping，得到 %v", unconfirmed.LastSeen)
 	}
-	if unconfirmed.ConnectionStatus != "unknown" {
-		t.Fatalf("双栈 InDirect 仅表示未确认直连，应为 unknown 而非 relay，得到 %q", unconfirmed.ConnectionStatus)
+	if unconfirmed.ConnectionStatus != "offline" {
+		t.Fatalf("双栈 InDirect 仅表示未确认直连，应为 offline 而非 relay，得到 %q", unconfirmed.ConnectionStatus)
 	}
 	if unconfirmed.IsOnline() {
 		t.Fatal("unknown 不该算 online")

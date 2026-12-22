@@ -636,7 +636,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	var missing []string
 	// 链路态来自 gnb_ctl；拿不到就留 unknown，不编
 	var links map[int64]PeerLinkInfo
-	if p.gnbPeerLinks != nil {
+	if st.ProcessUp && st.TunUp && p.gnbPeerLinks != nil {
 		// gnb -c 指运行投影时 gnb.map 在 /var/run/mynet/<id>/（不在 conf 节点目录）
 		mapDir := gnbConf
 		if id := st.NodeID; id != "" {
@@ -689,6 +689,9 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 					}
 				}
 			}
+		}
+		if !st.ProcessUp || !st.TunUp {
+			row.Link, row.LatencyMs = "offline", 0
 		}
 		st.Peers = append(st.Peers, row)
 	}

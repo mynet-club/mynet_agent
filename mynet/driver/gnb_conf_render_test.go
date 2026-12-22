@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -867,5 +868,37 @@ func TestGnbPeerLinkMapping(t *testing.T) {
 		if got != c.want {
 			t.Fatalf("status=%q local=%v got %q want %q", c.status, c.local, got, c.want)
 		}
+	}
+}
+
+func TestMapLinkEvidence(t *testing.T) {
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		kind          string
+		v4, v6, relay int64
+		want          string
+	}{
+		{"InDirect", now, 0, 0, "offline"},
+		{"Direct Point to Point", now - 76, now, 0, "offline"},
+		{"Direct Point to Point", now, 0, 0, "direct"},
+		{"InDirect", 0, 0, now, "relay"},
+		{"InDirect", 0, 0, now - 76, "offline"},
+		{"InDirect", 0, 0, now + 100, "offline"},
+	} {
+		p := parseGNBStatus(fmt.Sprintf("node 2\nipv4 %s\nipv6 InDirect\nping_ts_sec:%d\naddr4_update_ts_sec:%d\naddr6_update_ts_sec:%d\nrelay_rx_ts_sec:%d", tc.kind, now, tc.v4, tc.v6, tc.relay))[0]
+		if linkFromStatus(p) != tc.want || p.IsOnline() != (tc.want != "offline") || (tc.want == "offline" && !p.LastSeen.IsZero()) {
+			t.Errorf("%+v: %+v", tc, p)
+		}
+	}
+}
+func TestIndexServiceOptIn(t *testing.T) {
+	g := realIntent()
+	g.Options = nil
+	if !strings.Contains(RenderGNBNodeConf(g), "index-service-worker off\n") {
+		t.Fatal("service enabled by default")
+	}
+	g.Options = &domain.GnbOptions{IndexServiceWorker: true}
+	if !strings.Contains(RenderGNBNodeConf(g), "index-service-worker on\n") {
+		t.Fatal("explicit opt-in ignored")
 	}
 }
