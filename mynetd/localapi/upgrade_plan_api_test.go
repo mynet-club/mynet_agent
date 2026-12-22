@@ -115,3 +115,42 @@ func TestBrowserUpgradeGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopApprovalBoundToLocalPlan(t *testing.T) {
+	s := NewServer(Config{Token: "session"})
+	s.UpgradeStatus = func() UpgradeStatusResponse { return UpgradeStatusResponse{Channel: "beta"} }
+	s.UpgradePlan = func(string, string) (any, error) {
+		return map[string]any{"plan_id": "test", "generation": "g", "channel": "beta", "expires_at": time.Now().Add(time.Minute), "strategy": "components", "changes": []map[string]string{{"package": "mynet-agent", "to": "2"}}}, nil
+	}
+	approved := false
+	calls := 0
+	s.DesktopConfirm = func(_ context.Context, msg string) error {
+		calls++
+		if !approved || !strings.Contains(msg, "mynet-agent") {
+			return http.ErrNotSupported
+		}
+		return nil
+	}
+	req := httptest.NewRequest("POST", "http://127.0.0.1:8096/api/v1/upgrade/run", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Origin", "http://127.0.0.1:8096")
+	req.Header.Set("X-MyNet-Desktop-Confirm", "1")
+	req.AddCookie(&http.Cookie{Name: AuthCookieName, Value: s.Token()})
+	run := upgradeprotocol.ExecuteRequest{PlanID: "test", Channel: "beta", Generation: "g", Confirmed: true}
+	if s.desktopUpgrade(req, run) {
+		t.Fatal("cancellation ignored")
+	}
+	approved = true
+	if !s.desktopUpgrade(req, run) {
+		t.Fatal("valid approval rejected")
+	}
+	run.Generation = "stale"
+	if s.desktopUpgrade(req, run) {
+		t.Fatal("accepted old generation")
+	}
+	run.Generation = "g"
+	req.Header.Set("Origin", "https://example.org")
+	if s.desktopUpgrade(req, run) || calls != 2 {
+		t.Fatal("untrusted request prompted")
+	}
+}

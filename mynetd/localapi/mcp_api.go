@@ -220,12 +220,17 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "mynet_manage_exit_domains",
-			Description: "查看、添加或移除本机单出口自定义加速域名（action: list | add | remove）。",
+			Description: "查看、添加或移除本机单出口自定义加速域名（action: list | add | remove，支持单条 domain 或批量 domains）。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action": map[string]any{"type": "string", "enum": []string{"list", "add", "remove"}},
-					"domain": map[string]any{"type": "string", "description": "add/remove 时必填的目标域名，例如 youtube.com"},
+					"domain": map[string]any{"type": "string", "description": "单条域名，例如 youtube.com"},
+					"domains": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "批量域名列表，例如 [\"openai.com\", \"github.com\"]",
+					},
 				},
 				"required": []string{"action"},
 			},

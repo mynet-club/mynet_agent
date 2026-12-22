@@ -263,7 +263,12 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 	selected := map[string]CandidateV2{}
 	var search func(int)
 	search = func(i int) {
-		if len(selected) > winnerScore {
+		// Explicit package requests minimize dependencies. An all request
+		// takes the largest compatible set in one transaction.
+		if in.Request.Package == "" && winner != nil && len(selected)+len(names)-i < winnerScore {
+			return
+		}
+		if in.Request.Package != "" && len(selected) > winnerScore {
 			return
 		}
 		if i == len(names) {

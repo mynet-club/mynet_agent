@@ -3,6 +3,7 @@ package localapi
 import (
 	"encoding/json"
 	"net/http"
+	"runtime"
 	"strings"
 )
 
@@ -168,6 +169,7 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 		"machine_id": mid,
 		"node_name":  nodeName,
 		"vpn_type":   vpnType,
+		"device_os":  runtime.GOOS,
 	}
 	if desc := strings.TrimSpace(body.Description); desc != "" {
 		payload["description"] = desc

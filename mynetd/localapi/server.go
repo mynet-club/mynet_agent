@@ -70,6 +70,8 @@ type Server struct {
 	// 出口不进 intent 的 wire，SyncPluginProxyFromPolicy 在 intent 为空时会保留
 	// 插件已有值 —— 只读 intent 的界面会在有出口的节点上误报「尚未选择出口设备」。
 	ProxyPluginExits func() (exits []domain.ProxyExit, maxExits int, err error)
+	// OnGatewayDNSChanged 网关 DNS 配置或代理开关变更后的通知回调，用于触发 mynetd 立即对账 mynet:1953 常驻进程。
+	OnGatewayDNSChanged func()
 	// ExitProbe 内存态加速节点探测（mynetd 侧 15s 循环）。nil 时 status 回退解析 stdout。
 	ExitProbe func() map[string]any
 	// DaemonQuit 退出本机服务（停隧道 + 让 mynetd 自身退出/注销）。
@@ -107,6 +109,7 @@ type Server struct {
 	RemoteMonitorSet func(enabled bool) error
 	// UpgradeStatus / UpgradeCheck / UpgradeConfigure / UpgradeRun / UpgradeClientHello 静默安全升级状态、巡检、策略配置、执行与客户端版本握手（组合根注入）。
 	UpgradeOperatorToken string
+	DesktopConfirm       func(context.Context, string) error
 	UpgradeExecuteV2     func(ctx context.Context, action string, req upgradeprotocol.ExecuteRequest) (any, error)
 	UpgradeStatusV2      func(ctx context.Context) (any, bool, error)
 	UpgradePlan          func(channel, product string) (any, error)

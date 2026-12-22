@@ -80,7 +80,7 @@ func TestShareDefaultAndConfigUseDesktopUserHome(t *testing.T) {
 	}
 
 	// defaultShareDir uses desktop user home, not daemon root home
-	wantDefault := filepath.Join(desktopHome, "MyNetShare")
+	wantDefault := filepath.Join(desktopHome, "Documents", "MyNet", "Share")
 	if got := defaultShareDir(); got != wantDefault {
 		t.Fatalf("defaultShareDir() = %q, want %q", got, wantDefault)
 	}
@@ -259,5 +259,109 @@ func TestShareLauncherExit(t *testing.T) {
 		if err == nil || requested {
 			t.Fatalf("unexpected launch success: %s", script)
 		}
+	}
+}
+
+func TestShareMountIdentity(t *testing.T) {
+	dir := "/Users/李 四/Documents/MyNet/10.0.0.8"
+	for _, list := range []string{
+		"//alice@10.0.0.8/MyNetShare on " + dir + " (smbfs, nodev, nosuid)",
+		"//10.0.0.8/MyNetShare on " + dir + " type cifs (rw,nosuid)",
+	} {
+		if ok, busy := mountStatus(list, dir, "10.0.0.8", "MyNetShare"); !ok || !busy {
+			t.Fatal(list)
+		}
+		if ok, busy := mountStatus(list, dir, "10.0.0.9", "MyNetShare"); ok || !busy {
+			t.Fatal(list)
+		}
+		if ok, busy := mountStatus(list, dir, "10.0.0.8", "Other"); ok || !busy {
+			t.Fatal(list)
+		}
+		if ok, busy := mountStatus(list, dir+"1", "10.0.0.8", "MyNetShare"); ok || busy {
+			t.Fatal(list)
+		}
+	}
+}
+
+func TestShareSingleDirectoryPolicy(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	home := t.TempDir()
+	docs := filepath.Join(home, "文档")
+	old := shareDesktopUserFn
+	t.Cleanup(func() { shareDesktopUserFn = old })
+	shareDesktopUserFn = func() (shareDesktopUser, error) { return shareDesktopUser{HomeDir: home, Documents: docs}, nil }
+	cfg := loadShareConfig()
+	if cfg.Path != filepath.Join(docs, "MyNet", "Share") || cfg.Writable {
+		t.Fatal(cfg)
+	}
+	if _, _, ok, err := startPlatformSMB(cfg, "10.0.0.1"); ok || err == nil {
+		t.Fatal("empty allowlist")
+	}
+	for _, ip := range []string{"0.0.0.0", "127.0.0.1", "10.1.1.1/24", "10.1.1.1\n", "../bad", "*"} {
+		if validPeer(ip) {
+			t.Fatal(ip)
+		}
+	}
+	if code, _ := captureShareStdout(t, func() int {
+		return cmdShareConfig([]string{"--writable", "true", "--allowed-ips", "10.0.0.2,10.0.0.3"})
+	}); code != 0 {
+		t.Fatal(code)
+	}
+	saved := loadShareConfig()
+	if !saved.Writable || len(saved.AllowedIPs) != 2 || saved.Path != cfg.Path {
+		t.Fatal(saved)
+	}
+}
+
+func TestShareRefusesNonEmptyMountPoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	docs := t.TempDir()
+	dir := filepath.Join(docs, "MyNet", "10.0.0.8")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountPeerDirectory(shareDesktopUser{HomeDir: docs, Documents: docs}, "10.0.0.8", "MyNetShare", "", ""); err == nil {
+		t.Fatal("occupied directory accepted")
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "keep" {
+		t.Fatal("existing file hidden")
+	}
+}
+
+func TestShareMacLegacyRecord(t *testing.T) {
+	cfg := ShareConfig{Path: "/Users/alice/MyNet 共享", ShareName: "MyNetShare"}
+	raw := []byte(`{"MyNet 共享":{"path":"/Users/alice/MyNet 共享","smb_name":"MyNetShare"}}`)
+	if v, err := macShareRecord(raw, cfg); err != nil || v != "MyNet 共享" {
+		t.Fatal(v, err)
+	}
+	cfg.Path = "/Users/alice/Other"
+	if _, err := macShareRecord(raw, cfg); err == nil {
+		t.Fatal("unrelated share matched")
+	}
+	if _, err := macShareRecord([]byte("invalid"), cfg); err == nil {
+		t.Fatal("invalid share listing accepted")
+	}
+}
+
+func TestShareMountFailureGuidance(t *testing.T) {
+	if netFSResult("0\n") != nil {
+		t.Fatal("failed successful mount")
+	}
+	for value, want := range map[string]string{"80": "SHARE_AUTH_DENIED", "-128": "SHARE_LOGIN_CANCELLED", "2": "SHARE_NOT_FOUND", "16": "SHARE_MOUNT_BUSY", "60": "SHARE_CONNECTION_LOST", "45": "SHARE_NETFS_FAILED"} {
+		if got := describeMountFailure(netFSResult(value)); got.code != want {
+			t.Fatal(value, got)
+		}
+	}
+	if got := describeMountFailure(errors.New("private diagnostic")); strings.Contains(got.guidance, "private") {
+		t.Fatal(got)
+	}
+	if got := describeMountFailure(context.DeadlineExceeded); got.code != "SHARE_MOUNT_TIMEOUT" {
+		t.Fatal(got)
 	}
 }

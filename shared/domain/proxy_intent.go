@@ -50,9 +50,10 @@ type ProxyWriteback struct {
 
 // ProxyIntentState 双控状态机的全部现场。
 type ProxyIntentState struct {
-	Local  *StampedProxyPolicy `json:"local,omitempty"`
-	Cloud  *StampedProxyPolicy `json:"cloud,omitempty"`
-	Status ProxyWriteback      `json:"status"`
+	SourceACL *SourceACL          `json:"source_acl,omitempty"`
+	Local     *StampedProxyPolicy `json:"local,omitempty"`
+	Cloud     *StampedProxyPolicy `json:"cloud,omitempty"`
+	Status    ProxyWriteback      `json:"status"`
 	// Desktop is the narrow desktop UX projection. It is local-only state and
 	// deliberately does not enter the cloud ProxyPolicy wire contract.
 	Desktop *DesktopAccelerationConfig `json:"desktop_acceleration,omitempty"`

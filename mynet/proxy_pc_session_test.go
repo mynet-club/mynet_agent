@@ -29,6 +29,7 @@ func newSessionHarness(t *testing.T) *sessionHarness {
 		t.Fatal(err)
 	}
 	h := &sessionHarness{s: newPCProxySession(), fib: pcRouteView{"0.0.0.0/0": "en0"}}
+	h.s.guard = func(*pcIPv6Guard, bool) error { return nil }
 	h.s.inspect = func() (pcRouteView, error) {
 		out := pcRouteView{}
 		for p, d := range h.fib {

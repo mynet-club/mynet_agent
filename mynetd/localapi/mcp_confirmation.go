@@ -116,6 +116,8 @@ type assistantOperationManager struct {
 	revokedActors   map[string]bool
 	revokedSessions map[string]bool
 	revokedPerms    map[string]bool // actorID|permission -> true
+	historyLoaded   bool
+	history         []OperationHistoryEntry
 }
 
 func newAssistantOperationManager() *assistantOperationManager {
@@ -315,14 +317,14 @@ func (s *Server) verifyLocalAuth(r *http.Request) (string, string) {
 	if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
 		candidate = strings.TrimSpace(authHeader[7:])
 	}
-	if candidate == "" {
-		return "", "unauthenticated"
+	if candidate != "" {
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) != 1 {
+			return "", "invalid_local_token"
+		}
+		sum := sha256.Sum256([]byte(candidate))
+		return hex.EncodeToString(sum[:]), ""
 	}
-	if subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) != 1 {
-		return "", "invalid_local_token"
-	}
-	sum := sha256.Sum256([]byte(candidate))
-	return hex.EncodeToString(sum[:]), ""
+	return "", "unauthenticated"
 }
 
 func (s *Server) checkActionAuthorizationLocked(ctx ActionAuthContext, m *assistantOperationManager) error {
@@ -399,6 +401,13 @@ func normalizeActionParams(resolved ActionResolution, args map[string]any) map[s
 		}
 		if dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(anyToString(out["domain"])), ".")); dom != "" {
 			out["domain"] = dom
+		}
+		if list := toStringSlice(out["domains"]); len(list) > 0 {
+			batch := extractDomainBatch(out)
+			out["domains"] = batch.Valid
+			if len(batch.Valid) == 1 && anyToString(out["domain"]) == "" {
+				out["domain"] = batch.Valid[0]
+			}
 		}
 	case "local.upgrade.run":
 		comp := strings.ToLower(strings.TrimSpace(anyToString(out["component"])))
@@ -922,9 +931,13 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 
 	case "local.accel.domains.manage":
 		action := strings.ToLower(strings.TrimSpace(anyToString(resolved.Args["action"])))
-		domainVal := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(anyToString(resolved.Args["domain"])), "."))
-		if domainVal == "" {
-			return map[string]any{"error": "domain is required for add/remove", "code": "invalid_arguments", "action_id": resolved.ActionID}, true
+		batch := extractDomainBatch(resolved.Args)
+		if len(batch.Valid) == 0 {
+			msg := "domain or domains is required for add/remove"
+			if len(batch.Invalid) > 0 {
+				msg = fmt.Sprintf("未检测到合法域名，非法输入：%s", strings.Join(batch.Invalid, ", "))
+			}
+			return map[string]any{"error": msg, "code": "invalid_arguments", "invalid_domains": batch.Invalid, "action_id": resolved.ActionID}, true
 		}
 		cur, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
 		if err != nil {
@@ -935,6 +948,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 			cfg = map[string]any{}
 		}
 		existing := toStringSlice(cfg["custom_domains"])
+		diff := computeDomainDiff(action, existing, batch)
 		preStateVersion, preErr = s.computePreStateVersion(resolved, resolved.Args, targetIdentity, owner)
 		if preErr != nil {
 			return map[string]any{"error": preErr.Error(), "code": "preflight_failed", "action_id": resolved.ActionID}, true
@@ -943,10 +957,16 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 			"dry_run":                true,
 			"preflight_ok":           true,
 			"action":                 action,
-			"domain":                 domainVal,
+			"domain":                 batch.Valid[0],
+			"domains":                batch.Valid,
+			"added_domains":          diff.Added,
+			"removed_domains":        diff.Removed,
+			"ignored_domains":        diff.Ignored,
+			"invalid_domains":        diff.Invalid,
+			"resulting_domains":      diff.Resulting,
 			"current_custom_domains": existing,
 		}
-		recoverySpec = map[string]any{"recoverable": true, "rollback_action_id": "local.accel.domains.manage", "rollback_hint": "可反向预览并确认移除或恢复该自定义域名"}
+		recoverySpec = map[string]any{"recoverable": true, "rollback_action_id": "local.accel.domains.manage", "rollback_hint": "可反向预览并确认移除或恢复自定义域名"}
 
 	case "local.utc_relay.toggle":
 		enabled, ok := resolved.Args["enabled"].(bool)
@@ -1779,9 +1799,12 @@ func (s *Server) executeAuthorizedMCPWriteTool(resolved ActionResolution, args m
 
 	case "mynet_manage_exit_domains":
 		action := strings.TrimSpace(strings.ToLower(anyToString(execArgs["action"])))
-		domainVal := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(anyToString(execArgs["domain"])), "."))
-		if domainVal == "" {
-			return map[string]any{"error": "domain is required for add/remove"}, true
+		if action != "add" && action != "remove" {
+			return map[string]any{"error": "action must be list, add, or remove"}, true
+		}
+		batch := extractDomainBatch(execArgs)
+		if len(batch.Valid) == 0 {
+			return map[string]any{"error": "domain or domains is required for add/remove", "invalid_domains": batch.Invalid}, true
 		}
 		currentRaw, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
 		if err != nil {
@@ -1792,35 +1815,21 @@ func (s *Server) executeAuthorizedMCPWriteTool(resolved ActionResolution, args m
 			cfg = map[string]any{}
 		}
 		existing := toStringSlice(cfg["custom_domains"])
-		next := make([]string, 0, len(existing)+1)
-		found := false
-		for _, item := range existing {
-			norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(item), "."))
-			if norm == "" {
-				continue
-			}
-			if norm == domainVal {
-				found = true
-				if action == "remove" {
-					continue
-				}
-			}
-			next = append(next, norm)
-		}
-		if action == "add" && !found {
-			next = append(next, domainVal)
-		} else if action != "add" && action != "remove" {
-			return map[string]any{"error": "action must be list, add, or remove"}, true
-		}
-		cfg["custom_domains"] = next
+		diff := computeDomainDiff(action, existing, batch)
+		cfg["custom_domains"] = diff.Resulting
 		if _, err := s.callLocalJSON(http.MethodPut, "/api/v1/acceleration", cfg); err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
 		return map[string]any{
-			"success":        true,
-			"action":         action,
-			"domain":         domainVal,
-			"custom_domains": next,
+			"success":         true,
+			"action":          action,
+			"domain":          batch.Valid[0],
+			"domains":         batch.Valid,
+			"added_domains":   diff.Added,
+			"removed_domains": diff.Removed,
+			"ignored_domains": diff.Ignored,
+			"invalid_domains": diff.Invalid,
+			"custom_domains":  diff.Resulting,
 		}, false
 
 	case "mynet_write_share_file":
@@ -1934,24 +1943,31 @@ func (s *Server) verifyOperationReadback(op *AssistantOperation, execOut any, ex
 
 	case "local.accel.domains.manage":
 		action := strings.ToLower(strings.TrimSpace(anyToString(op.storedArgs["action"])))
-		domainVal := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(anyToString(op.storedArgs["domain"])), "."))
+		batch := extractDomainBatch(op.storedArgs)
 		cur, err := s.callLocalJSON(http.MethodGet, "/api/v1/acceleration", nil)
 		if err != nil {
 			return false, OpStateUnknown, map[string]any{"verified": false, "error": err.Error()}
 		}
 		cfg, _ := cur.(map[string]any)
 		domains := toStringSlice(cfg["custom_domains"])
-		present := false
+		currentSet := map[string]bool{}
 		for _, d := range domains {
-			if strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), ".")) == domainVal {
-				present = true
-				break
+			n := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+			if n != "" {
+				currentSet[n] = true
 			}
 		}
-		if (action == "add" && !present) || (action == "remove" && present) {
-			return false, OpStateUnknown, map[string]any{"verified": false, "action": action, "domain": domainVal, "present": present}
+		for _, target := range batch.Valid {
+			present := currentSet[target]
+			if (action == "add" && !present) || (action == "remove" && present) {
+				return false, OpStateUnknown, map[string]any{"verified": false, "action": action, "domain": target, "domains": batch.Valid, "present": present}
+			}
 		}
-		return true, OpStateSucceeded, map[string]any{"verified": true, "action": action, "domain": domainVal, "custom_domains": domains}
+		firstDom := ""
+		if len(batch.Valid) > 0 {
+			firstDom = batch.Valid[0]
+		}
+		return true, OpStateSucceeded, map[string]any{"verified": true, "action": action, "domain": firstDom, "domains": batch.Valid, "custom_domains": domains}
 
 	case "local.utc_relay.toggle":
 		wantEnabled, _ := op.storedArgs["enabled"].(bool)
@@ -2168,6 +2184,7 @@ func (s *Server) registerAssistantOperationRoutes() {
 	s.mux.HandleFunc("/api/v1/assistant/operations/execute", s.handleAssistantOperationExecute)
 	s.mux.HandleFunc("/api/v1/assistant/operations/cancel", s.handleAssistantOperationCancel)
 	s.mux.HandleFunc("/api/v1/assistant/operations/status", getOnly(s.handleAssistantOperationStatus))
+	s.mux.HandleFunc("/api/v1/assistant/operations/history", getOnly(s.handleAssistantOperationHistory))
 }
 
 func (s *Server) handleAssistantOperationPreview(w http.ResponseWriter, r *http.Request) {
@@ -2651,6 +2668,7 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 	op.RedactedEvidence = evidence
 	op.Revision++
 	op.UpdatedAt = doneAt
+	mgr.recordHistoryLocked(op)
 	resp := buildExecuteResponse(op, false)
 	mgr.mu.Unlock()
 

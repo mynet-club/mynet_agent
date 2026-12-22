@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -199,5 +200,48 @@ func TestDesktopAccelerationApplyRejectsGET(t *testing.T) {
 	s.mux.ServeHTTP(rr, req)
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /apply status=%d, want 405 body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestDesktopGlobalModeWithoutDNS(t *testing.T) {
+	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	wireProxyStore(s)
+	var commands []string
+	active := "state=stopped"
+	s.Ops = func(argv []string) (any, error) {
+		commands = append(commands, strings.Join(argv, " "))
+		return map[string]any{"stdout": active}, nil
+	}
+	request := func(method, path, body string) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.mux.ServeHTTP(rr, httptest.NewRequest(method, "/api/v1/acceleration"+path, strings.NewReader(body)))
+		if rr.Code != 200 {
+			t.Fatal(rr.Code, rr.Body.String())
+		}
+	}
+	request("PUT", "", `{"enabled":true,"global_mode":true,"dns_enabled":false}`)
+	request("POST", "/apply", "")
+	st, _, err := s.loadProxyState()
+	if err != nil || !st.Desktop.GlobalMode || st.Desktop.DNSEnabled || strings.Join(commands, ",") != "proxy check-global,proxy dns-hook status,proxy dns-hook start" {
+		t.Fatal(commands, err)
+	}
+	active = "routes_only=true state=running"
+	commands = nil
+	request("POST", "/apply", "")
+	if len(commands) != 1 {
+		t.Fatal(commands)
+	}
+	request("PUT", "", `{"enabled":true,"global_mode":false,"dns_enabled":false}`)
+	commands = nil
+	request("POST", "/apply", "")
+	if strings.Join(commands, ",") != "proxy dns-hook status,proxy dns-hook stop --preserve-intent" {
+		t.Fatal(commands)
+	}
+	request("PUT", "", `{"enabled":true,"global_mode":true,"dns_enabled":true,"dns_sources":["tenant"]}`)
+	commands = nil
+	request("POST", "/apply", "")
+	if strings.Join(commands, ",") != "proxy dns-hook status,proxy dns-hook stop --preserve-intent,proxy dns-hook start" {
+		t.Fatal(commands)
 	}
 }

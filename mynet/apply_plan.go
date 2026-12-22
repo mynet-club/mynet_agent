@@ -189,6 +189,14 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 		return 1
 	}
 
+	if plan.Proxy != nil && sourceActive(snap, plan.Proxy.Policy, plan.Proxy.Runtime) {
+		rt := plan.Proxy.Runtime
+		rt.TunDevice = resolveDevice(rt.TunDevice, plan.LocalAddresses)
+		if err := validateSourceRuntime(snap, plan.Proxy.Policy, rt); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 	log := logger.Comp("apply")
 	log.Info("apply 开始",
 		"routes", len(plan.Routes), "firewall", len(plan.Firewall), "ifaces", len(plan.Interfaces),
@@ -236,11 +244,21 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 			applied.recordIface(i)
 		}
 	}
+	retiredSources := (plan.Proxy == nil || !plan.Proxy.Policy.IsClientLike()) && !isPCProxyForm(snap) && sourceInstalled(utils.GetMyNetHome())
+	if retiredSources {
+		if err := retireSourceACL(snap, dry); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 	if plan.Proxy != nil {
 		// 代理分流（L6）：先取 IP 列表并生成 set 片段，再跑策略路由/DNS
 		rt := plan.Proxy.Runtime
 		rt.TunDevice = resolveDevice(rt.TunDevice, plan.LocalAddresses)
-		if !isPCProxyForm(snap) && rt.IPSetFile != "" {
+		rt.retireSources = !isPCProxyForm(snap) && sourceInstalled(utils.GetMyNetHome())
+		sourceBatch := sourceActive(snap, plan.Proxy.Policy, rt) || rt.retireSources
+		var sourceSet string
+		if !retiredSources && !isPCProxyForm(snap) && rt.IPSetFile != "" {
 			// 有 ref（云端解算的列表源）才需要先取；**本地回落文件**（随包 proxy_sources）
 			// 直接用盘上的，不再要求 ref —— 否则集合为空、打标匹配不到任何目的
 			// （2026-10-11 .182 实测：集合 0 条）。
@@ -258,6 +276,13 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 					if err := WriteNftSetFragment(rt.IPSetFile); err != nil {
 						fmt.Fprintf(os.Stderr, "proxy nft fragment: %v\n", err)
 						fail = 1
+					} else if sourceBatch {
+						data, err := os.ReadFile(rt.IPSetFile + ".nft")
+						if err != nil {
+							fmt.Fprintln(os.Stderr, err)
+							fail = 1
+						}
+						sourceSet = string(data)
 					} else if err := PersistProxySetArtifact(utils.GetMyNetHome(), rt.IPSetFile+".nft"); err != nil {
 						// 集合不入产物 = 防火墙重启后规则在、集合空 → 分流静默失效
 						fmt.Fprintf(os.Stderr, "proxy 集合产物: %v\n", err)
@@ -269,38 +294,87 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 						fail = 1
 					}
 				}
-				for _, c := range LoadIPSetFileCmds(snap, rt.IPSetFile) {
-					if err := runOp(dry, c.argv); err != nil {
-						if c.optional {
-							continue
+				if !sourceBatch {
+					for _, c := range LoadIPSetFileCmds(snap, rt.IPSetFile) {
+						if err := runOp(dry, c.argv); err != nil {
+							if c.optional {
+								continue
+							}
+							fmt.Fprintf(os.Stderr, "proxy load set %v: %v\n", c.argv, err)
+							fail = 1
 						}
-						fmt.Fprintf(os.Stderr, "proxy load set %v: %v\n", c.argv, err)
-						fail = 1
 					}
 				}
 			}
 		}
-		// P0-b：写 DNS 产物（网关 dnsmasq 片段 / PC resolv）
-		dnsForm := DNSFormGateway
-		if plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack == "local" {
-			// 只劫本机时按 PC 形态配上游
-			dnsForm = DNSFormPC
-		}
-		if !isPCProxyForm(snap) && (plan.Proxy.Policy.DomainRules != nil || (plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack != "" && plan.Proxy.Policy.DNS.Hijack != "off")) {
-			reloads, derr := ApplyProxyDNSFiles(plan.Proxy.Policy, dnsForm, ProxyDNSConfPath(rt.IPSetFile), "")
-			if derr != nil {
-				fmt.Fprintf(os.Stderr, "proxy dns files: %v\n", derr)
-				fail = 1
+		// P0-b：写 DNS 产物（网关 dnsmasq 接管片段 / 旧版 split / PC resolv）
+		if !isPCProxyForm(snap) && plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Gateway != nil {
+			gwCfg := plan.Proxy.Policy.DNS.Gateway
+			if !dry {
+				if gwCfg.EffectiveMode() == domain.GatewayDNSPassthrough {
+					// 不接管：清理历史接管片段，保留用户原有 dnsmasq 上游不动
+					if derr := RemoveGatewayDnsmasqTakeover(""); derr != nil {
+						fmt.Fprintf(os.Stderr, "proxy gateway dns passthrough cleanup: %v\n", derr)
+					} else {
+						for _, rc := range DNSSplitReloadCmds("") {
+							_ = runOp(dry, rc)
+						}
+					}
+				} else {
+					// 默认接管：切换 dnsmasq 上游指向 mynet:1953
+					if derr := ApplyGatewayDnsmasqTakeover("", gwCfg.EffectiveListenAddr()); derr != nil {
+						fmt.Fprintf(os.Stderr, "proxy gateway dns takeover: %v\n", derr)
+						fail = 1
+					} else {
+						for _, rc := range DNSSplitReloadCmds("") {
+							_ = runOp(dry, rc)
+						}
+					}
+				}
 			}
-			for _, rc := range reloads {
-				_ = runOp(dry, rc) // reload 失败不阻断 apply
+		} else {
+			dnsForm := DNSFormGateway
+			if plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack == "local" {
+				// 只劫本机时按 PC 形态配上游
+				dnsForm = DNSFormPC
 			}
-		}
-		// P0-c：动态 ipset（DNS 回答钩子写入的文件）增量入集
-		if dyn, err := LoadDynamicIPSetFile(DynamicIPSetFilePath("")); err == nil && len(dyn) > 0 && !isPCProxyForm(snap) {
-			for _, c := range DynamicIPSetCmds(snap, dyn, "", "", "") {
-				if err := runOp(dry, c.argv); err != nil && !c.optional {
+			if !isPCProxyForm(snap) && (plan.Proxy.Policy.DomainRules != nil || (plan.Proxy.Policy.DNS != nil && plan.Proxy.Policy.DNS.Hijack != "" && plan.Proxy.Policy.DNS.Hijack != "off")) {
+				reloads, derr := ApplyProxyDNSFiles(plan.Proxy.Policy, dnsForm, ProxyDNSConfPath(rt.IPSetFile), "")
+				if derr != nil {
+					fmt.Fprintf(os.Stderr, "proxy dns files: %v\n", derr)
 					fail = 1
+				}
+				for _, rc := range reloads {
+					_ = runOp(dry, rc) // reload 失败不阻断 apply
+				}
+			}
+		}
+		// P0-b2：加载强制直连/强制代理静态集合（仅 flush 强制集，不动默认智能底表 @mynet_proxy）
+		if !retiredSources && !isPCProxyForm(snap) && snap.Capabilities["nft"] {
+			forceSet := NftForceSetFragment(plan.Proxy.Policy.DomainRules)
+			if sourceBatch {
+				sourceSet = forceSet + sourceSet
+			} else if !dry {
+				home := utils.GetMyNetHome()
+				if err := PersistProxyForceSetArtifact(home, forceSet); err != nil {
+					fmt.Fprintf(os.Stderr, "proxy 强制集合产物: %v\n", err)
+					fail = 1
+				} else if err := runOp(dry, []string{"nft", "-f", FirewallProxyForceSetNftPath(home)}); err != nil {
+					fmt.Fprintf(os.Stderr, "proxy force set nft -f: %v\n", err)
+					fail = 1
+				}
+			}
+		}
+		// P0-c：动态 ipset（DNS 回答钩子写入的文件）增量写入 @mynet_force_proxy_dyn，
+		// 绝不污染默认智能底表 @mynet_proxy（inverted 模式下往底表塞 IP 会变成反向直连）。
+		if dyn, err := LoadDynamicIPSetFile(DynamicIPSetFilePath("")); err == nil && len(dyn) > 0 && !isPCProxyForm(snap) && !retiredSources {
+			if sourceBatch {
+				sourceSet += NftDynamicForceElements(ProxySetForceProxyDyn, dyn)
+			} else {
+				for _, c := range DynamicIPSetCmds(snap, dyn, FirewallProxyTable, ProxySetForceProxyDyn, "") {
+					if err := runOp(dry, c.argv); err != nil && !c.optional {
+						fail = 1
+					}
 				}
 			}
 		}
@@ -320,7 +394,19 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 		//
 		// ⚠️ 产物只 `flush chain` 不 `flush table`（见 FirewallProxyNftName 注释：
 		// proxy 表里有集合元素，清表会连它们一起清掉）。
-		if batch, rest := SplitNftCmds(pcmds); batch != "" {
+		if sourceBatch {
+			if fail == 0 && !dry {
+				if err := checkSourceIngress(rt.SourceACL); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					return 1
+				}
+				if err := applySourceBatch(utils.GetMyNetHome(), sourceSet, pcmds, plan.Proxy.Policy, false); err != nil {
+					fmt.Fprintln(os.Stderr, "来源 ACL:", err)
+					fail = 1
+				}
+			}
+			pcmds = nil
+		} else if batch, rest := SplitNftCmds(pcmds); batch != "" {
 			home := utils.GetMyNetHome()
 			if !dry {
 				if err := WriteFirewallProxyArtifact(home, batch); err != nil {
@@ -345,7 +431,7 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 				fail = 1
 			}
 		}
-	} else if st, err := LoadProxyState(); err == nil && st != nil && (st.Local != nil || st.Cloud != nil) {
+	} else if st, err := LoadProxyState(); !retiredSources && err == nil && st != nil && (st.Local != nil || st.Cloud != nil) && (st.SourceACL == nil || !st.SourceACL.Enabled) {
 		// proxy 已禁用，但本机曾管理过它（intent 有记录）：撤销历史钉扎。
 		// 不清理的话，禁用后国外 DNS /32 仍指向已消失的隧道 —— 实测症状是
 		// 整机 DNS 黑洞。清理命令全部 optional：没装过/已失效属正常。
@@ -1125,6 +1211,12 @@ func normalizeBSDDest(d string) string {
 }
 
 // firewall 批量写入仍由 L6 的唯一执行入口持有，stdin 不经 shell 插值。
+// loadProxyNFT is the L6 commit point for validated gateway classifiers
+// and the PC session's temporary IPv6 filter. "-" consumes one atomic batch.
+func loadProxyNFT(run proxyFirewallRun, path, batch string) (string, error) {
+	return run([]string{"nft", "-f", path}, batch)
+}
+
 func runProxyFirewall(dry bool, argv []string, input string) (string, error) {
 	if len(argv) == 0 {
 		return "", fmt.Errorf("empty firewall argv")

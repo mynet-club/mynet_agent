@@ -338,3 +338,34 @@ func TestShareLegacyGUIHTTPReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestSharePolicyAndMountPath(t *testing.T) {
+	s := NewServer(Config{})
+	calls := 0
+	s.Ops = func(args []string) (any, error) {
+		calls++
+		if strings.Join(args, " ") != "share config --writable false --allowed-ips 10.0.0.2" {
+			t.Fatal(args)
+		}
+		return map[string]any{"path": "/Documents/MyNet/Share", "running": false, "allowed_ips": []string{"10.0.0.2"}, "writable": false}, nil
+	}
+	for _, ip := range []string{"10.0.0.2/24", "10.0.0.2"} {
+		rec := httptest.NewRecorder()
+		s.handleShareConfig(rec, httptest.NewRequest("PUT", "/api/v1/share/config", strings.NewReader(`{"writable":false,"allowed_ips":["`+ip+`"]}`)))
+		if strings.Contains(ip, "/") {
+			if rec.Code != 400 {
+				t.Fatal(rec.Code)
+			}
+		} else if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"writable":false`) {
+			t.Fatal(rec.Body)
+		}
+	}
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+	path := "/Documents/MyNet/10.0.0.2"
+	dto, err := validateShareDTO("mount", map[string]any{"mounted": true, "path": path})
+	if err != nil || dto["path"] != path {
+		t.Fatal(dto, err)
+	}
+}

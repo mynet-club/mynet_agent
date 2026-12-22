@@ -27,8 +27,17 @@ func cmdProxy(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "check-global":
+		if _, err := livePCGlobalPrefixes(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	case "apply":
 		// 把当前 proxy 意图落到系统：只装/清 proxy 那一套，不碰 OS 路由/防火墙/接口。
+		if len(args) == 2 && args[1] == "--sources" {
+			return proxyApplyMode(false, true)
+		}
 		return proxyApply(len(args) > 1 && args[1] == "--dry-run")
 	case "dns-split":
 		if len(args) < 3 {
@@ -63,7 +72,8 @@ func cmdProxy(args []string) int {
 //
 // 命名空间成员：本地改 proxy（localapi 写意图）后由 mynetd 派发这一条立即生效，
 // 不必等下一次 bundle/reload。Proxy 非空则装、为空则（intent 有记录时）清理历史钉扎。
-func proxyApply(dry bool) int {
+func proxyApply(dry bool) int { return proxyApplyMode(dry, false) }
+func proxyApplyMode(dry, sources bool) int {
 	snap, err := shared.ReadSnapshot(shared.DefaultSnapshotPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "proxy apply: 读 system.json 失败（先跑 mynet detector）: %v\n", err)
@@ -79,6 +89,31 @@ func proxyApply(dry bool) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "proxy apply: %v\n", err)
 		return 1
+	}
+	if sources {
+		if isPCProxyForm(snap) || !snap.Capabilities["nft"] || plan.Proxy == nil || !plan.Proxy.Policy.IsClientLike() {
+			fmt.Fprintln(os.Stderr, "来源控制需要已启用的网关代理客户端及 nftables")
+			return 1
+		}
+		rt := plan.Proxy.Runtime
+		rt.TunDevice = resolveDevice(rt.TunDevice, plan.LocalAddresses)
+		rt.retireSources = sourceInstalled(utils.GetMyNetHome())
+		if err := validateSourceRuntime(snap, plan.Proxy.Policy, rt); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if !sourceActive(snap, plan.Proxy.Policy, rt) && !rt.retireSources {
+			return 0
+		}
+		if err := checkSourceIngress(rt.SourceACL); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if err := applySourceBatch(utils.GetMyNetHome(), "", proxyAllCmds(snap, plan.Proxy.Policy, rt), plan.Proxy.Policy, true); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	}
 	plan.Routes = nil
 	plan.Firewall = nil

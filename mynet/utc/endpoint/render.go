@@ -20,7 +20,7 @@ const (
 	defaultUDPBindBase  = 19100
 	defaultGNBUDPPort   = 9016
 	defaultGNBUDPTarget = "127.0.0.1:9016"
-	maxV3Peers          = 8
+	maxV3Peers          = 32
 	maxV3EdgeCandidates = 8
 )
 

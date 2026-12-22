@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -45,25 +46,24 @@ const termZone = "网络区"
 //	   「供 ctl 安装包等用户凭证场景」）—— 这一步解鸡生蛋：
 //	  节点签名通道（/node/bundle）需要先有 mynet.conf，而 mynet.conf
 //	  正是 claim 要写的。所以**向导阶段用用户 token，运行期用节点签名**。
-func cmdTenants(args []string) int {
-	cred := requireCred()
-	c := newBackClientFor(cred)
+type tenantEntry struct {
+	ID   string
+	Name string
+}
 
-	// ⚠️ 这个端点的 data 是**数组**（[{tenant_id,name},…]），
-	// 不能走 getEnveloped(…, &map) —— 那会 "cannot unmarshal array into map"。
-	// 实测踩过：别的端点 data 是对象，这里不是。
+// fetchTenantList 列当前账号可用的网络区（原 cmdTenants 的内联解析提取出来，
+// 终端向导 mynet onboard 也要用同一份解析，避免两处对响应形状的假设分叉）。
+func fetchTenantList(c *backClient) ([]tenantEntry, error) {
 	raw, code, err := c.doJSON("GET", "/api/v1/user/tenants/", nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "取%s失败（HTTP %d）: %v\n", termZone, code, err)
-		return 1
+		return nil, fmt.Errorf("取%s失败（HTTP %d）: %v", termZone, code, err)
 	}
 	var env struct {
 		Success bool            `json:"success"`
 		Data    json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil || !env.Success {
-		fmt.Fprintf(os.Stderr, "取%s失败: 响应异常\n", termZone)
-		return 1
+		return nil, fmt.Errorf("取%s失败: 响应异常", termZone)
 	}
 	var list []any
 	// data 可能是裸数组，也可能包在 {data:[…]} 里 —— 两种都吃得下
@@ -72,24 +72,35 @@ func cmdTenants(args []string) int {
 			Data []any `json:"data"`
 		}
 		if err2 := json.Unmarshal(env.Data, &nested); err2 != nil {
-			fmt.Fprintf(os.Stderr, "解析%s列表失败: %v\n", termZone, err)
-			return 1
+			return nil, fmt.Errorf("解析%s列表失败: %v", termZone, err)
 		}
 		list = nested.Data
 	}
-	if len(list) == 0 {
-		fmt.Printf("(没有可用的%s)\n", termZone)
-		return 0
-	}
-
+	out := make([]tenantEntry, 0, len(list))
 	for _, it := range list {
 		m, _ := it.(map[string]any)
 		if m == nil {
 			continue
 		}
-		fmt.Printf("%s\t%s\n", anyToStr(m["tenant_id"]), firstStr(m, "name", "tenant_name"))
+		out = append(out, tenantEntry{ID: anyToStr(m["tenant_id"]), Name: firstStr(m, "name", "tenant_name")})
 	}
+	return out, nil
+}
 
+func cmdTenants(args []string) int {
+	cred := requireCred()
+	list, err := fetchTenantList(newBackClientFor(cred))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if len(list) == 0 {
+		fmt.Printf("(没有可用的%s)\n", termZone)
+		return 0
+	}
+	for _, t := range list {
+		fmt.Printf("%s\t%s\n", t.ID, t.Name)
+	}
 	return 0
 }
 
@@ -408,6 +419,7 @@ func nodeClaimWithToken(args []string) int {
 	c := newBackClient("")
 	body := map[string]any{
 		"claim_token": token,
+		"machine_id":  creds.MachineID(),
 		"public_key":  pub,
 		"algorithm":   algo,
 	}

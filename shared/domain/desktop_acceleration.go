@@ -11,6 +11,7 @@ import (
 // Windows/macOS/Linux desktop clients. Gateway-only ProxyPolicy fields must
 // never be required to read or write this object.
 type DesktopAccelerationConfig struct {
+	GlobalMode bool `json:"global_mode,omitempty"`
 	// Enabled 加速总开关（钉扎/隧道策略）。
 	Enabled bool `json:"enabled"`
 	// DNSEnabled DNS 接管开关；**必须 Enabled 才能开**（开 DNS 必开加速）。

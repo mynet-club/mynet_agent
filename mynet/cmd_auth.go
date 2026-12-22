@@ -100,82 +100,13 @@ func authLogin(args []string) int {
 		return authUsage("需要密码：--password-stdin（推荐，脚本可用）或 --password P")
 	}
 
-	c := newBackClient("")
-	c.tenant = tenant // S2 显式租户：登录请求随 X-Tenant-ID 上行（框架 3.10 缺则 403）
-	raw, code, err := c.doJSON("POST", "/api/v1/auth/login", map[string]string{
-		"email":    email,
-		"password": password,
-		// Token Binding：登录时声明设备指纹，后端与 token 绑定（integration-plan §14.4）
-		"device_fingerprint": DeviceFingerprint(),
-	})
+	cred, err := loginCredential(email, password, tenant)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "登录失败（HTTP %d）: %v\n", code, err)
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-
-	// 响应形状：{success, data:{user:{user_id,name,email}, tenant_id, auth_token}}
-	var env struct {
-		Success bool `json:"success"`
-		Data    struct {
-			User struct {
-				UserID interface{} `json:"user_id"`
-				Name   string      `json:"name"`
-				Email  string      `json:"email"`
-			} `json:"user"`
-			TenantID  interface{} `json:"tenant_id"`
-			AuthToken string      `json:"auth_token"`
-			// 后端侧建成真会话后才有这三项（mynet_api f60cf1c）
-			RefreshToken       string `json:"refresh_token"`
-			AuthTokenExpiresIn int    `json:"auth_token_expires_in"`
-			RefreshExpiresIn   int    `json:"refresh_token_expires_in"`
-		} `json:"data"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		fmt.Fprintf(os.Stderr, "解析登录响应失败: %v\n", err)
-		return 1
-	}
-	if !env.Success || env.Data.AuthToken == "" {
-		fmt.Fprintf(os.Stderr, "登录未成功: %s\n", env.Message)
-		return 1
-	}
-
-	cred := &Credential{
-		UserID:    anyToStr(env.Data.User.UserID),
-		UserEmail: env.Data.User.Email,
-		Token:     env.Data.AuthToken,
-		// ⚠️ 这三个字段第一版**漏了**，而「几分钟内跑完一条命令」看不出来
-		//（30 分钟 access token 够用）。真到「上周 login、今天 nodes」时，
-		// 自动续期会拿空 refresh_token 去续 → 死路。验证产物里读出来
-		// `refresh_token = <0 字符>` 才发现。
-		RefreshToken:      env.Data.RefreshToken,
-		AuthExpiresAt:     expiryFrom(env.Data.AuthTokenExpiresIn),
-		RefreshExpiresAt:  expiryFrom(env.Data.RefreshExpiresIn),
-		MachineID:         machineID(),
-		DeviceFingerprint: DeviceFingerprint(),
-		TenantID:          anyToStr(env.Data.TenantID),
-		CreatedAt:         nowISO(),
-	}
-	// （写这段时又把 PHP 的 `$cred` 与 `''` 带进了 Go —— 本仓今天第二次。
-	//  可见「跨语言写代码」时语法残留是系统性的，靠编译器兜比靠仔细强。）
 	if cred.RefreshToken == "" {
 		fmt.Fprintln(os.Stderr, "⚠️ 登录响应里没有 refresh_token —— 会话无法续期，过期后只能重登")
-	}
-	if tenant != "" {
-		cred.TenantID = tenant
-	}
-	// 上游缺陷：UserAuthController 登录响应的 tenant_id 取
-	// `$request->attributes->get('tenant_id')`（BuildsUserTokenResponse），
-	// 而登录时尚未解析用户租户 → 恒为空。这里登录成功后向
-	// `/api/v1/user/tenants/` 回填默认区，避免凭证落空 tenant_id。
-	if cred.TenantID == "" {
-		if tid := fetchDefaultTenantID(newBackClient(cred.Token)); tid != "" {
-			cred.TenantID = tid
-		}
-	}
-	if err := SaveCredential(cred); err != nil {
-		fmt.Fprintf(os.Stderr, "保存凭证失败: %v\n", err)
-		return 1
 	}
 
 	fmt.Printf("已登录 %s（user_id=%s tenant_id=%s）\n", cred.UserEmail, cred.UserID, cred.TenantID)

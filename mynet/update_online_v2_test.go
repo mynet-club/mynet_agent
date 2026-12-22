@@ -43,3 +43,39 @@ func TestPU16DownloadPlan(t *testing.T) {
 		t.Fatal("oversized download accepted")
 	}
 }
+
+func TestDownloadResume(t *testing.T) {
+	for _, status := range []int{200, 206, 416} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "gnb.tgz"), []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/sig" {
+					fmt.Fprint(w, "signature")
+					return
+				}
+				if r.Header.Get("Range") != "bytes=3-" {
+					t.Error("missing range")
+				}
+				if status == 206 {
+					w.Header().Set("Content-Range", "bytes 3-5/6")
+					w.WriteHeader(status)
+					fmt.Fprint(w, "def")
+					return
+				}
+				w.WriteHeader(status)
+				fmt.Fprint(w, "abcdef")
+			}))
+			defer server.Close()
+			t.Setenv("MYNET_APPS_INDEX", server.URL)
+			change := upgrade.ChangeV2{Package: "gnb", URL: "/pkg", SignatureRef: "/sig", SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef"))), Size: 6}
+			var n int64
+			_, err := downloadWithProgress(upgrade.PlanV2{Changes: []upgrade.ChangeV2{change}}, dir, func(_ string, b int64) { n = b })
+			if (err != nil) != (status == 416) || status != 416 && n != 6 {
+				t.Fatal(n, err)
+			}
+		})
+	}
+}

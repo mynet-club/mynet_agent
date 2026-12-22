@@ -32,7 +32,13 @@ func cmdConfigRuntime(args []string) int {
 			if !builtForOpenWrt && (runtime.GOOS == "linux" && openWrtPrefix() == "" || runtime.GOOS == "freebsd" || runtime.GOOS == "openbsd" || runtime.GOOS == "netbsd") {
 				choices = []string{"pc", "gw"}
 			}
-			return printJSON(map[string]any{"mode": mode, "choices": choices})
+			sources := false
+			if mode == config.RuntimeGW && runtime.GOOS == "linux" {
+				if snap, err := shared.ReadSnapshot(shared.DefaultSnapshotPath()); err == nil {
+					sources = snap.Capabilities["nft"]
+				}
+			}
+			return printJSON(map[string]any{"mode": mode, "choices": choices, "source_acl": sources})
 		}
 		fmt.Println(mode)
 		return 0
@@ -73,7 +79,11 @@ func setRuntimeMode(mode string) error {
 	if old == config.RuntimeGW {
 		snap, readErr := shared.ReadSnapshot(shared.DefaultSnapshotPath())
 		if readErr == nil {
-			if p := EffectiveProxyPolicy(); p != nil {
+			if sourceInstalled(utils.GetMyNetHome()) {
+				if err := retireSourceACL(snap, false); err != nil {
+					return err
+				}
+			} else if p := EffectiveProxyPolicy(); p != nil {
 				for _, c := range runtimeGWCleanupCmds(snap, p) {
 					if err := runOp(false, c.argv); err != nil && !c.optional {
 						return err
@@ -84,7 +94,7 @@ func setRuntimeMode(mode string) error {
 				return err
 			}
 		} else {
-			for _, p := range []string{FirewallProxyNftPath(utils.GetMyNetHome()), FirewallProxySetNftPath(utils.GetMyNetHome())} {
+			for _, p := range []string{FirewallProxyNftPath(utils.GetMyNetHome()), FirewallProxySetNftPath(utils.GetMyNetHome()), FirewallProxyForceSetNftPath(utils.GetMyNetHome())} {
 				if _, err := os.Stat(p); err == nil {
 					return readErr
 				}
@@ -113,7 +123,7 @@ func setRuntimeMode(mode string) error {
 // 防止从 GW 切 PC 后，系统防火墙重载把已退役的分类器重新装回来。
 func removeGatewayProxyArtifacts(snap *shared.SystemSnapshot) error {
 	home := utils.GetMyNetHome()
-	if snap.OS == "linux" && snap.Capabilities["nft"] {
+	if (snap.OS == "linux" || snap.OS == "openwrt") && snap.Capabilities["nft"] {
 		// 自有表存在才清理；规则文件交系统加载，不直接拼 nft 写命令。
 		out, err := exec.Command("nft", "list", "table", FirewallNatFamily, FirewallProxyTable).CombinedOutput()
 		if err != nil && !proxyFirewallMissing(string(out), err) {
@@ -133,7 +143,7 @@ func removeGatewayProxyArtifacts(snap *shared.SystemSnapshot) error {
 			}
 		}
 	}
-	for _, p := range []string{FirewallProxyNftPath(home), FirewallProxySetNftPath(home)} {
+	for _, p := range []string{FirewallProxyNftPath(home), FirewallProxySetNftPath(home), FirewallProxyForceSetNftPath(home)} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}

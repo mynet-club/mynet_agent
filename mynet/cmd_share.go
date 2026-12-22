@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -19,16 +18,18 @@ import (
 
 // ShareConfig 持久化在 $MYNET_HOME/conf/local/share.json，记录本机共享文件夹配置与运行态。
 type ShareConfig struct {
-	Enabled      bool   `json:"enabled"`
-	AllowFriends bool   `json:"allow_friends"`
-	Path         string `json:"path"`
-	ShareName    string `json:"share_name"`
-	Username     string `json:"username"`
-	BindVIP      string `json:"bind_vip,omitempty"`
-	Running      bool   `json:"running"`
-	ErrorCode    string `json:"error_code,omitempty"`
-	Guidance     string `json:"guidance,omitempty"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
+	Enabled      bool     `json:"enabled"`
+	Writable     bool     `json:"writable"`
+	AllowedIPs   []string `json:"allowed_ips"`
+	AllowFriends bool     `json:"allow_friends"`
+	Path         string   `json:"path"`
+	ShareName    string   `json:"share_name"`
+	Username     string   `json:"username"`
+	BindVIP      string   `json:"bind_vip,omitempty"`
+	Running      bool     `json:"running"`
+	ErrorCode    string   `json:"error_code,omitempty"`
+	Guidance     string   `json:"guidance,omitempty"`
+	UpdatedAt    string   `json:"updated_at,omitempty"`
 }
 
 func shareConfigFilePath() string {
@@ -37,28 +38,6 @@ func shareConfigFilePath() string {
 		home = "."
 	}
 	return filepath.Join(home, "conf", "local", "share.json")
-}
-
-func defaultShareDir() string {
-	if u, err := shareDesktopUserFn(); err == nil && strings.TrimSpace(u.HomeDir) != "" &&
-		!(runtime.GOOS == "windows" && strings.Contains(strings.ToLower(u.HomeDir), "systemprofile")) {
-		return filepath.Join(u.HomeDir, "MyNetShare")
-	}
-	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
-		return "~/MyNetShare"
-	}
-	home, err := os.UserHomeDir()
-	if runtime.GOOS == "windows" && (err != nil || strings.TrimSpace(home) == "" || strings.Contains(strings.ToLower(home), "systemprofile")) {
-		pub := strings.TrimSpace(os.Getenv("PUBLIC"))
-		if pub == "" {
-			pub = `C:\Users\Public`
-		}
-		return filepath.Join(pub, "MyNetShare")
-	}
-	if err != nil || strings.TrimSpace(home) == "" {
-		return filepath.Join(os.TempDir(), "MyNetShare")
-	}
-	return filepath.Join(home, "MyNetShare")
 }
 
 func loadShareConfig() ShareConfig {
@@ -107,7 +86,7 @@ func printShareJSON(v any) {
 // cmdShare 实现 M3 共享文件夹执行器：
 //
 //	mynet share status [--json]
-//	mynet share config [--path DIR] [--enabled true|false] [--allow-friends true|false] [--share-name NAME]
+//	mynet share config [--path DIR] [--writable true|false] [--allowed-ips IP,IP] [--enabled true|false] [--allow-friends true|false] [--share-name NAME]
 //	mynet share serve start|stop [--vip VIP]
 //	mynet share mount --vip VIP [--share NAME] [--user USER] [--pass PASS]
 //	mynet share open
@@ -148,6 +127,12 @@ func cmdShareConfig(args []string) int {
 		return 1
 	}
 	cfg := loadShareConfig()
+	if cfg.Running {
+		cfg.ErrorCode = "SHARE_BUSY"
+		cfg.Guidance = "请先停止共享再修改设置"
+		printShareJSON(cfg)
+		return 1
+	}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--path":
@@ -171,6 +156,26 @@ func cmdShareConfig(args []string) int {
 					cfg.ShareName = v
 				}
 				i++
+			}
+		case "--writable":
+			if i+1 >= len(args) {
+				return 2
+			}
+			i++
+			cfg.Writable = args[i] == "true"
+		case "--allowed-ips":
+			if i+1 >= len(args) {
+				return 2
+			}
+			i++
+			cfg.AllowedIPs = nil
+			if args[i] != "" {
+				cfg.AllowedIPs = strings.Split(args[i], ",")
+			}
+			for _, ip := range cfg.AllowedIPs {
+				if !validPeer(ip) {
+					return 2
+				}
 			}
 		case "--enabled":
 			if i+1 < len(args) {
@@ -217,16 +222,31 @@ func cmdShareServe(args []string) int {
 	}
 	switch action {
 	case "stop":
+		if !cfg.Running && !cfg.Enabled {
+			printShareJSON(cfg)
+			return 0
+		}
+		if err := stopPlatformSMB(cfg); err != nil {
+			cfg.ErrorCode = "SHARE_STOP_FAILED"
+			cfg.Guidance = "无法确认系统共享已停止，请检查系统共享设置"
+			printShareJSON(cfg)
+			return 1
+		}
 		cfg.Enabled = false
 		cfg.Running = false
 		cfg.ErrorCode = ""
 		cfg.Guidance = ""
-		stopPlatformSMB(cfg)
-		_ = saveShareConfig(cfg)
+		if err := saveShareConfig(cfg); err != nil {
+			return 1
+		}
 		printShareJSON(cfg)
 		return 0
 
 	case "start":
+		if cfg.Running {
+			printShareJSON(cfg)
+			return 0
+		}
 		if userErr != nil {
 			printShareJSON(shareOpenResult{ErrorCode: "SHARE_NO_DESKTOP_SESSION"})
 			return 1
@@ -235,7 +255,7 @@ func cmdShareServe(args []string) int {
 		if vip == "" {
 			vip = cfg.BindVIP
 		}
-		if net.ParseIP(vip) == nil {
+		if !validPeer(vip) {
 			cfg.Enabled = false
 			cfg.Running = false
 			cfg.ErrorCode = "SHARE_OVERLAY_VIP_REQUIRED"
@@ -249,10 +269,10 @@ func cmdShareServe(args []string) int {
 			return 1
 		}
 		cfg.BindVIP = vip
-		cfg.Enabled = true
 		code, guidance, running, err := startPlatformSMB(cfg, vip)
 		cfg.ErrorCode = code
 		cfg.Guidance = guidance
+		cfg.Enabled = running
 		cfg.Running = running
 		_ = saveShareConfig(cfg)
 		printShareJSON(cfg)
@@ -278,7 +298,7 @@ func cmdShareMount(args []string) int {
 			}
 		case "--share":
 			if i+1 < len(args) {
-				shareName = sanitizeShareName(args[i+1])
+				shareName = strings.TrimSpace(args[i+1])
 				i++
 			}
 		case "--user":
@@ -293,7 +313,7 @@ func cmdShareMount(args []string) int {
 			}
 		}
 	}
-	if net.ParseIP(vip) == nil {
+	if !validPeer(vip) {
 		fmt.Fprintln(os.Stderr, "无效的组网虚拟 IP")
 		return 2
 	}
@@ -301,30 +321,25 @@ func cmdShareMount(args []string) int {
 		shareName = "MyNetShare"
 	}
 
-	smbURL := buildSMBURL(vip, shareName, user, pass)
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", smbURL)
-	case "windows":
-		unc := fmt.Sprintf(`\\%s\%s`, vip, shareName)
-		if user != "" && pass != "" {
-			_ = exec.Command("net", "use", unc, pass, "/user:"+user, "/persistent:no").Run()
-		}
-		cmd = exec.Command("explorer", unc)
-	default:
-		if _, err := exec.LookPath("gio"); err == nil {
-			cmd = exec.Command("gio", "mount", smbURL)
-		} else {
-			cmd = exec.Command("xdg-open", smbURL)
-		}
+	desktop, err := shareDesktopUserFn()
+	var dir string
+	if err == nil {
+		dir, err = mountPeerDirectory(desktop, vip, shareName, user, pass)
 	}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "拉起系统文件挂载失败: %v\n", err)
+	if err != nil {
+		failure := describeMountFailure(err)
+		printShareJSON(map[string]any{"mounted": false, "error_code": failure.code, "guidance": failure.guidance})
 		return 1
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), shareOpenTimeout)
+	defer cancel()
+	_, _, openErr := runShareOpenCommand(ctx, desktop, dir)
+	guidance := ""
+	if openErr != nil {
+		guidance = "已挂载，请手动打开 " + dir
+	}
 	printShareJSON(map[string]any{
-		"mounted":    true,
+		"mounted": true, "path": dir, "guidance": guidance,
 		"vip":        vip,
 		"share_name": shareName,
 		"url":        fmt.Sprintf("smb://%s/%s", vip, shareName),
@@ -370,7 +385,7 @@ func probeShareRuntime(cfg ShareConfig) (string, string, bool) {
 				"请在「系统设置 → 通用 → 共享 → 文件共享」中开启文件共享，并将共享目录添加到共享列表。",
 				false
 		}
-		return "", "", true
+		return "", "", cfg.Running
 	case "linux":
 		if _, err := exec.LookPath("smbd"); err != nil {
 			return "LINUX_SMBD_NOT_INSTALLED",
@@ -384,6 +399,21 @@ func probeShareRuntime(cfg ShareConfig) (string, string, bool) {
 }
 
 func startPlatformSMB(cfg ShareConfig, vip string) (string, string, bool, error) {
+	if len(cfg.AllowedIPs) == 0 {
+		return "SHARE_IP_REQUIRED", "请先指定授权 IP", false, os.ErrPermission
+	}
+	for _, ip := range cfg.AllowedIPs {
+		if !validPeer(ip) || ip == vip {
+			return "SHARE_IP_INVALID", "请填写其他设备的组网 IP", false, os.ErrPermission
+		}
+	}
+	if strings.ContainsAny(cfg.Path, "\r\n") || cfg.ShareName == "" || sanitizeShareName(cfg.ShareName) != cfg.ShareName {
+		return "SHARE_INVALID", "共享配置无效", false, os.ErrInvalid
+	}
+	ro, win, linux := "1", "READ", "yes"
+	if cfg.Writable {
+		ro, win, linux = "0", "CHANGE", "no"
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		if err := exec.Command("launchctl", "print", "system/com.apple.smbd").Run(); err != nil {
@@ -392,27 +422,30 @@ func startPlatformSMB(cfg ShareConfig, vip string) (string, string, bool, error)
 				false,
 				fmt.Errorf("macos file sharing disabled")
 		}
-		// 仅在系统文件共享已开启时，尝试登记共享点（受 TCC 约束失败时降级提示引导）
-		_ = exec.Command("sharing", "-a", cfg.Path, "-S", cfg.ShareName).Run()
+		if err := macShareFilter(vip, cfg.AllowedIPs); err != nil {
+			return "SHARE_FILTER_FAILED", "请先启用系统 PF 并确认允许加载共享规则", false, err
+		}
+		if err := exec.Command("sharing", "-a", cfg.Path, "-n", cfg.ShareName, "-S", cfg.ShareName, "-R", ro, "-g", "000").Run(); err != nil {
+			clearMacShareFilter()
+			return "MACOS_SHARE_FAILED", "无法登记 SMB 共享点", false, err
+		}
 		return "", "", true, nil
-
 	case "windows":
-		// 确保 NTFS 权限允许已登录用户读写（LocalSystem 创建的目录默认不含普通用户写权限）
-		_ = exec.Command("icacls", cfg.Path, "/grant", "*S-1-1-0:(OI)(CI)M").Run()
-		// 幂等重建：若同名共享已存在，先删再建，避免重复开启报 NET HELPMSG 2118 (exit 1)
-		_ = exec.Command("net", "share", cfg.ShareName, "/DELETE", "/Y").Run()
-		out, err := exec.Command("net", "share", fmt.Sprintf("%s=%s", cfg.ShareName, cfg.Path), "/GRANT:Everyone,CHANGE").CombinedOutput()
+		out, err := exec.Command("net", "share", fmt.Sprintf("%s=%s", cfg.ShareName, cfg.Path), "/GRANT:Everyone,"+win).CombinedOutput()
 		if err != nil {
 			return "WINDOWS_SHARE_FAILED", fmt.Sprintf("创建 Windows 共享失败: %s", strings.TrimSpace(string(out))), false, err
 		}
 		// 放行组网虚拟 IP 上的 SMB 445 入站（仅限 localip=<vip>，不暴露公网/局域网其他口）
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=MyNetShareTemp").Run()
 		if vip != "" {
-			_ = exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
+			if err := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
 				"name=MyNetShareTemp",
 				"dir=in", "action=allow", "protocol=TCP", "localport=445",
-				"localip="+vip,
-			).Run()
+				"localip="+vip, "remoteip="+strings.Join(cfg.AllowedIPs, ","),
+			).Run(); err != nil {
+				stopPlatformSMB(cfg)
+				return "SHARE_FILTER_FAILED", "防火墙配置失败", false, err
+			}
 		}
 		return "", "", true, nil
 
@@ -436,9 +469,12 @@ log file = /tmp/mynet-smbd.log
 [%s]
 path = %s
 browseable = yes
-read only = no
+read only = %s
+hosts allow = %s
+hosts deny = ALL
+follow symlinks = no
 valid users = %s
-`, vip, cfg.ShareName, cfg.Path, cfg.Username)
+`, vip, cfg.ShareName, cfg.Path, linux, strings.Join(cfg.AllowedIPs, " "), cfg.Username)
 		if err := os.WriteFile(smbConf, []byte(confContent), 0o600); err != nil {
 			return "LINUX_SMB_CONF_FAILED", err.Error(), false, err
 		}
@@ -449,21 +485,68 @@ valid users = %s
 	}
 }
 
-func stopPlatformSMB(cfg ShareConfig) {
+// Older installations use the directory basename as the record name.
+func macShareRecord(raw []byte, cfg ShareConfig) (string, error) {
+	var records map[string]struct {
+		Path string `json:"path"`
+		Name string `json:"smb_name"`
+	}
+	if err := json.Unmarshal(raw, &records); err != nil {
+		return "", err
+	}
+	if records == nil {
+		return "", os.ErrInvalid
+	}
+	for record, entry := range records {
+		if strings.EqualFold(entry.Name, cfg.ShareName) {
+			if filepath.Clean(entry.Path) != filepath.Clean(cfg.Path) || record == "" {
+				return "", os.ErrPermission
+			}
+			return record, nil
+		}
+	}
+	return "", nil
+}
+
+func lookupMacShare(cfg ShareConfig) (string, error) {
+	raw, err := exec.Command("/usr/sbin/sharing", "-l", "-f", "json").Output()
+	if err != nil {
+		return "", err
+	}
+	return macShareRecord(raw, cfg)
+}
+
+func stopPlatformSMB(cfg ShareConfig) error {
 	switch runtime.GOOS {
 	case "darwin":
-		_ = exec.Command("sharing", "-r", cfg.ShareName).Run()
+		record, err := lookupMacShare(cfg)
+		if err != nil {
+			return err
+		}
+		if record != "" {
+			if err := exec.Command("/usr/sbin/sharing", "-r", record).Run(); err != nil {
+				return err
+			}
+			if remaining, err := lookupMacShare(cfg); err != nil || remaining != "" {
+				return os.ErrPermission
+			}
+		}
+		clearMacShareFilter()
 	case "windows":
-		_ = exec.Command("net", "share", cfg.ShareName, "/DELETE", "/Y").Run()
+		if err := exec.Command("net", "share", cfg.ShareName, "/DELETE", "/Y").Run(); err != nil {
+			return err
+		}
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name=MyNetShareTemp").Run()
 	default:
-		_ = exec.Command("pkill", "-f", "smb-mynet.conf").Run()
+		return exec.Command("pkill", "-f", "smb-mynet.conf").Run()
 	}
+	return nil
 }
 
 type shareDesktopUser struct {
-	Username string
-	HomeDir  string
+	Documents string
+	Username  string
+	HomeDir   string
 }
 
 type shareOpenResult struct {
@@ -498,6 +581,9 @@ func parseDSCLHomeDir(output string) string {
 }
 
 func resolveShareDesktopUser() (shareDesktopUser, error) {
+	if runtime.GOOS == "windows" {
+		return windowsDesktop()
+	}
 	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
 		cuBytes, err := exec.Command("stat", "-f%Su", "/dev/console").Output()
 		if err != nil {
@@ -609,7 +695,13 @@ func runShareOpenCommand(ctx context.Context, user shareDesktopUser, dir string)
 		return true, false, nil
 
 	case "windows":
-		return observeShareLauncher(ctx, exec.Command("explorer", dir))
+		cmd := exec.Command("explorer", dir)
+		done, err := prepareDesktopCommand(cmd)
+		if err != nil {
+			return false, false, err
+		}
+		defer done()
+		return observeShareLauncher(ctx, cmd)
 	default:
 		if os.Geteuid() == 0 || (os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") {
 			return false, false, errors.New("SHARE_NO_DESKTOP_SESSION")
@@ -647,7 +739,7 @@ func cmdShareOpen() int {
 	cfg := loadShareConfig()
 	target := expandSharePathForUser(cfg.Path, user)
 	if target == "" {
-		target = filepath.Join(user.HomeDir, "MyNetShare")
+		target = defaultShareDir()
 	}
 
 	if err := shareEnsureDirFn(target, user); err != nil {

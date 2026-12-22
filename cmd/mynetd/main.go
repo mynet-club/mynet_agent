@@ -165,6 +165,35 @@ func resolveUpgradeOperatorToken() string {
 	return tok
 }
 
+// resolveAssistantToken returns the local trusted-host bearer token for
+// /api/v1/assistant/operations/{confirm,execute,cancel,status}. It prefers
+// MYNET_ASSISTANT_OPERATOR_TOKEN and otherwise persists a 0600 random token
+// under $MYNET_HOME/var/assistant-operator.token for trusted local hosts
+// (Desktop/Tray native shell) without exposing it to WebUI or external MCP.
+func resolveAssistantToken() string {
+	if tok := strings.TrimSpace(os.Getenv("MYNET_ASSISTANT_OPERATOR_TOKEN")); len(tok) >= 32 {
+		return tok
+	}
+	varDir := shared.VarDir()
+	if strings.TrimSpace(varDir) == "" {
+		return ""
+	}
+	tokPath := filepath.Join(varDir, "assistant-operator.token")
+	if raw, err := os.ReadFile(tokPath); err == nil {
+		if tok := strings.TrimSpace(string(raw)); len(tok) >= 32 {
+			return tok
+		}
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return ""
+	}
+	tok := hex.EncodeToString(buf[:])
+	_ = os.MkdirAll(varDir, 0700)
+	_ = os.WriteFile(tokPath, []byte(tok+"\n"), 0600)
+	return tok
+}
+
 func runAgent(ctx context.Context) {
 	api := localapi.NewServer(localapi.Config{
 		Listen: *flagListen,
@@ -206,6 +235,11 @@ func runAgent(ctx context.Context) {
 	api.UTCRelaySetEnabled = utcRelayMgr.SetEnabled
 	api.UTCRelayConfigure = utcRelayMgr.Configure
 
+	// 网关侧 DNS 轻转发器（mynet:1953）后台托管：仅在 Linux 网关且 takeover 模式下运行。
+	gwDNSMgr := newGatewayDNSManager(ctx)
+	gwDNSMgr.loadIntent = api.ProxyLoad
+	api.OnGatewayDNSChanged = gwDNSMgr.TriggerReconcile
+
 	// 静默安全升级管理器：启动看门狗自检（崩溃回滚）+ Local API + 后台巡检。
 	upgradeMgr := newUpgradeManager(execMynet, api.TryRunExclusive)
 	if rolledBack, why := upgradeMgr.StartupWatchdog(); rolledBack {
@@ -219,13 +253,16 @@ func runAgent(ctx context.Context) {
 	api.UpgradeConfigure = upgradeMgr.Configure
 	api.UpgradeRun = upgradeMgr.RunNow
 	api.UpgradeClientHello = upgradeMgr.RecordClientHello
+	api.DesktopConfirm = confirmDesktopUpdate
 	api.UpgradePlan = upgradeMgr.Plan
 	api.UpgradeOperatorToken = resolveUpgradeOperatorToken()
+	api.SetAssistantToken(resolveAssistantToken())
 	api.UpgradeExecuteV2 = upgradeMgr.ExecuteV2
 	api.UpgradeStatusV2 = upgradeMgr.StatusV2
 
 	// 托盘「退出应用」：停隧道 + 注销并退出 mynetd（2026-10-28 用户裁定）。
 	api.DaemonQuit = newDaemonQuit(func() {
+		gwDNSMgr.Stop()
 		utcRelayMgr.Stop()
 		utcMgr.Stop()
 		_, _ = execMynet([]string{"service", "stop"})
@@ -372,6 +409,8 @@ func runAgent(ctx context.Context) {
 		defer utcMgr.Stop()
 		utcRelayMgr.StartIfEnabled()
 		defer utcRelayMgr.Stop()
+		go gwDNSMgr.Run(ctx)
+		defer gwDNSMgr.Stop()
 	}
 
 	// S3-1：心跳组装 + 命令分派 + WS 长连接。
@@ -383,12 +422,13 @@ func runAgent(ctx context.Context) {
 
 	// 启动拉取 bundle 的完成信号，给 `-once` 与启动隧道恢复协调顺序用。
 	var bundlePullDone chan struct{}
+	bindingReady := make(chan struct{})
 
 	// WS → gateway（C-3 只带 X-Node-Id）。
 	// U3：回退链 env → conf/gateways.json → agent.json；都没有则**指因跳过**，不静默。
 	if gateways, gwSrc, gwErr := utils.RequireGateways(); gwErr == nil {
 		logger.Info("网关已解析", "source", gwSrc, "gateways", gateways)
-		nodeID := os.Getenv("MYNET_NODE_ID")
+		overrideID := os.Getenv("MYNET_NODE_ID")
 
 		// tryNodeFace —— 节点面装配 + transport 启动。mynetd 可能**先于
 		// mynet node claim** 启动（服务开机自启 vs 之后装机）：一次性放弃会让
@@ -398,6 +438,7 @@ func runAgent(ctx context.Context) {
 		// 拉取待执行命令也要签名。读不到 keys/ 时**明确告警**而不是静默降级——
 		// 否则症状是「命令下发了但节点毫无反应」，比直接报错难查得多。
 		tryNodeFace := func() bool {
+			nodeID := overrideID
 			var (
 				onResult func(context.Context, commands.Result) ([]byte, error)
 				pull     func(context.Context) ([]pendingCommand, error)
@@ -410,16 +451,19 @@ func runAgent(ctx context.Context) {
 					return false // 无 NodeID 起不了 transport —— 交给外层重试
 				}
 			} else {
-				if nodeID == "" {
-					nodeID = id.nodeID
-				}
+				nodeID = id.nodeID
 				onResult = func(_ context.Context, res commands.Result) ([]byte, error) {
 					return id.encodeResult(res)
 				}
 				// 节点面 HTTP 走 gateway 的 /v1/relay（后端对节点不可达），支持多网关故障切换、时钟校准与密钥热重载
 				if c, err := newBackClientMulti(gateways, id); err != nil {
 					logger.Warn("节点面 HTTP 客户端不可用", "err", err)
+					return false
 				} else {
+					if !c.bindingMatches(ctx, creds.MachineID()) {
+						logger.Warn("未确认本机配置绑定，暂停自动连接，等待重试")
+						return false
+					}
 					bc = c
 					bc.setIdentityReloader(
 						func() (*nodeIdentity, error) { return loadNodeIdentity("") },
@@ -523,8 +567,9 @@ func runAgent(ctx context.Context) {
 				// 在那之前跑任何 refresh-* 都是「读 bundle 失败: no such file」。
 				// 放 goroutine：拉取失败不该拖住 daemon 启动（后端暂时不可达是常态）。
 				bundlePullDone = make(chan struct{})
+				done := bundlePullDone
 				go func() {
-					defer close(bundlePullDone)
+					defer close(done)
 					ctx, cancel := context.WithTimeout(context.Background(), bundleSyncTimeout)
 					defer cancel()
 					status, err := store.Sync(ctx, client.fetchBundle)
@@ -575,6 +620,9 @@ func runAgent(ctx context.Context) {
 			gwCli = cli
 			gwCliMu.Unlock()
 			cli.SetDialer(transport.WebSocketDialer)
+			if bc != nil {
+				close(bindingReady)
+			}
 			go func() { _ = cli.Run(ctx) }()
 			return true
 		}
@@ -650,6 +698,11 @@ func runAgent(ctx context.Context) {
 	// 随 mynetd 恢复隧道：按启停意图（shared/tunnelstate）+ agent.json 开关。
 	// 判活（已在跑）问执行器 `mynet service status` 退出码，mynetd 不做 pid/kill -0（B2）。
 	go func() {
+		select {
+		case <-bindingReady:
+		case <-ctx.Done():
+			return
+		}
 		// 先等启动 bundle 拉取完成（上限 10s），避免与启动 runBundleLifecycle 撞车。
 		if bundlePullDone != nil {
 			select {

@@ -16,9 +16,14 @@ package mynet
 // 不做网络探测、不需要 mynetd 在跑。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -26,7 +31,7 @@ import (
 
 func cmdDNS(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "用法: mynet dns status | restore | apply [--mode …] [--peer VIP]... [--smart ADDR]...")
+		fmt.Fprintln(os.Stderr, "用法: mynet dns status | restore | apply [--mode …] [--peer VIP]... [--smart ADDR]... | gateway status|set ...")
 		return 2
 	}
 	switch args[0] {
@@ -36,6 +41,8 @@ func cmdDNS(args []string) int {
 		return dnsRestore()
 	case "apply":
 		return dnsApplyArgs(args[1:])
+	case "gateway":
+		return cmdGatewayDNS(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "dns: 未知子命令 %q\n", args[0])
 		return 2
@@ -176,5 +183,185 @@ func dnsRestore() int {
 		_ = saveDNSBackup(b)
 	}
 	fmt.Println("✓ 系统 DNS 已恢复 DHCP 自动获取")
+	return 0
+}
+
+// ── 网关 DNS 接管与链路可视化 CLI（mynet dns gateway status|set）──────────
+
+type gatewayDNSView struct {
+	Config domain.GatewayDNSConfig `json:"config"`
+	Chain  GatewayDNSChain         `json:"chain"`
+}
+
+func cmdGatewayDNS(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: mynet dns gateway status [--json] | set [--mode takeover|passthrough] [--upstream-mode smart|all] [--listen ADDR] [--direct A,B] [--clean A,B] [--unified A,B] [--json] | serve [--listen ADDR] [--refresh-sec N]")
+		return 2
+	}
+	switch args[0] {
+	case "status":
+		jsonOut := false
+		for _, a := range args[1:] {
+			if a == "--json" {
+				jsonOut = true
+			} else {
+				fmt.Fprintf(os.Stderr, "dns gateway status: 未知参数 %q\n", a)
+				return 2
+			}
+		}
+		cfg, err := LoadGatewayDNSConfig()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return printGatewayDNSView(cfg, jsonOut)
+	case "set":
+		return cmdGatewayDNSSet(args[1:])
+	case "serve":
+		return cmdGatewayDNSServe(args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "dns gateway: 未知子命令 %q\n", args[0])
+		return 2
+	}
+}
+
+func cmdGatewayDNSServe(args []string) int {
+	listen := ""
+	refreshSec := 10
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--listen":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway serve: --listen 需要地址")
+				return 2
+			}
+			listen = args[i+1]
+			i++
+		case "--refresh-sec":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway serve: --refresh-sec 需要正整数")
+				return 2
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n <= 0 {
+				fmt.Fprintf(os.Stderr, "dns gateway serve: 无效 --refresh-sec %q\n", args[i+1])
+				return 2
+			}
+			refreshSec = n
+			i++
+		default:
+			fmt.Fprintf(os.Stderr, "dns gateway serve: 未知参数 %q\n", args[i])
+			return 2
+		}
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if err := RunGatewayDNSForwarder(ctx, listen, time.Duration(refreshSec)*time.Second); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func splitCSVEndpoints(raw string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func cmdGatewayDNSSet(args []string) int {
+	cfg, err := LoadGatewayDNSConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	jsonOut := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--mode":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway set: --mode 需要 takeover|passthrough")
+				return 2
+			}
+			cfg.Mode = args[i+1]
+			i++
+		case "--upstream-mode":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway set: --upstream-mode 需要 smart|all")
+				return 2
+			}
+			cfg.UpstreamMode = args[i+1]
+			i++
+		case "--listen":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway set: --listen 需要地址，如 127.0.0.1:1953")
+				return 2
+			}
+			cfg.ListenAddr = args[i+1]
+			i++
+		case "--direct":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway set: --direct 需要上游列表")
+				return 2
+			}
+			cfg.DirectUpstreams = splitCSVEndpoints(args[i+1])
+			i++
+		case "--clean":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway set: --clean 需要上游列表")
+				return 2
+			}
+			cfg.CleanUpstreams = splitCSVEndpoints(args[i+1])
+			i++
+		case "--unified":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "dns gateway set: --unified 需要上游列表")
+				return 2
+			}
+			cfg.UnifiedUpstreams = splitCSVEndpoints(args[i+1])
+			i++
+		case "--clear-direct":
+			cfg.DirectUpstreams = nil
+		case "--clear-clean":
+			cfg.CleanUpstreams = nil
+		case "--clear-unified":
+			cfg.UnifiedUpstreams = nil
+		case "--json":
+			jsonOut = true
+		default:
+			fmt.Fprintf(os.Stderr, "dns gateway set: 未知参数 %q\n", args[i])
+			return 2
+		}
+	}
+	if err := SaveGatewayDNSConfig(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	loaded, err := LoadGatewayDNSConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return printGatewayDNSView(loaded, jsonOut)
+}
+
+func printGatewayDNSView(cfg domain.GatewayDNSConfig, jsonOut bool) int {
+	var rules *domain.ProxyDomainRules
+	if p := EffectiveProxyPolicy(); p != nil {
+		rules = p.DomainRules
+	}
+	chain := InspectGatewayDNSChain(&cfg, rules)
+	view := gatewayDNSView{Config: cfg, Chain: chain}
+	if jsonOut {
+		raw, _ := json.Marshal(view)
+		fmt.Println(string(raw))
+		return 0
+	}
+	fmt.Println("dns: " + chain.Summary)
+	fmt.Printf("mode=%s upstream_mode=%s listen=%s\n", cfg.EffectiveMode(), cfg.EffectiveUpstreamMode(), cfg.EffectiveListenAddr())
 	return 0
 }

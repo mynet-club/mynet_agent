@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -974,6 +975,10 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 // strncmp("node 1001", "nodeid", 6) 比的是 "node 1" vs "nodeid" → 不匹配 →
 // 这一行被**静默跳过**，本机 uuid 根本没设上。没有报错，只是隧道不通。
 func RenderGNBNodeConf(g *domain.GnbIntent) string {
+	return renderGNBNodeConf(g, runtime.GOOS)
+}
+
+func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "nodeid %s\n", g.Identity.NodeID)
 	// Windows 不写 ifname（wintun 适配器名固定 P2PNet，见 gnb_platform_windows.go）
@@ -998,7 +1003,12 @@ func RenderGNBNodeConf(g *domain.GnbIntent) string {
 			fmt.Fprintf(&b, "passcode %s\n", p)
 		}
 	}
-	if g.Forwarding != nil {
+	mobile := platform == "ios" || platform == "android"
+	if mobile {
+		// 关闭全端口扫描和中转，保留索引发现、直连与保活。首次上报 OS 前也生效。
+		b.WriteString("node-detect-worker off\n")
+		b.WriteString("direct-forwarding on\nstandard-forwarding off\nunified-forwarding off\n")
+	} else if g.Forwarding != nil {
 		fmt.Fprintf(&b, "direct-forwarding %s\n", onOff(g.Forwarding.Direct))
 		fmt.Fprintf(&b, "standard-forwarding %s\n", onOff(g.Forwarding.Standard))
 		if u := strings.TrimSpace(g.Forwarding.Unified); u != "" {
@@ -1013,7 +1023,9 @@ func RenderGNBNodeConf(g *domain.GnbIntent) string {
 	// zip-level -1 = 默认级别；memory tiny = 小内存机型默认（gnb 历史包同款）。
 	b.WriteString("zip auto\n")
 	b.WriteString("zip-level -1\n")
-	b.WriteString("forward on\n")
+	if !mobile {
+		b.WriteString("forward on\n")
+	}
 	b.WriteString("keepalive 25\n")
 
 	return b.String()

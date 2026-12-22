@@ -151,3 +151,49 @@ func TestV3PinnedCandidates(t *testing.T) {
 		t.Fatal("orphan pin accepted")
 	}
 }
+
+func TestRenderV3ConfigPeerCapacity(t *testing.T) {
+	refs := Refs{
+		IdentityRef:    "/etc/mynet/utc/id.ref",
+		TrustRef:       "/etc/mynet/utc/tr.ref",
+		MaterialRef:    "/etc/mynet/utc/mat.ref",
+		StateDir:       "/var/lib/mynet/utc",
+		EdgeCandidates: []string{"ctrl-a:4433"},
+	}
+	dir := t.TempDir()
+	for _, count := range []int{1, 2, 4, 8, 16, 32} {
+		peers := make([]PeerSummary, 0, count)
+		for i := 0; i < count; i++ {
+			peers = append(peers, PeerSummary{
+				Name:        "peer_" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))),
+				TransportID: uint64(1000 + i),
+			})
+		}
+		rendered, err := RenderV3Config(refs, nil, peers)
+		if err != nil {
+			t.Fatalf("RenderV3Config(%d peers) failed: %v", count, err)
+		}
+		outPath := filepath.Join(dir, "utcd.conf")
+		if err := WriteConfigAtomic(outPath, rendered); err != nil {
+			t.Fatalf("WriteConfigAtomic(%d peers) failed: %v", count, err)
+		}
+		parsed, err := ParseConfig(outPath)
+		if err != nil {
+			t.Fatalf("ParseConfig(%d peers) failed: %v", count, err)
+		}
+		if len(parsed.Peers) != count {
+			t.Fatalf("want %d parsed peers, got %d", count, len(parsed.Peers))
+		}
+	}
+
+	overflow := make([]PeerSummary, 0, 33)
+	for i := 0; i < 33; i++ {
+		overflow = append(overflow, PeerSummary{
+			Name:        "peer_" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))),
+			TransportID: uint64(2000 + i),
+		})
+	}
+	if _, err := RenderV3Config(refs, nil, overflow); err == nil {
+		t.Fatal("expected 33 peers to be rejected")
+	}
+}

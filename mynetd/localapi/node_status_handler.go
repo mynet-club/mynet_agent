@@ -34,5 +34,8 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if st != nil && s.MachineID != nil {
+		st["machine_id"] = s.MachineID()
+	}
 	writeJSON(w, 200, map[string]any{"success": true, "data": st})
 }

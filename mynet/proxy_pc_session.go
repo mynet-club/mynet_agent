@@ -4,6 +4,7 @@ package mynet
 // 本功能的路由所有权日志；白名单很大也只加载实际查询过且未过期的地址。
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -20,6 +21,8 @@ import (
 
 type pcProxySession struct {
 	mu      sync.Mutex
+	IPv6    *pcIPv6Guard `json:"ipv6_guard,omitempty"`
+	guard   func(*pcIPv6Guard, bool) error
 	Domains map[string]map[string]time.Time `json:"domains"`
 	Routes  map[string]string               `json:"routes"` // prefix → tunnel interface
 	// IPs 保留读面兼容；值是租约截止时间，不是 first-seen。
@@ -34,6 +37,7 @@ type pcProxySession struct {
 
 func newPCProxySession() *pcProxySession {
 	s := &pcProxySession{
+		guard:     applyPCIPv6Guard,
 		Domains:   map[string]map[string]time.Time{},
 		Routes:    map[string]string{},
 		IPs:       map[string]time.Time{},
@@ -89,6 +93,7 @@ func (s *pcProxySession) load(tun string) error {
 	}
 	if len(raw) > 0 {
 		var disk struct {
+			IPv6      *pcIPv6Guard                    `json:"ipv6_guard,omitempty"`
 			Domains   map[string]map[string]time.Time `json:"domains"`
 			Routes    map[string]string               `json:"routes"`
 			LastError string                          `json:"last_error,omitempty"`
@@ -97,6 +102,7 @@ func (s *pcProxySession) load(tun string) error {
 		if err := json.Unmarshal(raw, &disk); err != nil {
 			return err
 		}
+		s.IPv6 = disk.IPv6
 		s.LastError = disk.LastError
 		if disk.Domains != nil {
 			s.Domains = disk.Domains
@@ -210,6 +216,9 @@ func (s *pcProxySession) observe(name string, ips []string, until, now time.Time
 			_ = s.save()
 		}
 	}()
+	if len(rules.globalPrefixes) > 0 {
+		return nil
+	}
 	name = normalizeDomainName(name)
 	if !rules.shouldPin(name) {
 		return nil
@@ -268,6 +277,40 @@ func (s *pcProxySession) syncLocked(rules *dnsHookRules, tun string, now time.Ti
 		}
 	}()
 	dynamic, explicit := s.activeLocked(rules, now)
+	global := len(rules.globalPrefixes) > 0 && tun != ""
+	entering := global && s.IPv6 == nil
+	if entering {
+		s.IPv6 = &pcIPv6Guard{}
+		if err := s.save(); err != nil {
+			s.IPv6 = nil
+			return err
+		}
+	}
+	if s.IPv6 != nil {
+		defer func() {
+			if !global || (entering && err != nil) {
+				if e := s.guard(s.IPv6, false); e != nil {
+					err = errors.Join(err, e)
+				} else {
+					s.IPv6 = nil
+				}
+			}
+		}()
+		if global {
+			if e := s.guard(s.IPv6, true); e != nil {
+				return fmt.Errorf("全局模式无法阻断 IPv6: %w", e)
+			}
+			if entering {
+				if err := s.save(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if global {
+		dynamic = nil
+		explicit = rules.globalPrefixes
+	}
 	// 直连 IP 豁免仅作用于动态 DNS pin，不影响显式 IP/CIDR 前缀。
 	for ip := range dynamic {
 		if directIPExempted(ip) && !domain.IPv4PrefixContainsAny(explicit, ip) {
@@ -296,7 +339,11 @@ func (s *pcProxySession) syncLocked(rules *dnsHookRules, tun string, now time.Ti
 		return err
 	}
 	want := map[string]bool{}
-	if tun != "" {
+	if tun != "" && global {
+		for _, prefix := range explicit {
+			want[prefix] = true
+		}
+	} else if tun != "" {
 		var locals []*net.IPNet
 		if s.localNets != nil {
 			locals = s.localNets()
@@ -363,7 +410,7 @@ func (s *pcProxySession) syncLocked(rules *dnsHookRules, tun string, now time.Ti
 		if s.Routes[prefix] == tun && view[prefix] == tun {
 			continue
 		}
-		if remainingView.covers(prefix, tun) {
+		if remainingView[prefix] == tun || (!global && remainingView.covers(prefix, tun)) {
 			continue
 		}
 		if dev, exists := view[prefix]; exists && dev != tun {
@@ -397,7 +444,7 @@ func (s *pcProxySession) syncLocked(rules *dnsHookRules, tun string, now time.Ti
 	}
 	var added []string
 	for _, prefix := range toAdd {
-		if remainingView.covers(prefix, tun) {
+		if remainingView[prefix] == tun || (!global && remainingView.covers(prefix, tun)) {
 			continue
 		}
 		s.Routes[prefix] = tun

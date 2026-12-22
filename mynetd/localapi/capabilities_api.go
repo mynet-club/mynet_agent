@@ -19,7 +19,9 @@ func (s *Server) handleExperienceCapabilities(w http.ResponseWriter, r *http.Req
 	}
 	form := "pc"
 	choices := []string{"pc"}
+	sources := false
 	if data, err := s.opsJSON([]string{"config", "form", "--json"}); err == nil {
+		sources, _ = data["source_acl"].(bool)
 		if m, _ := data["mode"].(string); m != "" {
 			form = m
 		}
@@ -33,13 +35,17 @@ func (s *Server) handleExperienceCapabilities(w http.ResponseWriter, r *http.Req
 		}
 	}
 	platform := runtimePlatform()
+	features := featuresForForm(form)
+	if form == "gw" && sources {
+		features["source_acl"] = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
 			"form":     form,
 			"platform": platform,
 			"choices":  choices,
-			"features": featuresForForm(form),
+			"features": features,
 		},
 	})
 }
