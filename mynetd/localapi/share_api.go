@@ -12,16 +12,18 @@ import (
 
 // ShareLocalConfig 本机共享文件夹状态模型（对应 $MYNET_HOME/conf/local/share.json）。
 type ShareLocalConfig struct {
-	Enabled      bool   `json:"enabled"`
-	AllowFriends bool   `json:"allow_friends"`
-	Path         string `json:"path"`
-	ShareName    string `json:"share_name"`
-	Username     string `json:"username"`
-	BindVIP      string `json:"bind_vip,omitempty"`
-	Running      bool   `json:"running"`
-	ErrorCode    string `json:"error_code,omitempty"`
-	Guidance     string `json:"guidance,omitempty"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
+	Enabled      bool     `json:"enabled"`
+	Writable     bool     `json:"writable"`
+	AllowedIPs   []string `json:"allowed_ips"`
+	AllowFriends bool     `json:"allow_friends"`
+	Path         string   `json:"path"`
+	ShareName    string   `json:"share_name"`
+	Username     string   `json:"username"`
+	BindVIP      string   `json:"bind_vip,omitempty"`
+	Running      bool     `json:"running"`
+	ErrorCode    string   `json:"error_code,omitempty"`
+	Guidance     string   `json:"guidance,omitempty"`
+	UpdatedAt    string   `json:"updated_at,omitempty"`
 }
 
 func (s *Server) registerShareRoutes() {
@@ -77,6 +79,8 @@ func validateShareDTO(kind string, m map[string]any) (map[string]any, error) {
 		}
 		out := map[string]any{
 			"enabled":       boolField(m, "enabled"),
+			"writable":      boolField(m, "writable"),
+			"allowed_ips":   m["allowed_ips"],
 			"allow_friends": boolFieldDefault(m, "allow_friends", true),
 			"path":          pathVal,
 			"share_name":    strField(m, "share_name"),
@@ -95,7 +99,7 @@ func validateShareDTO(kind string, m map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("missing mounted flag")
 		}
 		out := map[string]any{"mounted": boolField(m, "mounted")}
-		for _, opt := range []string{"vip", "share_name", "url", "error_code", "guidance"} {
+		for _, opt := range []string{"path", "vip", "share_name", "url", "error_code", "guidance"} {
 			if s := strField(m, opt); s != "" {
 				out[opt] = s
 			}
@@ -204,9 +208,9 @@ func (s *Server) notifyShareStatus(validated map[string]any) {
 
 func (s *Server) readLocalShareConfig() ShareLocalConfig {
 	home, _ := os.UserHomeDir()
-	defaultPath := filepath.Join(home, "MyNetShare")
+	defaultPath := filepath.Join(home, "Documents", "MyNet", "Share")
 	if strings.TrimSpace(home) == "" {
-		defaultPath = filepath.Join(os.TempDir(), "MyNetShare")
+		defaultPath = "~/Documents/MyNet/Share"
 	}
 	cfg := ShareLocalConfig{
 		Enabled:      false,
@@ -256,16 +260,31 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPut, http.MethodPost:
 		var body struct {
-			Path         *string `json:"path"`
-			ShareName    *string `json:"share_name"`
-			Enabled      *bool   `json:"enabled"`
-			AllowFriends *bool   `json:"allow_friends"`
+			Writable     *bool     `json:"writable"`
+			AllowedIPs   *[]string `json:"allowed_ips"`
+			Path         *string   `json:"path"`
+			ShareName    *string   `json:"share_name"`
+			Enabled      *bool     `json:"enabled"`
+			AllowFriends *bool     `json:"allow_friends"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "invalid json"})
 			return
 		}
 		argv := []string{"share", "config"}
+		if body.Writable != nil {
+			argv = append(argv, "--writable", fmt.Sprint(*body.Writable))
+		}
+		if body.AllowedIPs != nil {
+			for _, ip := range *body.AllowedIPs {
+				a := net.ParseIP(ip)
+				if a == nil || a.To4() == nil || a.String() != ip || !a.IsGlobalUnicast() {
+					writeJSON(w, 400, map[string]any{"success": false, "message": "请输入单个有效 IPv4 地址"})
+					return
+				}
+			}
+			argv = append(argv, "--allowed-ips", strings.Join(*body.AllowedIPs, ","))
+		}
 		if body.Path != nil && strings.TrimSpace(*body.Path) != "" {
 			argv = append(argv, "--path", strings.TrimSpace(*body.Path))
 		}
@@ -300,6 +319,12 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		// 仅用于无 Ops 的单测兜底
 		cfg := s.readLocalShareConfig()
+		if body.Writable != nil {
+			cfg.Writable = *body.Writable
+		}
+		if body.AllowedIPs != nil {
+			cfg.AllowedIPs = *body.AllowedIPs
+		}
 		if body.Path != nil && strings.TrimSpace(*body.Path) != "" {
 			cfg.Path = filepath.Clean(strings.TrimSpace(*body.Path))
 		}
