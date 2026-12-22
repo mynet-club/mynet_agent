@@ -212,12 +212,20 @@ func proxyMarkCmds(snap *shared.SystemSnapshot, p *domain.ProxyPolicy, rt ProxyR
 	if snap.Capabilities["nft"] {
 		cmds := []routeCmd{
 			// 表/集合由 proxyIPSetCmds（第 1 步）建；这里再兜一次，已存在即跳过。
-			// ⚠️ 集合必须兜：打标规则**无条件**引用 @mynet_proxy，没有列表文件时
+			// ⚠️ 集合必须兜：打标规则**无条件**引用 @mynet_proxy 与强制集合，没有列表文件时
 			// IPSetSetCmds 不建集合 → add rule 失败、apply 整条废掉
 			// （2026-10-12 .178 首装实证）。空集 = 无命中，是合法状态。
 			{argv: []string{"nft", "add", "table", FirewallNatFamily, FirewallProxyTable}, optional: true},
-			{argv: []string{"nft", "add", "set", FirewallNatFamily, FirewallProxyTable, "mynet_proxy",
+			{argv: []string{"nft", "add", "set", FirewallNatFamily, FirewallProxyTable, ProxySetBaseline,
 				"{ type ipv4_addr; flags interval; }"}, optional: true},
+			{argv: []string{"nft", "add", "set", FirewallNatFamily, FirewallProxyTable, ProxySetForceDirect,
+				"{ type ipv4_addr; flags interval; }"}, optional: true},
+			{argv: []string{"nft", "add", "set", FirewallNatFamily, FirewallProxyTable, ProxySetForceDirectDyn,
+				fmt.Sprintf("{ type ipv4_addr; flags timeout; timeout %s; }", ProxyForceDynTimeout)}, optional: true},
+			{argv: []string{"nft", "add", "set", FirewallNatFamily, FirewallProxyTable, ProxySetForceProxy,
+				"{ type ipv4_addr; flags interval; }"}, optional: true},
+			{argv: []string{"nft", "add", "set", FirewallNatFamily, FirewallProxyTable, ProxySetForceProxyDyn,
+				fmt.Sprintf("{ type ipv4_addr; flags timeout; timeout %s; }", ProxyForceDynTimeout)}, optional: true},
 			// ⚠️ **只挂 PREROUTING**（转发流量 = LAN 客户端）。**不挂 OUTPUT**：
 			// Linux（含 OpenWrt）下本地发出包的 FIB 查找发生在 OUTPUT hook **之前**，
 			// OUTPUT 里 `meta mark set` 改不了这一包的路由 —— 「代理由口机自身」既违铁律
@@ -236,6 +244,18 @@ func proxyMarkCmds(snap *shared.SystemSnapshot, p *domain.ProxyPolicy, rt ProxyR
 			cmds = append(cmds, nftRule([]string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark,
 				"iifname", rt.TunDevice, "ct", "state", "established,related", "return"})...)
 		}
+		// 三层判定顺序（命中即 return，拿掉强制规则后自动穿透回第 3 层默认智能底表）：
+		//   1. 强制直连（静态 CIDR + 动态强制域名）→ return（不打标，走主表）
+		//   2. 强制代理（静态 CIDR + 动态强制域名）→ mark + return（走策略路由表）
+		//   3. 默认智能底表（@mynet_proxy，按 normal/inverted 匹配）
+		cmds = append(cmds, nftRule([]string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark,
+			"ip", "daddr", "@" + ProxySetForceDirect, "counter", "return"})...)
+		cmds = append(cmds, nftRule([]string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark,
+			"ip", "daddr", "@" + ProxySetForceDirectDyn, "counter", "return"})...)
+		cmds = append(cmds, nftRule([]string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark,
+			"ip", "daddr", "@" + ProxySetForceProxy, "meta", "mark", "set", fwHex, "counter", "return"})...)
+		cmds = append(cmds, nftRule([]string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark,
+			"ip", "daddr", "@" + ProxySetForceProxyDyn, "meta", "mark", "set", fwHex, "counter", "return"})...)
 		markSpec := func(daddrExpr string) []string {
 			if inverted {
 				return []string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark, "ip", "daddr", "!=", daddrExpr,
@@ -244,7 +264,7 @@ func proxyMarkCmds(snap *shared.SystemSnapshot, p *domain.ProxyPolicy, rt ProxyR
 			return []string{FirewallNatFamily, FirewallProxyTable, ProxyChainMark, "ip", "daddr", daddrExpr,
 				"meta", "mark", "set", fwHex, "counter"}
 		}
-		cmds = append(cmds, nftRule(markSpec("@mynet_proxy"))...)
+		cmds = append(cmds, nftRule(markSpec("@"+ProxySetBaseline))...)
 		return cmds
 	}
 

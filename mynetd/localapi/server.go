@@ -70,6 +70,8 @@ type Server struct {
 	// 出口不进 intent 的 wire，SyncPluginProxyFromPolicy 在 intent 为空时会保留
 	// 插件已有值 —— 只读 intent 的界面会在有出口的节点上误报「尚未选择出口设备」。
 	ProxyPluginExits func() (exits []domain.ProxyExit, maxExits int, err error)
+	// OnGatewayDNSChanged 网关 DNS 配置或代理开关变更后的通知回调，用于触发 mynetd 立即对账 mynet:1953 常驻进程。
+	OnGatewayDNSChanged func()
 	// ExitProbe 内存态加速节点探测（mynetd 侧 15s 循环）。nil 时 status 回退解析 stdout。
 	ExitProbe func() map[string]any
 	// DaemonQuit 退出本机服务（停隧道 + 让 mynetd 自身退出/注销）。

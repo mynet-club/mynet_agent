@@ -61,3 +61,42 @@ func TestDNSApplyArgsRejectsBadMode(t *testing.T) {
 		t.Fatalf("未知子命令应返回 2，实得 %d", rc)
 	}
 }
+
+func TestCmdDNSGatewayStatusAndSet(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+
+	// 1. 默认 status（takeover）返回 0
+	if rc := cmdDNS([]string{"gateway", "status", "--json"}); rc != 0 {
+		t.Fatalf("gateway status --json rc=%d, want 0", rc)
+	}
+
+	// 2. 设置接管 + all 模式指向本机 SmartDNS 127.0.0.1:6553
+	if rc := cmdDNS([]string{
+		"gateway", "set",
+		"--mode", "takeover",
+		"--upstream-mode", "all",
+		"--unified", "127.0.0.1#6553",
+		"--json",
+	}); rc != 0 {
+		t.Fatalf("gateway set rc=%d, want 0", rc)
+	}
+	cfg, err := LoadGatewayDNSConfig()
+	if err != nil {
+		t.Fatalf("LoadGatewayDNSConfig: %v", err)
+	}
+	if cfg.Mode != domain.GatewayDNSTakeover || cfg.UpstreamMode != domain.GatewayDNSUpstreamAll || len(cfg.UnifiedUpstreams) != 1 || cfg.UnifiedUpstreams[0] != "127.0.0.1:6553" {
+		t.Fatalf("unexpected saved cfg: %+v", cfg)
+	}
+
+	// 3. 拒绝环路（127.0.0.1:1953）并支持切换回不接管（passthrough）
+	if rc := cmdDNS([]string{"gateway", "set", "--unified", "127.0.0.1:1953"}); rc != 2 {
+		t.Fatalf("loopback self listen should fail with 2, got %d", rc)
+	}
+	if rc := cmdDNS([]string{"gateway", "set", "--mode", "passthrough"}); rc != 0 {
+		t.Fatalf("switch to passthrough rc=%d, want 0", rc)
+	}
+	cfg2, _ := LoadGatewayDNSConfig()
+	if cfg2.Mode != domain.GatewayDNSPassthrough {
+		t.Fatalf("expected passthrough mode, got %q", cfg2.Mode)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -41,6 +42,7 @@ func (s *Server) registerProxyRoutes() {
 	// 若不加锁就与 config/apply、LuCI 写、后台 stamp 并发改同一份
 	// proxy_intent + 驱动投影 → 丢更新/半装（O7 并发护序）。
 	// GET（读状态）不受影响：withConfigMutation 放行 GET/HEAD。
+	s.mux.HandleFunc("/api/v1/plugin/proxy/gateway-dns", s.withConfigMutation(s.handleProxyGatewayDNS))
 	s.mux.HandleFunc("/api/v1/plugin/proxy/sources", s.withConfigMutation(s.postProxySources))
 	s.mux.HandleFunc("/api/v1/plugin/proxy", s.withConfigMutation(s.handlePluginProxy))
 }
@@ -188,6 +190,9 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.OnGatewayDNSChanged != nil {
+		s.OnGatewayDNSChanged()
+	}
 
 	// 2) 回写云端（失败不回滚）。LocalOnly = 仅本机 proxy，故意不推云端。
 	if s.ProxyWriteback != nil && !p.LocalOnly {
@@ -313,4 +318,85 @@ func (s *Server) postProxySources(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"success": true, "data": map[string]any{"applied": active}})
+}
+
+// handleProxyGatewayDNS 网关 DNS 接管配置与链路视图（B2：经 s.Ops 调执行器，不直碰底层文件）。
+//
+//	GET  /api/v1/plugin/proxy/gateway-dns → 返回 config + chain（dnsmasq[53] -> ...）
+//	POST /api/v1/plugin/proxy/gateway-dns → 校验、落盘，若网关代理已启用则同步意图并触发 proxy apply
+func (s *Server) handleProxyGatewayDNS(w http.ResponseWriter, r *http.Request) {
+	reject := func(code int, msg string) { writeJSON(w, code, map[string]any{"success": false, "message": msg}) }
+	switch r.Method {
+	case http.MethodGet:
+		data, err := s.opsJSON([]string{"dns", "gateway", "status", "--json"})
+		if err != nil {
+			reject(500, "读取网关 DNS 链路失败: "+err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"success": true, "data": data})
+	case http.MethodPost:
+		var cfg domain.GatewayDNSConfig
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cfg); err != nil || dec.Decode(new(any)) != io.EOF {
+			reject(400, "网关 DNS 配置格式无效")
+			return
+		}
+		if err := cfg.Validate(); err != nil {
+			reject(400, err.Error())
+			return
+		}
+		argv := []string{
+			"dns", "gateway", "set", "--json",
+			"--mode", cfg.EffectiveMode(),
+			"--upstream-mode", cfg.EffectiveUpstreamMode(),
+			"--listen", cfg.EffectiveListenAddr(),
+		}
+		if len(cfg.DirectUpstreams) > 0 {
+			argv = append(argv, "--direct", strings.Join(cfg.DirectUpstreams, ","))
+		} else {
+			argv = append(argv, "--clear-direct")
+		}
+		if len(cfg.CleanUpstreams) > 0 {
+			argv = append(argv, "--clean", strings.Join(cfg.CleanUpstreams, ","))
+		} else {
+			argv = append(argv, "--clear-clean")
+		}
+		if len(cfg.UnifiedUpstreams) > 0 {
+			argv = append(argv, "--unified", strings.Join(cfg.UnifiedUpstreams, ","))
+		} else {
+			argv = append(argv, "--clear-unified")
+		}
+		data, err := s.opsJSON(argv)
+		if err != nil {
+			reject(400, err.Error())
+			return
+		}
+		applied := false
+		if st, dir, lerr := s.loadProxyState(); lerr == nil && st != nil && st.Local != nil && st.Local.Policy.IsClientLike() {
+			if form, ferr := s.opsJSON([]string{"config", "form", "--json"}); ferr == nil && form["mode"] == "gw" {
+				if st.Local.Policy.DNS == nil {
+					st.Local.Policy.DNS = &domain.ProxyDNS{}
+				}
+				copyCfg := cfg
+				st.Local.Policy.DNS.Gateway = &copyCfg
+				if serr := s.saveProxyState(dir, st); serr != nil {
+					reject(500, "同步本地策略失败: "+serr.Error())
+					return
+				}
+				if _, aerr := s.Ops([]string{"proxy", "apply"}); aerr != nil {
+					reject(500, "网关 DNS 生效失败: "+aerr.Error())
+					return
+				}
+				applied = true
+			}
+		}
+		if s.OnGatewayDNSChanged != nil {
+			s.OnGatewayDNSChanged()
+		}
+		data["applied"] = applied
+		writeJSON(w, 200, map[string]any{"success": true, "data": data})
+	default:
+		reject(405, "GET|POST only")
+	}
 }

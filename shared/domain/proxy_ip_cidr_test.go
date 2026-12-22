@@ -81,4 +81,20 @@ func TestParseIPv4CIDRAndNormalize(t *testing.T) {
 	if got := rules.EffectiveProxyIPs(); !reflect.DeepEqual(got, wantEff) {
 		t.Fatalf("EffectiveProxyIPs = %v, want %v", got, wantEff)
 	}
+
+	// 5. EffectiveDirectIPs 规范化收敛，且 MergeDomainRules 保留 CustomDirectIPs
+	directRules := &ProxyDomainRules{
+		CustomDirectIPs: []string{"198.51.100.42", "198.51.100.0/24", "1.1.1.1"},
+	}
+	wantDirect := []string{"1.1.1.1/32", "198.51.100.0/24"}
+	if got := directRules.EffectiveDirectIPs(); !reflect.DeepEqual(got, wantDirect) {
+		t.Fatalf("EffectiveDirectIPs = %v, want %v", got, wantDirect)
+	}
+	merged := MergeDomainRules(&ProxyDomainRules{
+		Direct:    []string{"cn.example.com"},
+		CustomIPs: []string{"203.0.113.1/32"},
+	}, directRules)
+	if !reflect.DeepEqual(merged.EffectiveDirectIPs(), wantDirect) {
+		t.Fatalf("MergeDomainRules CustomDirectIPs = %v, want %v", merged.EffectiveDirectIPs(), wantDirect)
+	}
 }

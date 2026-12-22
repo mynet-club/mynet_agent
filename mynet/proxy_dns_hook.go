@@ -10,12 +10,15 @@ package mynet
 // PC/无 dnsmasq 时由调用方把 (domain, IPs) 喂给 DynamicIPSet。
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -620,15 +623,27 @@ func extractDNSAnswerAIDs(msg []byte) []string {
 // i/o timeout → 回滚，根因就是这条死锁链。）
 // 所以主机名一律走 bootstrap 直连解析（打知名 IP 的 53，不经系统栈）。
 func forwardDNSQuery(upstream string, query []byte, timeout time.Duration) ([]byte, error) {
-	addr := upstream
-	if net.ParseIP(upstream) == nil {
-		ip := bootstrapResolveA(upstream, timeout)
+	s := strings.TrimSpace(upstream)
+	if strings.HasPrefix(s, "https://") {
+		return forwardDoHQuery(s, query, timeout)
+	}
+	// 支持 host:port（如本机 SmartDNS 127.0.0.1:6553）或 host#port
+	if strings.Contains(s, "#") && !strings.Contains(s, ":") {
+		s = strings.Replace(s, "#", ":", 1)
+	}
+	host, port := s, "53"
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		host, port = h, p
+	}
+	addr := host
+	if net.ParseIP(host) == nil {
+		ip := bootstrapResolveA(host, timeout)
 		if ip == "" {
 			return nil, fmt.Errorf("bootstrap 解析上游 %s 失败", upstream)
 		}
 		addr = ip
 	}
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(addr, "53"), timeout)
+	conn, err := net.DialTimeout("udp", net.JoinHostPort(addr, port), timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -643,6 +658,46 @@ func forwardDNSQuery(upstream string, query []byte, timeout time.Duration) ([]by
 		return nil, err
 	}
 	return buf[:n], nil
+}
+
+// forwardDoHQuery 通过 RFC 8484 POST 发送 DNS wire 报文，使用 bootstrap 解析 DoH 主机名以防环路。
+func forwardDoHQuery(endpoint string, query []byte, timeout time.Duration) ([]byte, error) {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			h, p, err := net.SplitHostPort(addr)
+			if err == nil && net.ParseIP(h) == nil {
+				if ip := bootstrapResolveA(h, timeout); ip != "" {
+					addr = net.JoinHostPort(ip, p)
+				}
+			}
+			d := &net.Dialer{Timeout: timeout}
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: transport}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(query))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("DoH %s status %d", endpoint, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) < 12 {
+		return nil, fmt.Errorf("DoH %s short reply %d", endpoint, len(body))
+	}
+	return body, nil
 }
 
 // bootstrapDNSes bootstrap 解析用的知名公网 DNS（直连 UDP:53，不经系统解析器）。

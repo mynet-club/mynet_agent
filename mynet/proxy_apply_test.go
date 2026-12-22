@@ -629,3 +629,33 @@ func TestUnchangedRevocationRejectsOutOfOrderGrant(t *testing.T) {
 		t.Fatalf("expected revocation at generation 4, err=%v", err)
 	}
 }
+
+func TestProxyThreeLayerSetOrderInPREROUTING(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   string
+		baseRule string
+	}{
+		{"normal", "whitelist", "nft add rule ip mynet_proxy PREROUTING ip daddr @mynet_proxy meta mark set 0xc8 counter"},
+		{"inverted", "blacklist", "nft add rule ip mynet_proxy PREROUTING ip daddr != @mynet_proxy meta mark set 0xc8 counter"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := mustPolicy(t, "domestic", tc.policy)
+			rt := ProxyRuntime{TunDevice: "gnb_tun", ExitVia: "10.20.0.250", IPSetFile: "/tmp/x"}
+			text := joinCmds(proxyClientCmds(snapNft(), p, rt))
+
+			iDirect := strings.Index(text, "nft add rule ip mynet_proxy PREROUTING ip daddr @mynet_force_direct counter return")
+			iDirectDyn := strings.Index(text, "nft add rule ip mynet_proxy PREROUTING ip daddr @mynet_force_direct_dyn counter return")
+			iProxy := strings.Index(text, "nft add rule ip mynet_proxy PREROUTING ip daddr @mynet_force_proxy meta mark set 0xc8 counter return")
+			iProxyDyn := strings.Index(text, "nft add rule ip mynet_proxy PREROUTING ip daddr @mynet_force_proxy_dyn meta mark set 0xc8 counter return")
+			iBase := strings.Index(text, tc.baseRule)
+			if iDirect < 0 || iDirectDyn < 0 || iProxy < 0 || iProxyDyn < 0 || iBase < 0 {
+				t.Fatalf("缺少三层集合规则:\n%s", text)
+			}
+			if !(iDirect < iDirectDyn && iDirectDyn < iProxy && iProxy < iProxyDyn && iProxyDyn < iBase) {
+				t.Fatalf("三层顺序错误: direct=%d directDyn=%d proxy=%d proxyDyn=%d base=%d\n%s",
+					iDirect, iDirectDyn, iProxy, iProxyDyn, iBase, text)
+			}
+		})
+	}
+}

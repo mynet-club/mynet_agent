@@ -63,6 +63,16 @@ const (
 const (
 	// FirewallProxyTable proxy 侧规则的唯一落点（分类器 + DNS + DoT/DoH）。
 	FirewallProxyTable = "mynet_proxy"
+	// ProxySetBaseline 默认智能底表（chinaip / interip，flags interval）
+	ProxySetBaseline = "mynet_proxy"
+	// ProxySetForceDirect / ProxySetForceDirectDyn 强制直连（静态 CIDR + 动态域名 IP）
+	ProxySetForceDirect    = "mynet_force_direct"
+	ProxySetForceDirectDyn = "mynet_force_direct_dyn"
+	// ProxySetForceProxy / ProxySetForceProxyDyn 强制代理（静态 CIDR + 动态域名 IP）
+	ProxySetForceProxy    = "mynet_force_proxy"
+	ProxySetForceProxyDyn = "mynet_force_proxy_dyn"
+	// ProxyForceDynTimeout 强制域名动态集合默认元素超时（无 interval，内核自动过期）
+	ProxyForceDynTimeout = "15m"
 	// ProxyChainMark 分类器打标（已有，filter/prerouting，priority -150）
 	ProxyChainMark = "PREROUTING"
 	// ProxyChainDNSRedirect DNS 重定向 DNAT（nat/prerouting）
@@ -501,6 +511,16 @@ func FirewallProxySetNftPath(home string) string {
 	return filepath.Join(home, "scripts", FirewallProxySetNftName)
 }
 
+// FirewallProxyForceSetNftName 强制直连/强制代理静态集合产物文件名。
+// 与默认智能底表（FirewallProxySetNftName）分离：增删强制 IP 时仅重灌本文件，
+// 不触碰 1.7 万条底表，拿掉即失效、流量自动穿透回默认智能。
+const FirewallProxyForceSetNftName = "firewall.mynet.proxy-force-set.nft"
+
+// FirewallProxyForceSetNftPath 强制集合产物路径。
+func FirewallProxyForceSetNftPath(home string) string {
+	return filepath.Join(home, "scripts", FirewallProxyForceSetNftName)
+}
+
 // PersistProxySetArtifact 把**集合片段**（WriteNftSetFragment 的产物）收进
 // scripts/，成为可重放产物的一员。内容含 `flush set` + `add element`，
 // 重载会整集重建 —— 与「只 flush chain 的规则产物」互补，不冲突。
@@ -518,6 +538,21 @@ func PersistProxySetArtifact(home, setFragmentPath string) error {
 	}
 	if err := writeFirewallArtifact(dst, body, 0o644); err != nil {
 		return fmt.Errorf("写集合产物: %w", err)
+	}
+	return nil
+}
+
+// PersistProxyForceSetArtifact 把强制直连/强制代理静态集合片段写入 scripts/。
+func PersistProxyForceSetArtifact(home, body string) error {
+	if body == "" {
+		return nil
+	}
+	dst := FirewallProxyForceSetNftPath(home)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return fmt.Errorf("建 scripts 目录: %w", err)
+	}
+	if err := writeFirewallArtifact(dst, []byte(body), 0o644); err != nil {
+		return fmt.Errorf("写强制集合产物: %w", err)
 	}
 	return nil
 }

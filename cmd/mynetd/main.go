@@ -235,6 +235,11 @@ func runAgent(ctx context.Context) {
 	api.UTCRelaySetEnabled = utcRelayMgr.SetEnabled
 	api.UTCRelayConfigure = utcRelayMgr.Configure
 
+	// 网关侧 DNS 轻转发器（mynet:1953）后台托管：仅在 Linux 网关且 takeover 模式下运行。
+	gwDNSMgr := newGatewayDNSManager(ctx)
+	gwDNSMgr.loadIntent = api.ProxyLoad
+	api.OnGatewayDNSChanged = gwDNSMgr.TriggerReconcile
+
 	// 静默安全升级管理器：启动看门狗自检（崩溃回滚）+ Local API + 后台巡检。
 	upgradeMgr := newUpgradeManager(execMynet, api.TryRunExclusive)
 	if rolledBack, why := upgradeMgr.StartupWatchdog(); rolledBack {
@@ -257,6 +262,7 @@ func runAgent(ctx context.Context) {
 
 	// 托盘「退出应用」：停隧道 + 注销并退出 mynetd（2026-10-28 用户裁定）。
 	api.DaemonQuit = newDaemonQuit(func() {
+		gwDNSMgr.Stop()
 		utcRelayMgr.Stop()
 		utcMgr.Stop()
 		_, _ = execMynet([]string{"service", "stop"})
@@ -403,6 +409,8 @@ func runAgent(ctx context.Context) {
 		defer utcMgr.Stop()
 		utcRelayMgr.StartIfEnabled()
 		defer utcRelayMgr.Stop()
+		go gwDNSMgr.Run(ctx)
+		defer gwDNSMgr.Stop()
 	}
 
 	// S3-1：心跳组装 + 命令分派 + WS 长连接。

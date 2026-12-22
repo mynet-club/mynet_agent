@@ -115,3 +115,47 @@ func TestLoadIPSetFileCmds(t *testing.T) {
 		t.Fatalf("ipset 路径不对: %v", cmds)
 	}
 }
+
+func TestNftForceSetFragmentFlushAndRemove(t *testing.T) {
+	rules := &domain.ProxyDomainRules{
+		CustomDirectIPs: []string{"198.51.100.9", "198.51.100.0/24"},
+		CustomIPs:       []string{"203.0.113.7"},
+	}
+	frag := NftForceSetFragment(rules)
+	for _, want := range []string{
+		"add set ip mynet_proxy mynet_force_direct { type ipv4_addr; flags interval; }",
+		"add set ip mynet_proxy mynet_force_direct_dyn { type ipv4_addr; flags timeout; timeout 15m; }",
+		"add set ip mynet_proxy mynet_force_proxy { type ipv4_addr; flags interval; }",
+		"add set ip mynet_proxy mynet_force_proxy_dyn { type ipv4_addr; flags timeout; timeout 15m; }",
+		"flush set ip mynet_proxy mynet_force_direct",
+		"flush set ip mynet_proxy mynet_force_proxy",
+		"add element ip mynet_proxy mynet_force_direct { 198.51.100.0/24 }",
+		"add element ip mynet_proxy mynet_force_proxy { 203.0.113.7/32 }",
+	} {
+		if !strings.Contains(frag, want) {
+			t.Fatalf("缺少 %q\n%s", want, frag)
+		}
+	}
+	for _, forbid := range []string{
+		"flush set ip mynet_proxy mynet_proxy\n",
+		"flush set ip mynet_proxy mynet_force_direct_dyn",
+		"flush set ip mynet_proxy mynet_force_proxy_dyn",
+	} {
+		if strings.Contains(frag, forbid) {
+			t.Fatalf("不应包含 %q\n%s", forbid, frag)
+		}
+	}
+
+	fragAfterRemove := NftForceSetFragment(&domain.ProxyDomainRules{})
+	if !strings.Contains(fragAfterRemove, "flush set ip mynet_proxy mynet_force_proxy") {
+		t.Fatalf("拿掉后应 flush 强制代理集:\n%s", fragAfterRemove)
+	}
+	if strings.Contains(fragAfterRemove, "203.0.113.7") || strings.Contains(fragAfterRemove, "198.51.100.0/24") {
+		t.Fatalf("拿掉的强制 IP 不应残留:\n%s", fragAfterRemove)
+	}
+
+	dyn := NftDynamicForceElements(ProxySetForceProxyDyn, []string{"1.1.1.1", "1.1.1.1", "8.8.8.8"})
+	if strings.Count(dyn, "add element ip mynet_proxy mynet_force_proxy_dyn") != 2 {
+		t.Fatalf("动态强制集去重失败:\n%s", dyn)
+	}
+}

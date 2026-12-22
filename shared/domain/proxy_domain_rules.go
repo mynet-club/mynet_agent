@@ -60,9 +60,12 @@ type ProxyDomainRules struct {
 	CustomDirect []string `json:"custom_direct,omitempty"`
 	// ProxyIPs 云端基线预设的代理 IPv4 前缀（ctl 下发 proxy-ips.txt，不经 DNS、不受 TTL 过期影响）。
 	ProxyIPs []string `json:"proxy_ips,omitempty"`
-	// CustomIPs 用户本机追加的代理 IPv4 地址或 CIDR（PC 形态显式钉扎，不经 DNS、不受 TTL 过期影响）。
-	// 与 CustomDomains 同级：本机叠加、不回写云端。仅 PC pin 消费；网关 nft 集合不读它。
+	// CustomIPs 用户本机追加的强制代理 IPv4 地址或 CIDR（不经 DNS、不受 TTL 过期影响）。
+	// PC 形态显式钉扎；网关形态写入 @mynet_force_proxy，优先于默认智能底表。
 	CustomIPs []string `json:"custom_ips,omitempty"`
+	// CustomDirectIPs 用户本机追加的强制直连 IPv4 地址或 CIDR。
+	// 网关形态写入 @mynet_force_direct，优先级高于强制代理与默认智能底表。
+	CustomDirectIPs []string `json:"custom_direct_ips,omitempty"`
 	// UpstreamProxied fast|clean|balanced。空 = fast。
 	UpstreamProxied string `json:"upstream_proxied,omitempty"`
 	// UpstreamClean 仅这些域名的 DNS 走隧道/出口（clean）。
@@ -287,6 +290,7 @@ func MergeDomainRules(earlier, later *ProxyDomainRules) *ProxyDomainRules {
 	out.UpstreamClean = unionStrings(later.UpstreamClean, earlier.UpstreamClean)
 	out.ProxyIPs = unionStrings(later.ProxyIPs, earlier.ProxyIPs)
 	out.CustomIPs = unionStrings(later.CustomIPs, earlier.CustomIPs)
+	out.CustomDirectIPs = unionStrings(later.CustomDirectIPs, earlier.CustomDirectIPs)
 	if len(out.UpstreamDirect) == 0 {
 		out.UpstreamDirect = append([]string{}, earlier.UpstreamDirect...)
 	}
@@ -306,6 +310,7 @@ func cloneDomainRules(r *ProxyDomainRules) *ProxyDomainRules {
 	c.UpstreamDirect = append([]string{}, r.UpstreamDirect...)
 	c.ProxyIPs = append([]string{}, r.ProxyIPs...)
 	c.CustomIPs = append([]string{}, r.CustomIPs...)
+	c.CustomDirectIPs = append([]string{}, r.CustomDirectIPs...)
 	return &c
 }
 
@@ -514,6 +519,14 @@ func (r *ProxyDomainRules) EffectiveProxyIPs() []string {
 	all = append(all, r.ProxyIPs...)
 	all = append(all, r.CustomIPs...)
 	return NormalizeIPv4CIDRsBestEffort(all)
+}
+
+// EffectiveDirectIPs 返回规范化、去重且包含收敛后的强制直连 IPv4 前缀集合。
+func (r *ProxyDomainRules) EffectiveDirectIPs() []string {
+	if r == nil || len(r.CustomDirectIPs) == 0 {
+		return nil
+	}
+	return NormalizeIPv4CIDRsBestEffort(r.CustomDirectIPs)
 }
 
 func unionStrings(first []string, second []string) []string {
