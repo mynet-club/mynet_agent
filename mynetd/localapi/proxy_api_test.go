@@ -108,12 +108,44 @@ func TestPluginProxyPostLocalThenWriteback(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "proxy_intent.json")); err != nil {
 		t.Fatalf("状态应落盘: %v", err)
 	}
-	// GET 确认 effective
+	// 验证 POST 响应体中 effective.policy.role 保持 client 且 cloud 为空（不漂移为 both）
+	var postResp struct {
+		Data struct {
+			Effective *domain.StampedProxyPolicy `json:"effective"`
+			Local     *domain.StampedProxyPolicy `json:"local"`
+			Cloud     *domain.StampedProxyPolicy `json:"cloud"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &postResp); err != nil {
+		t.Fatalf("parse POST resp: %v", err)
+	}
+	if postResp.Data.Effective == nil || postResp.Data.Effective.Policy.Role != domain.ProxyRoleClient {
+		t.Fatalf("POST 同步成功后 effective.role 应保持 client，got %+v", postResp.Data.Effective)
+	}
+	if postResp.Data.Cloud != nil {
+		t.Fatalf("POST 同步成功后无云端许可时 cloud 应为空，got %+v", postResp.Data.Cloud)
+	}
+	// GET 确认重载后 effective 与响应一致
 	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/plugin/proxy", nil)
 	rr2 := httptest.NewRecorder()
 	s.mux.ServeHTTP(rr2, req2)
-	if !strings.Contains(rr2.Body.String(), "dirty") && !strings.Contains(rr2.Body.String(), "clean") {
+	if !strings.Contains(rr2.Body.String(), "clean") {
 		t.Fatalf("GET body=%s", rr2.Body.String())
+	}
+	var getResp struct {
+		Data struct {
+			Effective *domain.StampedProxyPolicy `json:"effective"`
+			Cloud     *domain.StampedProxyPolicy `json:"cloud"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rr2.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("parse GET resp: %v", err)
+	}
+	if getResp.Data.Effective == nil || getResp.Data.Effective.Policy.Role != domain.ProxyRoleClient {
+		t.Fatalf("GET 重载后 effective.role 应保持 client，got %+v", getResp.Data.Effective)
+	}
+	if getResp.Data.Cloud != nil {
+		t.Fatalf("GET 重载后 cloud 应为空，got %+v", getResp.Data.Cloud)
 	}
 }
 

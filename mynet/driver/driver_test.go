@@ -230,20 +230,53 @@ func TestParseGNBStatusRealFormat(t *testing.T) {
 		t.Fatal("第一个节点不该被判为本机")
 	}
 
-	relay := peers[1]
-	if !relay.LastSeen.IsZero() {
-		t.Fatalf("ping_ts_sec:0 不应产生 lastping，得到 %v", relay.LastSeen)
+	unconfirmed := peers[1]
+	if !unconfirmed.LastSeen.IsZero() {
+		t.Fatalf("ping_ts_sec:0 不应产生 lastping，得到 %v", unconfirmed.LastSeen)
 	}
-	if relay.ConnectionStatus != "relay" {
-		t.Fatalf("InDirect 应为 relay，得到 %q", relay.ConnectionStatus)
+	if unconfirmed.ConnectionStatus != "unknown" {
+		t.Fatalf("双栈 InDirect 仅表示未确认直连，应为 unknown 而非 relay，得到 %q", unconfirmed.ConnectionStatus)
 	}
-	if relay.IsOnline() {
-		t.Fatal("relay 不该算 online")
+	if unconfirmed.IsOnline() {
+		t.Fatal("unknown 不该算 online")
 	}
 
 	local := peers[2]
 	if !local.IsLocal {
 		t.Fatalf("Local node 未标记 IsLocal: %+v", local)
+	}
+}
+
+// 双栈部分直连：IPv4 Direct + IPv6 InDirect（或反向）必须保持 online/direct，
+// 零流量也不得单独判离线。
+func TestParseGNBStatusDualStackPartialDirectStaysDirect(t *testing.T) {
+	const partialFixture = `conf->conf_dir[/etc/gnb/conf]
+node_num[2]
+
+====================
+node 2000000000000001
+tun_ipv4 10.1.0.10
+in  0 (0 bytes)
+out 0 (0 bytes)
+ipv6 InDirect
+ipv4 Direct Point to Point
+
+====================
+node 2000000000000002
+tun_ipv4 10.1.0.11
+in  0 (0 bytes)
+out 0 (0 bytes)
+ipv6 Direct Point to Point
+ipv4 InDirect
+`
+	peers := parseGNBStatus(partialFixture)
+	if len(peers) != 2 {
+		t.Fatalf("peers=%d want 2", len(peers))
+	}
+	for i, p := range peers {
+		if p.ConnectionStatus != "online" || linkFromStatus(p) != "direct" {
+			t.Fatalf("peer[%d] 任一地址族 Direct 应保持 online/direct，got status=%q link=%q", i, p.ConnectionStatus, linkFromStatus(p))
+		}
 	}
 }
 

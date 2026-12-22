@@ -457,6 +457,29 @@ func TestProxySelfExemptPinsExitEndpoint(t *testing.T) {
 }
 
 // 撤销信封省略许可时，旧 Cloud 轨必须失效，Local client 保持原样。
+func TestLegacyClientRefreshKeepsExitProtection(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	seedLocalProxy(t, mustPolicy(t, "domestic", "whitelist"))
+	st, err := LoadProxyState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Cloud = &domain.StampedProxyPolicy{Policy: st.Local.Policy, Revision: 900, Source: domain.ProxySourceCloud}
+	if err := SaveProxyState(st); err != nil {
+		t.Fatal(err)
+	}
+	env := &domain.BundleEnvelope{SchemaVersion: 2, Generation: "2", Node: domain.NodeRef{ID: "1001", Interface: "gnb_tun"}, Driver: domain.DriverTypeGNB, Gnb: &domain.GnbIntent{Identity: domain.GnbIdentity{NodeID: "1001"}}}
+	for i := 0; i < 2; i++ {
+		plan, err := planFromBundle(env)
+		if err != nil || plan.Proxy == nil || !plan.Proxy.Policy.IsClientLike() || plan.Proxy.Policy.IsServerLike() {
+			t.Fatalf("refresh %d: expected client only, err=%v", i, err)
+		}
+		if !proxyExitExplicitOff(plan.Proxy.Policy, plan.LegacyProxyExit) || !proxyExitExplicitOffFromState() {
+			t.Fatalf("refresh %d: exit deny must survive apply and replay", i)
+		}
+	}
+}
+
 func TestProxyPermissionRevocationClearsCloud(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
 	env := &domain.BundleEnvelope{SchemaVersion: 2, Generation: "1", Node: domain.NodeRef{ID: "1001", Interface: "gnb_tun"}, Driver: domain.DriverTypeGNB, Network: domain.NetworkIntent{Proxy: mustPermission()}, Gnb: &domain.GnbIntent{Identity: domain.GnbIdentity{NodeID: "1001"}}}
@@ -589,5 +612,20 @@ func TestProxyIPTablesInvertedNegationPlacement(t *testing.T) {
 	}
 	if strings.Contains(text, "! -m set") {
 		t.Fatalf("禁止 ! -m set 形态（iptables-legacy 拒收）:\n%s", text)
+	}
+}
+
+func TestUnchangedRevocationRejectsOutOfOrderGrant(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	if !StampCloudIntent(mustPermission(), 1) || !StampCloudIntent(nil, 2) ||
+		!StampCloudIntent(nil, 4) || !StampCloudIntent(nil, 4) {
+		t.Fatal("expected grant and idempotent revocations to succeed")
+	}
+	if StampCloudIntent(mustPermission(), 3) {
+		t.Fatal("older grant replayed after newer revocation")
+	}
+	st, err := LoadProxyState()
+	if err != nil || st.Cloud == nil || st.Cloud.Revision != 4 || st.Cloud.Policy.Enabled {
+		t.Fatalf("expected revocation at generation 4, err=%v", err)
 	}
 }

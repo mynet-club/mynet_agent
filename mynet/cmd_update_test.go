@@ -77,6 +77,8 @@ func TestParseUpdateArgsAndOrder(t *testing.T) {
 }
 
 func TestCmdUpdateCheckAndManualRollback(t *testing.T) {
+	// 独立测试旧版非托管回滚，不读取开发机的托管安装代际。
+	t.Setenv("MYNET_INSTALL_ROOT", t.TempDir())
 	home := t.TempDir()
 	t.Setenv("MYNET_HOME", home)
 	oldVer := Version

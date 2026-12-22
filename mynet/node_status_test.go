@@ -423,3 +423,87 @@ func TestParseWindowsIfaceBytes(t *testing.T) {
 		t.Fatal("坏 JSON 不应 ok")
 	}
 }
+
+// 混合路由回归：本机 + 12 个远端对端 + 7 条子网路由（含重复项与非 /24 子网）
+// peers_total/peers_routed 只能统计去重后的 12 个远端对端，OneLine 为「对端路由就绪 12/12」，
+// 同时子网路由仍被检查并在缺失时进入 missing_routes / 触发 DEGRADED。
+func TestNodeStatusExcludesSubnetRoutesFromPeerCountsButStillChecksThem(t *testing.T) {
+	f := newFixture(t)
+	f.write("conf/mynet.conf", "NODE_ID=1000\n")
+	f.write("var/gnb/node.conf", "nodeid 1000\n")
+	f.write("var/gnb/gnb.pid", "4242\n")
+	f.write("var/bundle.json", `{"network":{
+		"addresses":["10.150.14.225/32"],
+		"routes":[
+			{"prefix":"10.150.14.225/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.201/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.201/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.202/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.203/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.204/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.205/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.206/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.207/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.208/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.209/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.210/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.211/32","dev":"gnb_tun"},
+			{"prefix":"10.150.14.212/32","dev":"gnb_tun"},
+			{"prefix":"192.168.0.0/24","dev":"gnb_tun"},
+			{"prefix":"172.16.0.0/16","dev":"gnb_tun"},
+			{"prefix":"10.50.0.0/16","dev":"gnb_tun"},
+			{"prefix":"10.60.1.0/24","dev":"gnb_tun"},
+			{"prefix":"10.60.2.128/25","dev":"gnb_tun"},
+			{"prefix":"192.168.88.0/24","dev":"gnb_tun"},
+			{"prefix":"192.168.99.0/24","dev":"gnb_tun"}
+		]
+	},"gnb":{"nodes":[
+		{"node_id":"1000","tun_address":"10.150.14.225/32"},
+		{"node_id":"1001","tun_address":"10.150.14.201/32"},
+		{"node_id":"1002","tun_address":"10.150.14.202/32"},
+		{"node_id":"1003","tun_address":"10.150.14.203/32"},
+		{"node_id":"1004","tun_address":"10.150.14.204/32"},
+		{"node_id":"1005","tun_address":"10.150.14.205/32"},
+		{"node_id":"1006","tun_address":"10.150.14.206/32"},
+		{"node_id":"1007","tun_address":"10.150.14.207/32"},
+		{"node_id":"1008","tun_address":"10.150.14.208/32"},
+		{"node_id":"1009","tun_address":"10.150.14.209/32"},
+		{"node_id":"1010","tun_address":"10.150.14.210/32"},
+		{"node_id":"1011","tun_address":"10.150.14.211/32"},
+		{"node_id":"1012","tun_address":"10.150.14.212/32"}
+	]}}`)
+	p := f.probe()
+	p.gnbPath = "/usr/bin/gnb"
+	p.pidAlive = func(int) bool { return true }
+	p.findIface = func(string) string { return "gnb_tun" }
+	p.routeExists = func(string) bool { return true }
+	st := computeNodeStatus(p)
+
+	if st.State != StateRunning || !st.RoutesOK {
+		t.Fatalf("state=%s routes_ok=%v missing=%v", st.State, st.RoutesOK, st.MissingRoutes)
+	}
+	if st.PeersTotal != 12 || st.PeersRouted != 12 {
+		t.Fatalf("peers_routed/total = %d/%d, want 12/12", st.PeersRouted, st.PeersTotal)
+	}
+	if len(st.Peers) != 13 {
+		t.Fatalf("peers rows = %d, want 13 (1 self + 12 remote peers)", len(st.Peers))
+	}
+	if !strings.Contains(st.OneLine, "对端路由就绪 12/12") || strings.Contains(st.OneLine, "在线") {
+		t.Fatalf("OneLine 应表达对端路由就绪 12/12 且不称在线，got %q", st.OneLine)
+	}
+
+	// 缺失 1 条子网路由时：peers_routed/total 仍为 12/12，但 RoutesOK=false、State=DEGRADED、MissingRoutes 含该子网
+	p.routeExists = func(dest string) bool {
+		return dest != "10.60.2.128/25" && dest != "10.60.2.128" && dest != "10.60.2.129"
+	}
+	st2 := computeNodeStatus(p)
+	if st2.State != StateDegraded || st2.RoutesOK {
+		t.Fatalf("子网路由缺失应降级: state=%s routes_ok=%v", st2.State, st2.RoutesOK)
+	}
+	if st2.PeersTotal != 12 || st2.PeersRouted != 12 {
+		t.Fatalf("子网缺失不得改变对端数: %d/%d", st2.PeersRouted, st2.PeersTotal)
+	}
+	if len(st2.MissingRoutes) != 1 || st2.MissingRoutes[0] != "10.60.2.128/25" {
+		t.Fatalf("missing_routes=%v want [10.60.2.128/25]", st2.MissingRoutes)
+	}
+}
