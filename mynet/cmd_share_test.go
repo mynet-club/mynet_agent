@@ -348,3 +348,20 @@ func TestShareMacLegacyRecord(t *testing.T) {
 		t.Fatal("invalid share listing accepted")
 	}
 }
+
+func TestShareMountFailureGuidance(t *testing.T) {
+	if netFSResult("0\n") != nil {
+		t.Fatal("failed successful mount")
+	}
+	for value, want := range map[string]string{"80": "SHARE_AUTH_DENIED", "-128": "SHARE_LOGIN_CANCELLED", "2": "SHARE_NOT_FOUND", "16": "SHARE_MOUNT_BUSY", "60": "SHARE_CONNECTION_LOST", "45": "SHARE_NETFS_FAILED"} {
+		if got := describeMountFailure(netFSResult(value)); got.code != want {
+			t.Fatal(value, got)
+		}
+	}
+	if got := describeMountFailure(errors.New("private diagnostic")); strings.Contains(got.guidance, "private") {
+		t.Fatal(got)
+	}
+	if got := describeMountFailure(context.DeadlineExceeded); got.code != "SHARE_MOUNT_TIMEOUT" {
+		t.Fatal(got)
+	}
+}

@@ -327,7 +327,8 @@ func cmdShareMount(args []string) int {
 		dir, err = mountPeerDirectory(desktop, vip, shareName, user, pass)
 	}
 	if err != nil {
-		printShareJSON(map[string]any{"mounted": false, "error_code": "SHARE_MOUNT_FAILED", "guidance": "无法挂载，请检查系统 SMB 凭据、目录占用和挂载权限"})
+		failure := describeMountFailure(err)
+		printShareJSON(map[string]any{"mounted": false, "error_code": failure.code, "guidance": failure.guidance})
 		return 1
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shareOpenTimeout)
