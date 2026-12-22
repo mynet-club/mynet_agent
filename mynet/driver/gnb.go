@@ -836,8 +836,9 @@ func (d *GNBDriver) Status() (*domain.DriverStatus, error) {
 // **peer 的边界是 `node <uuid>` 行**；`====` 只是分隔符，而头部的
 // conf_dir / node_num / wan*_port 不属于任何 peer。
 //
-// 在线判据用 `Direct Point to Point`（源码 :121-135：PONG 位置位才打这行）；
-// `InDirect` 表示走中继 → relay；`Local node` 是本机自己。
+// 直连判据用 `Direct Point to Point`（源码 gnb_ctl_dump.c:121-135：仅当对应地址族 PONG 位置位才输出）；
+// `InDirect` 仅表示该地址族尚未置位 PONG（未确认直连），不等于已确认中继，单独出现时记为 unknown；
+// `Local node` 是本机自己。
 //
 // ⚠️ 早先的实现把**每一行**都当成一个 peer（只按含不含 "PONG" 判状态），于是
 // 两个节点的输出会报出五十多个 peer —— 头部行、分隔行、每个字段行全被算进去。
@@ -885,9 +886,10 @@ func parseGNBStatus(out string) []*domain.VPNPeer {
 		case strings.HasPrefix(line, "ipv4 Direct Point to Point"):
 			markDirect(cur, "direct_ipv4")
 		case strings.HasPrefix(line, "ipv6 InDirect"), strings.HasPrefix(line, "ipv4 InDirect"):
-			// 走中继：连得上但不是直连。已被判为 online 的不要被降级。
+			// InDirect 仅表示该地址族未置位 PONG（连接未确认），不是已确认中继；
+			// 若另一地址族已判为 online（Direct），不得降级。
 			if cur.ConnectionStatus == "offline" {
-				cur.ConnectionStatus = "relay"
+				cur.ConnectionStatus = "unknown"
 			}
 		case strings.HasPrefix(line, "in "), strings.HasPrefix(line, "in  "):
 			cur.RxBytes = firstUint(afterKey(line))
@@ -1356,8 +1358,9 @@ type PeerLink struct {
 // 判据复用 parseGNBStatus（格式对齐 gnb_ctl_dump.c）：
 //   - `Local node`   → local
 //   - `Direct`       → direct
-//   - `InDirect`     → relay
-//   - 其它/无 PONG   → offline
+//   - 明确 relay 证据 → relay
+//   - `InDirect`     → unknown（该地址族未置位 PONG，连接未确认）
+//   - 其它/无状态    → offline
 func GnbPeerLinks(confDir string) map[int64]PeerLink {
 	d := NewGNBDriver(0)
 	d.ConfDir = confDir
@@ -1391,7 +1394,7 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 //
 // ⚠️ 两个坑（实测都踩过）：
 //  1. markDirect 写的是 "online" 不是 "Direct" —— 只匹配 "Direct" 会把直连判成 offline
-//  2. "InDirect" 包含子串 "Direct" —— 反序会把中继判成直连
+//  2. "InDirect" 包含子串 "Direct" 且只表示未置位 PONG（未确认直连），不得判为 direct 或 relay
 func linkFromStatus(p *domain.VPNPeer) string {
 	switch {
 	case p.IsLocal, strings.Contains(p.ConnectionStatus, "Local"):
@@ -1399,10 +1402,12 @@ func linkFromStatus(p *domain.VPNPeer) string {
 	case p.ConnectionStatus == "online",
 		strings.Contains(p.ConnectionStatus, "Direct") && !strings.Contains(p.ConnectionStatus, "InDirect"):
 		return "direct"
-	case p.ConnectionStatus == "relay",
+	case p.ConnectionStatus == "relay":
+		return "relay"
+	case p.ConnectionStatus == "unknown",
 		strings.Contains(p.ConnectionStatus, "InDirect"),
 		strings.Contains(p.ConnectionStatus, "Indirect"):
-		return "relay"
+		return "unknown"
 	default:
 		return "offline"
 	}

@@ -581,11 +581,11 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 			st.OverlayIP = kv["OVERLAY_IP"]
 		}
 	}
-	peers := loadPeerRoutes(bundlePath)
-	if st.OverlayIP == "" && len(peers) > 0 {
-		st.OverlayIP = peers[0].SelfIP
+	selfIP, peerRoutes, subnetRoutes := loadBundleRoutes(bundlePath)
+	if st.OverlayIP == "" && selfIP != "" {
+		st.OverlayIP = selfIP
 	}
-	st.PeersTotal = len(peers)
+	st.PeersTotal = len(peerRoutes)
 
 	if !st.Configured {
 		st.State = StateInstalled
@@ -656,27 +656,11 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 		Routed:  st.TunUp, // 本机行的「路由」= tun 是否在
 		Link:    "local",
 	})
-	for _, r := range peers {
+	for _, r := range peerRoutes {
 		if r.PeerIP == "" {
 			continue
 		}
-		ok := p.routeExists(r.PeerIP+"/32") || p.routeExists(r.PeerIP)
-		// 对端可能宣告**网段**（route.conf 形如 192.168.0.0/24）。只查 /32 会把
-		// 已装好的 /24 网段路由误报成缺失（实测 192.168.0.0）。
-		if !ok && strings.HasSuffix(r.PeerIP, ".0") {
-			ok = p.routeExists(r.PeerIP + "/24")
-			if !ok {
-				// darwin `route get 网段地址` 不可靠，用段内首主机探
-				if v := net.ParseIP(r.PeerIP); v != nil && v.To4() != nil {
-					b := v.To4()
-					b[3] = 1
-					ok = p.routeExists(b.String())
-				}
-			}
-		}
-		if !ok && p.localRouteExists != nil {
-			ok = p.localRouteExists(r.PeerIP)
-		}
+		ok := checkRouteInstalled(p, r)
 		if ok {
 			routed++
 		} else {
@@ -708,9 +692,20 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 		}
 		st.Peers = append(st.Peers, row)
 	}
+	// 子网路由仍需检查是否已安装并上报 missing_routes，但不计入 peers_total / peers_routed。
+	for _, r := range subnetRoutes {
+		if !checkRouteInstalled(p, r) {
+			label := r.Prefix
+			if label == "" {
+				label = r.PeerIP
+			}
+			missing = append(missing, label)
+		}
+	}
 	st.PeersRouted = routed
 	st.MissingRoutes = append([]string(nil), missing...)
-	st.RoutesOK = st.PeersTotal > 0 && routed == st.PeersTotal
+	totalRoutes := len(peerRoutes) + len(subnetRoutes)
+	st.RoutesOK = totalRoutes > 0 && len(missing) == 0
 
 	// route.conf 原文（⑤ 折叠区）—— 配置层面的「有没有」
 	if b, err := os.ReadFile(filepath.Join(gnbConf, "route.conf")); err == nil {
@@ -756,7 +751,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 		st.PrimaryAction = ActRestart
 		return st
 
-	case st.PeersTotal > 0 && !st.RoutesOK:
+	case totalRoutes > 0 && !st.RoutesOK:
 		st.State = StateDegraded
 		st.OneLine = "网络连接需要处理 · " + strconv.Itoa(len(missing)) + " 条路由未安装"
 		st.Detail = "接口和网络地址正常，但这些目标没有可用路由：" + strings.Join(missing, "、") + "。"
@@ -769,7 +764,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 
 	st.State = StateRunning
 	st.OneLine = "运行中 · " + orDash(st.TunIface) + " · " + orDash(st.OverlayIP) +
-		" · 对端 " + strconv.Itoa(st.PeersRouted) + "/" + strconv.Itoa(st.PeersTotal) + " 在线"
+		" · 对端路由就绪 " + strconv.Itoa(st.PeersRouted) + "/" + strconv.Itoa(st.PeersTotal)
 	st.Actions[ActRestart] = true
 	st.Actions[ActStop] = true
 	st.Actions[ActConfigure] = true
@@ -778,19 +773,64 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	return st
 }
 
-// peerRoute 一对「本机 IP + 对端 IP」，用于路由存在性检查与对端表。
+// statusPeerRoute 路由检查条目，区分真实远端对端主机路由与子网路由。
 type statusPeerRoute struct {
-	NodeID string
-	SelfIP string
-	PeerIP string
+	NodeID   string
+	SelfIP   string
+	PeerIP   string
+	Prefix   string
+	IsSubnet bool
 }
 
-// loadPeerRoutes 从 bundle.json 读本机地址与对端 /32 列表。
+// checkRouteInstalled 按路由类型检查 OS 路由是否已安装，不靠 .0 尾段猜测子网。
+func checkRouteInstalled(p statusProbe, r statusPeerRoute) bool {
+	if r.IsSubnet {
+		if r.Prefix != "" && p.routeExists(r.Prefix) {
+			return true
+		}
+		if r.PeerIP != "" && p.routeExists(r.PeerIP) {
+			return true
+		}
+		// darwin `route get 网段地址` 不可靠，按真实 CIDR 取段内首主机探
+		if _, ipnet, err := net.ParseCIDR(r.Prefix); err == nil {
+			if v4 := ipnet.IP.To4(); v4 != nil {
+				probeIP := append(net.IP(nil), v4...)
+				probeIP[3]++
+				if ipnet.Contains(probeIP) && p.routeExists(probeIP.String()) {
+					return true
+				}
+			}
+		}
+		if p.localRouteExists != nil {
+			if (r.Prefix != "" && p.localRouteExists(r.Prefix)) || (r.PeerIP != "" && p.localRouteExists(r.PeerIP)) {
+				return true
+			}
+		}
+		return false
+	}
+	ok := (r.Prefix != "" && p.routeExists(r.Prefix)) || p.routeExists(r.PeerIP+"/32") || p.routeExists(r.PeerIP)
+	if !ok && p.localRouteExists != nil {
+		ok = p.localRouteExists(r.PeerIP)
+	}
+	return ok
+}
+
+// isSubnetPrefix 按真实 CIDR 掩码区分网段路由（非 /32、非 /128）与主机路由。
+func isSubnetPrefix(prefix string) bool {
+	_, ipnet, err := net.ParseCIDR(strings.TrimSpace(prefix))
+	if err != nil {
+		return false
+	}
+	ones, bits := ipnet.Mask.Size()
+	return bits > 0 && ones < bits
+}
+
+// loadBundleRoutes 从 bundle.json 读本机地址、去重后的远端对端路由与子网路由。
 // 对端的 node_id 来自 gnb.nodes（tun_address 与 routes.prefix 对得上时）。
-func loadPeerRoutes(bundlePath string) []statusPeerRoute {
+func loadBundleRoutes(bundlePath string) (self string, peers []statusPeerRoute, subnets []statusPeerRoute) {
 	b, err := os.ReadFile(bundlePath)
 	if err != nil {
-		return nil
+		return "", nil, nil
 	}
 	var env struct {
 		Network struct {
@@ -808,9 +848,8 @@ func loadPeerRoutes(bundlePath string) []statusPeerRoute {
 		} `json:"gnb"`
 	}
 	if err := json.Unmarshal(b, &env); err != nil {
-		return nil
+		return "", nil, nil
 	}
-	self := ""
 	if len(env.Network.Addresses) > 0 {
 		self = strings.Split(env.Network.Addresses[0], "/")[0]
 	}
@@ -822,19 +861,44 @@ func loadPeerRoutes(bundlePath string) []statusPeerRoute {
 			idOf[ip] = n.NodeID
 		}
 	}
-	var out []statusPeerRoute
+	seenPeers := map[string]bool{}
+	seenSubnets := map[string]bool{}
 	for _, r := range env.Network.Routes {
-		ip := strings.Split(r.Prefix, "/")[0]
+		prefix := strings.TrimSpace(r.Prefix)
+		ip := strings.Split(prefix, "/")[0]
 		if ip == "" || ip == self {
 			continue
 		}
-		out = append(out, statusPeerRoute{NodeID: idOf[ip], SelfIP: self, PeerIP: ip})
+		if isSubnetPrefix(prefix) {
+			if seenSubnets[prefix] {
+				continue
+			}
+			seenSubnets[prefix] = true
+			subnets = append(subnets, statusPeerRoute{
+				SelfIP:   self,
+				PeerIP:   ip,
+				Prefix:   prefix,
+				IsSubnet: true,
+			})
+			continue
+		}
+		nodeID := idOf[ip]
+		peerKey := ip
+		if nodeID != "" {
+			peerKey = "id:" + nodeID
+		}
+		if seenPeers[peerKey] {
+			continue
+		}
+		seenPeers[peerKey] = true
+		peers = append(peers, statusPeerRoute{
+			NodeID: nodeID,
+			SelfIP: self,
+			PeerIP: ip,
+			Prefix: prefix,
+		})
 	}
-	// 至少把本机地址带回去，供 OverlayIP 用
-	if len(out) == 0 && self != "" {
-		out = append(out, statusPeerRoute{SelfIP: self})
-	}
-	return out
+	return self, peers, subnets
 }
 
 func readGnbPID(path string) int {

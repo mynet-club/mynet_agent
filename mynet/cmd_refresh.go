@@ -256,6 +256,8 @@ func planFromBundle(env *domain.BundleEnvelope) (ApplyPlan, error) {
 	// intent 无任何记录时才回落 bundle 原许可（升级路径兼容）。
 	plan.ProxyExitDevice = dev
 	if previous, err := LoadProxyState(); err == nil && previous != nil {
+		// 历史记录决定是否保留出口清理和拒绝保护，不代表拥有出口许可。
+		// 旧 client 副本也可能已生成保护表，首次刷新不能将其删除。
 		plan.LegacyProxyExit = previous.Cloud != nil
 	}
 	// generation 是 `rev-{YmdHis}-{nodeId}-{seq}`，必须映射成单调 revision，

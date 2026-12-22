@@ -165,7 +165,7 @@ func SetProxyCustomAllowlist(customProxied, customDirect, customIPs []string) er
 // D1 收窄后 wire 的 network.proxy 只带许可（enabled + acl），客户端策略归 Local 轨；
 // Cloud 轨只存许可投影，不再与 Local 抢胜负（Effective() 按职责合成）。
 //
-// 防重复 stamp：Cloud 轨内容与本次下发一致 → 跳过，避免每次 sync 都写盘。
+// 防重复 stamp：Cloud 轨内容一致且没有更新的代际 → 跳过，避免每次 sync 都写盘。
 // 校验失败仅告警，返回 false，调用方回落 bundle 原许可。
 func StampCloudIntent(perm *domain.ProxyPermission, revision int64) bool {
 	st, err := LoadProxyState()
@@ -181,8 +181,9 @@ func StampCloudIntent(perm *domain.ProxyPermission, revision int64) bool {
 		// 完整信封省略许可即撤销。保留停用记录供 apply 清理，Local 轨不动。
 		pol = domain.ProxyPolicy{Enabled: false, Role: domain.ProxyRoleServer}
 	}
-	if st.Cloud != nil && reflect.DeepEqual(st.Cloud.Policy, pol) {
-		return true // 内容未变：不动 revision
+	// 即使许可内容不变也要记住更新的代际，防止后到的旧授权覆盖撤销状态。
+	if st.Cloud != nil && (revision <= 0 || revision == st.Cloud.Revision) && reflect.DeepEqual(st.Cloud.Policy, pol) {
+		return true
 	}
 	if err := st.ApplyCloud(pol, revision, time.Now()); err != nil {
 		// 旧 generation 重放 / 校验失败：保留现有 Cloud 轨，回落 bundle 原许可。

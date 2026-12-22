@@ -31,6 +31,7 @@ func kbTestManifest() *tipskb.Manifest {
 // 形状：命中缓存时端点回合法 tips-kb.json 形状 + application/json；非 GET 405。
 func TestTipsKBHandlerServesCachedManifest(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
+	t.Setenv("MYNET_PREFIX", t.TempDir())
 	dir := utils.LocalConfDir()
 	want := kbTestManifest()
 	if err := tipskb.Save(dir, want); err != nil {
@@ -66,6 +67,7 @@ func TestTipsKBHandlerServesCachedManifest(t *testing.T) {
 // ⑥ 无任何缓存 + 拉取失败：回空 chunks 的合法 manifest（preferred），不回错。
 func TestTipsKBHandlerEmptyManifestWithoutCache(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
+	t.Setenv("MYNET_PREFIX", t.TempDir())
 	ctl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "offline", http.StatusServiceUnavailable)
 	}))
@@ -98,6 +100,7 @@ func TestTipsKBHandlerEmptyManifestWithoutCache(t *testing.T) {
 // 无 sidecar，校验和走响应头 X-KB-Checksum（§3.4 ① 的另一来源）。
 func TestTipsKBHandlerPullsOnCacheMiss(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
+	t.Setenv("MYNET_PREFIX", t.TempDir())
 	payload, err := json.Marshal(kbTestManifest())
 	if err != nil {
 		t.Fatal(err)

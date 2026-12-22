@@ -843,7 +843,8 @@ func TestGnbParseStatusFromRealCtlOutput(t *testing.T) {
 
 // 链路态映射两个坑一起钉住：
 //  1. markDirect 写的是 "online"，不是 "Direct" —— 只匹配 "Direct" 会把直连判成 offline
-//  2. "InDirect" 包含子串 "Direct" —— 反序会把中继判成直连
+//  2. "InDirect" 包含子串 "Direct" 且只表示未置位 PONG（连接未确认），应映射为 unknown 而非 direct/relay；
+//     仅当存在明确 relay 证据时才映射为 relay。
 func TestGnbPeerLinkMapping(t *testing.T) {
 	cases := []struct {
 		status string
@@ -852,8 +853,10 @@ func TestGnbPeerLinkMapping(t *testing.T) {
 	}{
 		{"online", false, "direct"},
 		{"relay", false, "relay"},
+		{"unknown", false, "unknown"},
 		{"offline", false, "offline"},
-		{"InDirect", false, "relay"},
+		{"InDirect", false, "unknown"},
+		{"Indirect", false, "unknown"},
 		{"Direct Point to Point", false, "direct"},
 		{"Local node", true, "local"},
 	}

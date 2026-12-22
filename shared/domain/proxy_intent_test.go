@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -90,7 +91,7 @@ func TestEffectiveCloudPermissionOnlyIsServer(t *testing.T) {
 	}
 }
 
-func TestWritebackOKClearsDirtyAndAligns(t *testing.T) {
+func TestWritebackOKClearsDirtyAndAlignsWithoutDriftingRole(t *testing.T) {
 	now := time.Now()
 	s := &ProxyIntentState{}
 	if err := s.ApplyLocal(mustOKPolicy(), now); err != nil {
@@ -106,13 +107,144 @@ func TestWritebackOKClearsDirtyAndAligns(t *testing.T) {
 	if s.Status.LastError != "" {
 		t.Fatal("成功应清 LastError")
 	}
-	if s.Cloud == nil || s.Cloud.Revision != 10 || s.Local.Revision != 10 {
-		t.Fatalf("revision 应对齐 10: local=%d cloud=%d", s.Local.Revision, s.Cloud.Revision)
+	if s.Local == nil || s.Local.Revision != 10 {
+		t.Fatalf("Local.Revision 应对齐 10: %+v", s.Local)
 	}
-	// 对齐后 effective 仍是本地那份意图（内容），来源因云优先变成 cloud——内容一致即可
+	if s.Cloud != nil {
+		t.Fatalf("无云端出口许可时，回写成功不得新建 Cloud 轨: %+v", s.Cloud)
+	}
 	eff := s.Effective()
-	if eff == nil {
-		t.Fatal("应有 effective")
+	if eff == nil || eff.Policy.Role != ProxyRoleClient {
+		t.Fatalf("回写成功后角色应保持 client，不得漂移为 both: %+v", eff)
+	}
+	// 序列化再重载后仍保持 client
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloaded ProxyIntentState
+	if err := json.Unmarshal(raw, &reloaded); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Cloud != nil {
+		t.Fatalf("重载后 Cloud 仍应为空: %+v", reloaded.Cloud)
+	}
+	if reff := reloaded.Effective(); reff == nil || reff.Policy.Role != ProxyRoleClient || reff.Revision != 10 {
+		t.Fatalf("重载后 effective 应保持 client@rev10: %+v", reff)
+	}
+}
+
+func TestLegacyDualClientCloudCopyDoesNotGrantExitOrBlockCloudPush(t *testing.T) {
+	now := time.Now()
+	legacy := &ProxyIntentState{
+		Local: &StampedProxyPolicy{
+			Source:    ProxySourceLocal,
+			Revision:  50,
+			UpdatedAt: now,
+			Policy:    mustOKPolicy(),
+		},
+		Cloud: &StampedProxyPolicy{
+			Source:    ProxySourceCloud,
+			Revision:  50,
+			UpdatedAt: now,
+			Policy:    mustOKPolicy(), // 旧版 MarkWritebackOK 写入的 client 副本
+		},
+	}
+	if legacy.HasCloudExitRecord() {
+		t.Fatal("旧版 client 副本不应视作云端出口许可记录")
+	}
+	eff := legacy.Effective()
+	if eff == nil || eff.Policy.Role != ProxyRoleClient {
+		t.Fatalf("双 client 历史状态不得授予出口能力，got %+v", eff)
+	}
+	// 后续真实云端 server 许可即使 revision 更小（如 rev 5）也不得被旧 client 副本阻挡
+	realPerm := ProxyPolicy{
+		Enabled: true,
+		Role:    ProxyRoleServer,
+		ACL:     &ProxyACL{Mode: ProxyACLAllowlist, AllowedNodeIDs: []string{"9002"}},
+	}
+	if err := legacy.ApplyCloud(realPerm, 5, now.Add(time.Second)); err != nil {
+		t.Fatalf("旧 client 副本不得阻挡真实云端许可推送: %v", err)
+	}
+	if !legacy.HasCloudExitRecord() {
+		t.Fatal("真实云端许可写入后应标记 HasCloudExitRecord")
+	}
+	eff2 := legacy.Effective()
+	if eff2 == nil || eff2.Policy.Role != ProxyRoleBoth || eff2.Policy.ACL == nil {
+		t.Fatalf("真实云端许可合入后应为 both 且含 ACL: %+v", eff2)
+	}
+}
+
+func TestWritebackOKPreservesExistingCloudServerPermissionAndACL(t *testing.T) {
+	now := time.Now()
+	s := &ProxyIntentState{}
+	perm := ProxyPolicy{
+		Enabled: true,
+		Role:    ProxyRoleServer,
+		ACL:     &ProxyACL{Mode: ProxyACLAllowlist, AllowedNodeIDs: []string{"9001"}},
+	}
+	if err := s.ApplyCloud(perm, 20, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyLocal(mustOKPolicy(), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	s.MarkWritebackOK(25, now.Add(2*time.Second))
+	if s.Cloud == nil || s.Cloud.Revision != 20 || s.Cloud.Policy.Role != ProxyRoleServer || s.Cloud.Policy.ACL == nil {
+		t.Fatalf("本地回写不得覆盖或推进已有云端 server 许可: %+v", s.Cloud)
+	}
+	if s.Local.Revision != 25 {
+		t.Fatalf("Local.Revision 应对齐 25，got %d", s.Local.Revision)
+	}
+	eff := s.Effective()
+	if eff == nil || eff.Policy.Role != ProxyRoleBoth || eff.Policy.ACL == nil {
+		t.Fatalf("有效策略应保持 both 且保留 ACL: %+v", eff)
+	}
+}
+
+func TestWritebackOKDoesNotReviveRevokedCloudPermission(t *testing.T) {
+	now := time.Now()
+	s := &ProxyIntentState{}
+	revoked := ProxyPolicy{Enabled: false, Role: ProxyRoleServer}
+	if err := s.ApplyCloud(revoked, 30, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyLocal(mustOKPolicy(), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	s.MarkWritebackOK(35, now.Add(2*time.Second))
+	if s.Cloud == nil || s.Cloud.Policy.Enabled || s.Cloud.Policy.Role != ProxyRoleServer || s.Cloud.Revision != 30 {
+		t.Fatalf("本地回写不得复活已撤销的云端出口许可: %+v", s.Cloud)
+	}
+	if !s.HasCloudExitRecord() {
+		t.Fatal("已撤销的云端出口许可记录应保留以维持拒绝保护")
+	}
+	eff := s.Effective()
+	if eff == nil || eff.Policy.Role != ProxyRoleClient {
+		t.Fatalf("撤销后本地 client 生效角色应为 client，got %+v", eff)
+	}
+	// 撤销记录仍受单调门禁保护，拒绝旧 generation 重放
+	if err := s.ApplyCloud(ProxyPolicy{Enabled: true, Role: ProxyRoleServer}, 25, now.Add(3*time.Second)); err == nil {
+		t.Fatal("已撤销记录应继续拒绝旧 generation 重放")
+	}
+}
+
+func TestWritebackFailThenRetrySucceedsWithoutDriftingRole(t *testing.T) {
+	now := time.Now()
+	s := &ProxyIntentState{}
+	if err := s.ApplyLocal(mustOKPolicy(), now); err != nil {
+		t.Fatal(err)
+	}
+	s.MarkWritebackFail(errors.New("timeout"), now.Add(time.Second))
+	if !s.Status.Dirty || s.Status.LastError != "timeout" {
+		t.Fatalf("失败后应保持 dirty: %+v", s.Status)
+	}
+	s.MarkWritebackOK(12, now.Add(2*time.Second))
+	if s.Status.Dirty || s.Status.LastError != "" || s.Local.Revision != 12 || s.Cloud != nil {
+		t.Fatalf("重试成功后应清空 dirty 并保持 Cloud 为空: status=%+v local=%+v cloud=%+v", s.Status, s.Local, s.Cloud)
+	}
+	if eff := s.Effective(); eff == nil || eff.Policy.Role != ProxyRoleClient {
+		t.Fatalf("重试成功后角色应保持 client: %+v", eff)
 	}
 }
 

@@ -58,6 +58,19 @@ type ProxyIntentState struct {
 	Desktop *DesktopAccelerationConfig `json:"desktop_acceleration,omitempty"`
 }
 
+// isLegacyClientCloudCopy 判断 Cloud 轨是否为旧版 MarkWritebackOK 写入的纯 client 副本。
+// D1 收窄后 Cloud 轨只承载云端出口许可（server/both），显式 role=client 的历史副本
+// 不得授予出口能力，也不得用虚高 revision 阻挡后续真实云端出口许可。
+func isLegacyClientCloudCopy(c *StampedProxyPolicy) bool {
+	return c != nil && c.Policy.Role == ProxyRoleClient
+}
+
+// HasCloudExitRecord 返回 Cloud 轨是否存在真实云端出口许可记录（含已撤销的 server/both 记录），
+// 排除旧版 MarkWritebackOK 遗留的纯 client 副本。
+func (s *ProxyIntentState) HasCloudExitRecord() bool {
+	return s != nil && s.Cloud != nil && !isLegacyClientCloudCopy(s.Cloud)
+}
+
 // Effective 合成唯一生效策略：client 侧取 Local 轨，server 侧（出口许可）取 Cloud 轨。
 // 两轨都空 / 合成后未启用 → nil（执行器据此清理）。
 //
@@ -78,8 +91,8 @@ func (s *ProxyIntentState) Effective() *StampedProxyPolicy {
 	case c != nil:
 		base = *c
 	}
-	// server 侧：合入云端出口许可（enabled + acl）
-	if c != nil && c.Policy.Enabled {
+	// server 侧：仅当 Cloud 轨是真实出口许可（非旧版 client 副本）且启用时，合入出口能力与 ACL
+	if s.HasCloudExitRecord() && c.Policy.Enabled {
 		base.Policy.Enabled = true
 		base.Policy.ACL = c.Policy.ACL
 		// client 侧是否同时开，决定角色是 both 还是纯 server
@@ -186,7 +199,8 @@ func (s *ProxyIntentState) ApplyCloud(p ProxyPolicy, knownRevision int64, now ti
 	if err := p.Validate(); err != nil {
 		return err
 	}
-	if knownRevision > 0 && s.Cloud != nil {
+	// 旧版 MarkWritebackOK 留下的纯 client 副本不是云端出口许可，不得用其 revision 阻挡后续真实许可。
+	if knownRevision > 0 && s.Cloud != nil && !isLegacyClientCloudCopy(s.Cloud) {
 		if knownRevision < s.Cloud.Revision {
 			return fmt.Errorf("stale cloud revision %d < current %d，拒绝旧 generation 重放",
 				knownRevision, s.Cloud.Revision)
@@ -217,20 +231,14 @@ func (s *ProxyIntentState) ApplyCloud(p ProxyPolicy, knownRevision int64, now ti
 	return nil
 }
 
-// MarkWritebackOK 回写成功：清 Dirty，对齐本地 revision 到云端。
+// MarkWritebackOK 回写成功：清 Dirty 并按契约对齐 Local.Revision。
+// 不新建、覆盖、复活或推进独立 Cloud 出口许可轨，防止本地 client 保存漂移为 both。
 func (s *ProxyIntentState) MarkWritebackOK(cloudRevision int64, now time.Time) {
 	s.Status.Dirty = false
 	s.Status.LastError = ""
 	s.Status.LastAttempt = now.UTC()
 	s.Status.PendingRevision = 0
 	if s.Local != nil && cloudRevision > 0 {
-		// 回写成功后云端持有同一意图，revision 对齐避免下次误判「本地更新」
-		s.Cloud = &StampedProxyPolicy{
-			Source:    ProxySourceCloud,
-			Revision:  cloudRevision,
-			UpdatedAt: now.UTC(),
-			Policy:    s.Local.Policy,
-		}
 		s.Local.Revision = cloudRevision
 	}
 }
