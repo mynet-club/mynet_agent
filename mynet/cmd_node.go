@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -408,6 +409,7 @@ func nodeClaimWithToken(args []string) int {
 	c := newBackClient("")
 	body := map[string]any{
 		"claim_token": token,
+		"machine_id":  creds.MachineID(),
 		"public_key":  pub,
 		"algorithm":   algo,
 	}
