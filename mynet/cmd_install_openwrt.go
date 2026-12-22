@@ -176,10 +176,17 @@ func installOpenWrt(prefix, home, gateways, gnbBin string, enable, dry bool) int
 			filepath.Join(home, "driver", "gnb", "bin", "gnb"))
 	}
 
-	fmt.Println("\n下一步（节点身份，install 不代劳）：")
-	fmt.Printf("  1) %s setup --local --node-id <ID>   # 或 --online\n", mynetBin)
-	fmt.Println("  2) 同步配置（bundle / LuCI / mynet refresh-config）")
-	fmt.Println("  3) /etc/init.d/mynet start            # procd 拉起 gnb + 装路由")
+	fmt.Println("\n✓ MyNet OpenWrt 安装完成")
+	fmt.Printf("  版本: %s\n", Version)
+	fmt.Printf("  程序: %s\n", mynetBin)
+	fmt.Printf("  配置: %s\n", home)
+	lanIP := openwrtLanIP()
+	if lanIP != "" {
+		fmt.Printf("  LuCI: http://%s/cgi-bin/luci/admin/services/mynet\n", lanIP)
+	}
+	// 后续配置走浏览器：LuCI 的 MyNet 设置向导（登录 → 绑定已有节点 / 创建新节点 → 一键连接）。
+	printOpenWrtBrowserGuide(os.Stdout, lanIP)
+	fmt.Println("  服务状态: /etc/init.d/mynetd status")
 	return 0
 }
 

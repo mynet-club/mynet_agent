@@ -377,3 +377,22 @@ func TestResolveGNBCtlBinaryPrefersPrefixBin(t *testing.T) {
 		t.Fatalf("gnb_ctl 解析 = %s，want %s（<prefix>/bin 必须先于 PATH）", got, want)
 	}
 }
+
+func TestMobileNodeConfTraffic(t *testing.T) {
+	g := &domain.GnbIntent{
+		Identity:   domain.GnbIdentity{NodeID: "1001"},
+		Forwarding: &domain.GnbForwarding{Direct: true, Standard: true, Unified: "auto"},
+	}
+	for _, platform := range []string{"ios", "android"} {
+		conf := renderGNBNodeConf(g, platform)
+		for _, line := range []string{"node-detect-worker off", "direct-forwarding on", "standard-forwarding off", "unified-forwarding off", "keepalive 25"} {
+			if !strings.Contains(conf, "\n"+line+"\n") {
+				t.Fatalf("%s missing %q in %s", platform, line, conf)
+			}
+		}
+	}
+	desktop := renderGNBNodeConf(g, "linux")
+	if strings.Contains(desktop, "node-detect-worker off") || !strings.Contains(desktop, "standard-forwarding on") || !strings.Contains(desktop, "unified-forwarding auto") {
+		t.Fatal(desktop)
+	}
+}

@@ -94,7 +94,7 @@ func setRuntimeMode(mode string) error {
 				return err
 			}
 		} else {
-			for _, p := range []string{FirewallProxyNftPath(utils.GetMyNetHome()), FirewallProxySetNftPath(utils.GetMyNetHome())} {
+			for _, p := range []string{FirewallProxyNftPath(utils.GetMyNetHome()), FirewallProxySetNftPath(utils.GetMyNetHome()), FirewallProxyForceSetNftPath(utils.GetMyNetHome())} {
 				if _, err := os.Stat(p); err == nil {
 					return readErr
 				}
@@ -143,7 +143,7 @@ func removeGatewayProxyArtifacts(snap *shared.SystemSnapshot) error {
 			}
 		}
 	}
-	for _, p := range []string{FirewallProxyNftPath(home), FirewallProxySetNftPath(home)} {
+	for _, p := range []string{FirewallProxyNftPath(home), FirewallProxySetNftPath(home), FirewallProxyForceSetNftPath(home)} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}

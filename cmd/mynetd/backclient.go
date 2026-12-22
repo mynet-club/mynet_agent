@@ -475,3 +475,22 @@ func (c *backClient) reportShareStatus(ctx context.Context, running, allowFriend
 	}
 	return nil
 }
+
+// Automatic recovery requires a positive answer, including after a key rotation.
+func (c *backClient) bindingMatches(ctx context.Context, machineID string) bool {
+	if machineID == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"check_binding": true, "machine_id": machineID})
+	code, raw, err := c.do(ctx, http.MethodPatch, "/api/v1/node/deviceinfo", body)
+	return err == nil && bindingConfirmed(code, raw)
+}
+
+func bindingConfirmed(code int, raw []byte) bool {
+	var reply struct {
+		Matches bool `json:"binding_matches"`
+	}
+	return code == http.StatusOK && json.Unmarshal(raw, &reply) == nil && reply.Matches
+}

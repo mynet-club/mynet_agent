@@ -422,12 +422,13 @@ func runAgent(ctx context.Context) {
 
 	// 启动拉取 bundle 的完成信号，给 `-once` 与启动隧道恢复协调顺序用。
 	var bundlePullDone chan struct{}
+	bindingReady := make(chan struct{})
 
 	// WS → gateway（C-3 只带 X-Node-Id）。
 	// U3：回退链 env → conf/gateways.json → agent.json；都没有则**指因跳过**，不静默。
 	if gateways, gwSrc, gwErr := utils.RequireGateways(); gwErr == nil {
 		logger.Info("网关已解析", "source", gwSrc, "gateways", gateways)
-		nodeID := os.Getenv("MYNET_NODE_ID")
+		overrideID := os.Getenv("MYNET_NODE_ID")
 
 		// tryNodeFace —— 节点面装配 + transport 启动。mynetd 可能**先于
 		// mynet node claim** 启动（服务开机自启 vs 之后装机）：一次性放弃会让
@@ -437,6 +438,7 @@ func runAgent(ctx context.Context) {
 		// 拉取待执行命令也要签名。读不到 keys/ 时**明确告警**而不是静默降级——
 		// 否则症状是「命令下发了但节点毫无反应」，比直接报错难查得多。
 		tryNodeFace := func() bool {
+			nodeID := overrideID
 			var (
 				onResult func(context.Context, commands.Result) ([]byte, error)
 				pull     func(context.Context) ([]pendingCommand, error)
@@ -449,16 +451,19 @@ func runAgent(ctx context.Context) {
 					return false // 无 NodeID 起不了 transport —— 交给外层重试
 				}
 			} else {
-				if nodeID == "" {
-					nodeID = id.nodeID
-				}
+				nodeID = id.nodeID
 				onResult = func(_ context.Context, res commands.Result) ([]byte, error) {
 					return id.encodeResult(res)
 				}
 				// 节点面 HTTP 走 gateway 的 /v1/relay（后端对节点不可达），支持多网关故障切换、时钟校准与密钥热重载
 				if c, err := newBackClientMulti(gateways, id); err != nil {
 					logger.Warn("节点面 HTTP 客户端不可用", "err", err)
+					return false
 				} else {
+					if !c.bindingMatches(ctx, creds.MachineID()) {
+						logger.Warn("未确认本机配置绑定，暂停自动连接，等待重试")
+						return false
+					}
 					bc = c
 					bc.setIdentityReloader(
 						func() (*nodeIdentity, error) { return loadNodeIdentity("") },
@@ -562,8 +567,9 @@ func runAgent(ctx context.Context) {
 				// 在那之前跑任何 refresh-* 都是「读 bundle 失败: no such file」。
 				// 放 goroutine：拉取失败不该拖住 daemon 启动（后端暂时不可达是常态）。
 				bundlePullDone = make(chan struct{})
+				done := bundlePullDone
 				go func() {
-					defer close(bundlePullDone)
+					defer close(done)
 					ctx, cancel := context.WithTimeout(context.Background(), bundleSyncTimeout)
 					defer cancel()
 					status, err := store.Sync(ctx, client.fetchBundle)
@@ -614,6 +620,9 @@ func runAgent(ctx context.Context) {
 			gwCli = cli
 			gwCliMu.Unlock()
 			cli.SetDialer(transport.WebSocketDialer)
+			if bc != nil {
+				close(bindingReady)
+			}
 			go func() { _ = cli.Run(ctx) }()
 			return true
 		}
@@ -689,6 +698,11 @@ func runAgent(ctx context.Context) {
 	// 随 mynetd 恢复隧道：按启停意图（shared/tunnelstate）+ agent.json 开关。
 	// 判活（已在跑）问执行器 `mynet service status` 退出码，mynetd 不做 pid/kill -0（B2）。
 	go func() {
+		select {
+		case <-bindingReady:
+		case <-ctx.Done():
+			return
+		}
 		// 先等启动 bundle 拉取完成（上限 10s），避免与启动 runBundleLifecycle 撞车。
 		if bundlePullDone != nil {
 			select {

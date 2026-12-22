@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -80,6 +81,12 @@ func TestWizardBindMachineAndAutoCreate(t *testing.T) {
 	var calls []string
 	s := setupWizardMachineTestServer(t, func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
 		calls = append(calls, method+" "+path)
+		if strings.HasSuffix(path, "/auto-create") {
+			var payload map[string]any
+			if json.Unmarshal(body, &payload) != nil || payload["device_os"] != runtime.GOOS {
+				t.Fatal("auto-create must include the daemon OS")
+			}
+		}
 		if strings.HasSuffix(path, "/bind-machine") {
 			return []byte(`{"success":true,"data":{"migrated":true,"node":{"node_id":6033913161170581}}}`), 200, nil
 		}

@@ -431,8 +431,19 @@ func warnGnbMissing(gnbBin, tail string) {
 	}
 }
 
-// printInstallNextSteps 打印安装后的节点身份引导（全平台同一口径）。
+// printInstallNextSteps 打印安装后的下一步。
+//
+// Linux（通用）安装完成后在终端直接跑 `mynet onboard`：输入 email / password 登录，
+// 再选择已有节点或创建新节点，向导把 setup/keys/pull/apply/start 一条龙跑完。
+// 节点身份仍不归 install 代劳（install 不读账号、不发节点密钥）。
 func printInstallNextSteps(binDir string, darwin bool) {
+	if !darwin {
+		fmt.Println("\n下一步：运行终端向导完成登录与接入")
+		fmt.Printf("  sudo %s onboard\n", filepath.Join(binDir, "mynet"))
+		fmt.Println("  向导会提示输入 email / password 登录，再选择已有节点或创建新节点。")
+		fmt.Println("  非交互脚本：mynet auth login --email … --password-stdin，再 mynet node claim <id>")
+		return
+	}
 	fmt.Println("\n下一步（节点身份，install 不代劳）：")
 	fmt.Printf("  1) sudo %s auth login --email … --password-stdin\n", filepath.Join(binDir, "mynet"))
 	fmt.Printf("  2) sudo %s setup --online --tenant T --node-id ID   # 不生成密钥\n", filepath.Join(binDir, "mynet"))
@@ -440,9 +451,7 @@ func printInstallNextSteps(binDir string, darwin bool) {
 	fmt.Println("  3) mynet config keys sync && mynet config pull")
 	fmt.Println("  4) mynet apply --active --auto && mynet service start gnb")
 	fmt.Println("  （detector 已在 install 时跑过；system.json 就绪）")
-	if darwin {
-		fmt.Printf("  图形化路径：菜单栏托盘 → 打开控制台；未自动弹出时浏览器访问 http://%s/gui/\n", DefaultLocalAPI)
-	}
+	fmt.Printf("  图形化路径：菜单栏托盘 → 打开控制台；未自动弹出时浏览器访问 http://%s/gui/\n", DefaultLocalAPI)
 }
 
 // removeOwnBinaries 删自身程序文件（--keep-bin 时保留）。包文件归包管理器，

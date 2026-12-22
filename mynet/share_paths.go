@@ -75,7 +75,7 @@ func mountPeerDirectory(u shareDesktopUser, vip, name, login, pass string) (stri
 	if err := shareEnsureDirFn(root, u); err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 48*time.Second)
 	defer cancel()
 	if runtime.GOOS == "windows" {
 		// Map the SMB session first. Windows exposes a mapped UNC through a directory link.
@@ -114,38 +114,40 @@ func mountPeerDirectory(u shareDesktopUser, vip, name, login, pass string) (stri
 	} else if matched {
 		return dir, nil
 	} else if occupied {
-		return "", errors.New("该目录已有其他挂载")
+		return "", &mountFailure{"SHARE_MOUNT_BUSY", "该 IP 的目录已有其他挂载，请先推出。"}
 	}
 	if err := shareEnsureDirFn(dir, u); err != nil {
 		return "", err
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		return "", errors.New("挂载目录非空或不可访问")
+		return "", &mountFailure{"SHARE_DIRECTORY_BUSY", "本机 MyNet/" + vip + " 非空或不可访问，请先移走本地文件。"}
 	}
-	var cmd *exec.Cmd
+	if err := checkSMBPort(ctx, vip); err != nil {
+		return "", err
+	}
 	if runtime.GOOS == "darwin" {
-		if pass != "" {
-			return "", errors.New("请使用系统保存的 SMB 凭据")
-		}
-		args := []string{"-N", "-o", "nosuid,nodev,noexec", strings.TrimPrefix(buildSMBURL(vip, name, login, ""), "smb:"), dir}
-		if os.Geteuid() == 0 {
-			cmd = exec.CommandContext(ctx, "/usr/bin/sudo", append([]string{"-n", "-H", "-u", u.Username, "--", "/sbin/mount_smbfs"}, args...)...)
-		} else {
-			cmd = exec.CommandContext(ctx, "/sbin/mount_smbfs", args...)
+		if err := macMount(ctx, u, vip, name, dir); err != nil {
+			return "", err
 		}
 	} else {
 		opts := "nosuid,nodev,noexec,guest"
 		if login != "" {
 			opts = "nosuid,nodev,noexec,username=" + login
 		}
-		cmd = exec.CommandContext(ctx, "mount", "-t", "cifs", "//"+vip+"/"+name, dir, "-o", opts)
+		cmd := exec.CommandContext(ctx, "mount", "-t", "cifs", "//"+vip+"/"+name, dir, "-o", opts)
 		cmd.Env = append(os.Environ(), "PASSWD="+pass)
-	}
-	if err := cmd.Run(); err != nil {
-		return "", err
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if strings.Contains(strings.ToLower(string(out)), "permission denied") {
+				return "", netFSResult("13")
+			}
+			return "", err
+		}
 	}
 	if matched, _, err := status(); err != nil || !matched {
-		return "", errors.New("未确认 SMB 挂载点")
+		return "", &mountFailure{"SHARE_MOUNT_UNVERIFIED", "系统未在 MyNet/" + vip + " 确认目标共享，请检查已有挂载。"}
 	}
 	return dir, nil
 }
