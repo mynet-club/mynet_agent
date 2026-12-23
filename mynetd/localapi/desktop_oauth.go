@@ -4,49 +4,93 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
-
-	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-const desktopPrefix = "/api/v1/auth/desktop/"
+const desktopPrefix = "/api/v1/auth/desktop/loopback/"
 
 type desktopLogin struct {
 	tenant, gateway, ticket, proof string
 	expires                        time.Time
+	provider, state, handle        string
+	callback                       chan string
+	done                           context.Context
+	stop                           context.CancelFunc
+	received, waiting              atomic.Bool
 }
 
 var desktopNonce = regexp.MustCompile("^[a-f0-9]{64}$")
-var desktopDigits = regexp.MustCompile("^[0-9]{6}$")
 
-// Authorization is a browser navigation, never an alternative API transport.
-// Only the official API sibling of the product gateway can host that page.
-func trustedDesktopURL(raw, ticket string) bool {
-	gw, err := url.Parse(utils.DefaultGateway)
-	if err != nil || !strings.HasPrefix(gw.Hostname(), "gw.") {
-		return false
+const loopback = "127.0.0.1:8096"
+
+func providerState(raw, provider string) string {
+	target := map[string]string{"google": "https://accounts.google.com/o/oauth2/v2/auth", "github": "https://github.com/login/oauth/authorize"}[provider]
+	if target == "" || !strings.HasPrefix(raw, target+"?") || strings.Contains(raw, "#") {
+		return ""
 	}
-	host := "api." + strings.TrimPrefix(gw.Hostname(), "gw.")
-	return desktopNonce.MatchString(ticket) && raw == "https://"+host+desktopPrefix+"authorize/"+ticket
+	q, err := url.ParseQuery(strings.TrimPrefix(raw, target+"?"))
+	if err != nil || !desktopNonce.MatchString(q.Get("state")) || q.Get("redirect_uri") != "http://"+loopback+"/oauth/"+provider+"/callback" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || q.Get("client_id") == "" {
+		return ""
+	}
+	for _, values := range q {
+		if len(values) != 1 {
+			return ""
+		}
+	}
+	return q.Get("state")
+}
+
+// No browser cookies or GUI credentials are needed on the cross-site redirect.
+// Only an active local request can exchange the code and persist a session.
+func (s *Server) desktopCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || !net.ParseIP(peer).IsLoopback() || r.Host != loopback || r.Method != "GET" {
+		http.Error(w, "无效的本地请求", 403)
+		return
+	}
+	if r.URL.Path == "/oauth/received" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Write([]byte("已收到授权响应，请返回 MyNet 查看登录结果。可以关闭此页面。"))
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	v, ok := s.desktopLogins.Load(q.Get("state"))
+	if err != nil || !ok || len(q["state"]) != 1 || len(q["code"])+len(q["error"]) != 1 || (q.Get("code") == "" && q.Get("error") == "") || len(q.Get("code")) > 4096 {
+		http.Error(w, "授权已失效，请重新登录", 400)
+		return
+	}
+	l := v.(*desktopLogin)
+	if l.done.Err() != nil || r.URL.Path != "/oauth/"+l.provider+"/callback" || !l.received.CompareAndSwap(false, true) {
+		http.Error(w, "授权已失效，请重新登录", 410)
+		return
+	}
+	l.callback <- q.Get("code")
+	w.Header().Set("Location", "/oauth/received")
+	w.WriteHeader(303)
 }
 
 type desktopResponse struct {
 	Providers []string        `json:"providers"`
 	Ticket    string          `json:"ticket"`
 	Proof     string          `json:"proof"`
-	Digits    string          `json:"digits"`
+	Expires   int             `json:"expires_in"`
 	URL       string          `json:"authorize_url"`
 	Status    string          `json:"status"`
 	Message   string          `json:"message"`
 	Session   json.RawMessage `json:"session"`
 }
 
-func (l desktopLogin) send(ctx context.Context, action, provider, fp string) (desktopResponse, int, int) {
+func (l *desktopLogin) send(ctx context.Context, action, value, fp string) (desktopResponse, int, int) {
 	var result desktopResponse
 	var body []byte
 	method := http.MethodPost
@@ -54,8 +98,10 @@ func (l desktopLogin) send(ctx context.Context, action, provider, fp string) (de
 	case "providers":
 		method = http.MethodGet
 	case "start":
-		body, _ = json.Marshal(map[string]string{"provider": provider})
-	case "poll", "cancel":
+		body, _ = json.Marshal(map[string]string{"provider": value})
+	case "complete":
+		body, _ = json.Marshal(map[string]string{"ticket": l.ticket, "proof": l.proof, "state": l.state, "code": value})
+	case "cancel":
 		body, _ = json.Marshal(map[string]string{"ticket": l.ticket, "proof": l.proof})
 	default:
 		return result, 400, 0
@@ -64,7 +110,7 @@ func (l desktopLogin) send(ctx context.Context, action, provider, fp string) (de
 	if err != nil {
 		return result, 502, 0
 	}
-	if action == "poll" && fp != "" {
+	if action == "complete" && fp != "" {
 		req.Header.Set("X-Device-Fingerprint", fp)
 	}
 	client := http.Client{Timeout: relayTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -86,11 +132,15 @@ func (l desktopLogin) send(ctx context.Context, action, provider, fp string) (de
 	return result, resp.StatusCode, 0
 }
 
-// Only the daemon retains proof. Poll and cancel always use the original gateway and tenant.
+// Only the daemon retains proof. Completion and cancellation always use the original gateway and tenant.
 func (s *Server) handleDesktopOAuth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	fail := func(code int, msg string) { writeJSON(w, code, map[string]any{"success": false, "message": msg}) }
 	ok := func(data any) { writeJSON(w, 200, map[string]any{"success": true, "data": data}) }
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+loopback && origin != "http://localhost:8096" {
+		fail(403, "仅允许本机来源")
+		return
+	}
 	if r.Method != http.MethodPost {
 		fail(405, "POST only")
 		return
@@ -104,40 +154,67 @@ func (s *Server) handleDesktopOAuth(w http.ResponseWriter, r *http.Request) {
 		fail(400, "请求无效")
 		return
 	}
-	action := strings.TrimPrefix(r.URL.Path, "/api/v1/wizard/oauth/")
-	var login desktopLogin
+	action := strings.TrimPrefix(r.URL.Path, "/api/v1/wizard/oauth/loopback/")
+	var login *desktopLogin
 	if action == "providers" || action == "start" {
 		id, err := strconv.ParseUint(in.Tenant, 10, 63)
 		if err != nil || id == 0 || strconv.FormatUint(id, 10) != in.Tenant || action == "start" && (in.Provider != "google" && in.Provider != "github") {
 			fail(400, "网络区或登录方式无效")
 			return
 		}
-		login = desktopLogin{tenant: in.Tenant, gateway: firstGateway(), expires: time.Now().Add(180 * time.Second)}
+		login = &desktopLogin{provider: in.Provider, tenant: in.Tenant, gateway: firstGateway(), expires: time.Now().Add(180 * time.Second)}
 		u, err := url.Parse(login.gateway)
 		if err != nil || u.Hostname() == "" || u.Scheme != "https" && u.Hostname() != "127.0.0.1" {
 			fail(502, "请使用 HTTPS 网关")
 			return
 		}
 	} else {
-		item, found := s.desktopLogins.Load(in.Handle)
-		if !found {
+		state, _, _ := strings.Cut(in.Handle, ".")
+		item, found := s.desktopLogins.Load(state)
+		if !found || item.(*desktopLogin).handle != in.Handle {
 			fail(410, "登录已失效，请重新登录")
 			return
 		}
-		login = item.(desktopLogin)
+		login = item.(*desktopLogin)
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), login.expires)
 	defer cancel()
-	out, status, retry := login.send(ctx, action, in.Provider, s.fingerprint())
+	value := in.Provider
+	if action == "cancel" {
+		if !s.desktopLogins.CompareAndDelete(login.state, login) {
+			fail(410, "登录已失效")
+			return
+		}
+		login.stop()
+	}
+	if action == "wait" {
+		if !login.waiting.CompareAndSwap(false, true) {
+			fail(409, "已在等待授权")
+			return
+		}
+		defer s.desktopLogins.CompareAndDelete(login.state, login)
+		defer login.stop()
+		defer context.AfterFunc(login.done, cancel)()
+		select {
+		case <-ctx.Done():
+			fail(410, "登录已取消或超时")
+			return
+		case value = <-login.callback:
+		}
+		action = "complete"
+		if value == "" {
+			login.send(ctx, "cancel", "", "")
+			fail(403, "授权已取消")
+			return
+		}
+	}
+	out, status, retry := login.send(ctx, action, value, s.fingerprint())
 	if status == 429 {
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		fail(429, "请求过于频繁，请稍后再试")
 		return
 	}
 	if status < 200 || status >= 300 {
-		if status == 403 || status == 409 || status == 410 {
-			s.desktopLogins.Delete(in.Handle)
-		}
 		if status < 400 || status > 599 {
 			status = 502
 		}
@@ -163,32 +240,34 @@ func (s *Server) handleDesktopOAuth(w http.ResponseWriter, r *http.Request) {
 		}
 		ok(map[string]any{"providers": providers})
 	case "start":
-		if status != 201 || !trustedDesktopURL(out.URL, out.Ticket) || !desktopNonce.MatchString(out.Proof) || !desktopDigits.MatchString(out.Digits) {
+		login.state = providerState(out.URL, in.Provider)
+		if status != 201 || login.state == "" || out.Expires != 180 || !desktopNonce.MatchString(out.Ticket) || !desktopNonce.MatchString(out.Proof) {
 			fail(502, "授权响应无效")
 			return
 		}
 		login.ticket, login.proof = out.Ticket, out.Proof
-		handle := newToken()
-		s.desktopLogins.Store(handle, login)
-		time.AfterFunc(time.Until(login.expires), func() { s.desktopLogins.Delete(handle) })
-		ok(map[string]string{"handle": handle, "authorize_url": out.URL, "digits": out.Digits})
+		login.handle = login.state + "." + newToken()
+		login.callback = make(chan string, 1)
+		login.done, login.stop = context.WithDeadline(context.Background(), login.expires)
+		if _, loaded := s.desktopLogins.LoadOrStore(login.state, login); loaded {
+			login.stop()
+			fail(409, "授权冲突")
+			return
+		}
+		context.AfterFunc(login.done, func() { s.desktopLogins.CompareAndDelete(login.state, login) })
+		ok(map[string]string{"handle": login.handle, "authorize_url": out.URL})
 	case "cancel":
-		s.desktopLogins.Delete(in.Handle)
 		if out.Status != "cancelled" {
 			fail(502, "无法确认取消")
 			return
 		}
 		ok(map[string]string{"status": "cancelled"})
-	case "poll":
-		if out.Status == "pending" {
-			ok(map[string]string{"status": "pending"})
-			return
-		}
-		if out.Status != "completed" || len(out.Session) == 0 || ctx.Err() != nil {
+	case "complete":
+		if out.Status != "completed" || len(out.Session) == 0 || ctx.Err() != nil || login.done.Err() != nil || !s.desktopLogins.CompareAndDelete(login.state, login) {
 			fail(502, "登录会话无效")
 			return
 		}
-		s.desktopLogins.Delete(in.Handle)
+
 		payload, _ := json.Marshal(map[string]any{"success": true, "data": out.Session})
 		s.finishWizardLogin(w, payload, status, login.tenant)
 	}
