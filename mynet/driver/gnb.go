@@ -1397,6 +1397,8 @@ func RenderGNBNodeConfFromBundle(b *domain.VPNBundle) string {
 // Link 为兼容字段：direct / relay / local / offline / unknown；
 // ConnectionStatus 为统一双状态模型标准枚举：direct / relay / disconnected / connecting / unknown / local。
 type PeerLink struct {
+	// PeerIn/Out are from the remote node's perspective in gnb_ctl.
+	PeerIn, PeerOut  uint64
 	NodeID           int64
 	Overlay          string
 	Link             string
@@ -1443,6 +1445,7 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 			confirmed = &ts
 		}
 		m[p.NodeID] = PeerLink{
+			PeerIn: p.RxBytes, PeerOut: p.TxBytes,
 			NodeID:           p.NodeID,
 			Overlay:          p.VirtualIP,
 			Link:             link,

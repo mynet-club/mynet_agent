@@ -11,7 +11,11 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
 	if s.Ops == nil {
 		s.Ops = defaultExecMynet
 	}
-	out, err := s.Ops([]string{"node-status", "--json"})
+	argv := []string{"node-status", "--json"}
+	if r.URL.Query().Get("activity") == "1" {
+		argv = append(argv, "--activity")
+	}
+	out, err := s.Ops(argv)
 	if err != nil {
 		payload := map[string]any{"success": false, "message": err.Error()}
 		if m, ok := out.(map[string]any); ok {

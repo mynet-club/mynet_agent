@@ -1,6 +1,7 @@
 package mynet
 
 import (
+	"github.com/mynet-club/mynet_agent/mynet/driver"
 	"testing"
 )
 
@@ -72,5 +73,13 @@ func TestNodeStatusDualModelFieldsAndLifecycle(t *testing.T) {
 	stopped := computeNodeStatus(p)
 	if stopped.Peers[1].ConnectionStatus != "disconnected" || stopped.Peers[1].Link != "offline" || stopped.Peers[1].LatencyMs != 0 || stopped.Peers[1].LastConfirmedAt != nil {
 		t.Fatalf("stopped peer mismatch: %+v", stopped.Peers[1])
+	}
+}
+
+func TestNodeStatusActivityIsolation(t *testing.T) {
+	links := map[int64]driver.PeerLink{1: {Link: "local"}, 2: {Link: "direct", PeerIn: 20, PeerOut: 31}, 3: {Link: "offline"}, 4: {Link: "relay"}}
+	a := activityForObserver("1", 10, links)
+	if len(a.Counters) != 2 || a.Counters["2"] != [2]uint64{20, 31} || activityForObserver("2", 10, links).Counters != nil {
+		t.Fatal(a)
 	}
 }

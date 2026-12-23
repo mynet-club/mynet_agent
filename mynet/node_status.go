@@ -1039,6 +1039,12 @@ func readIntentOverlay(home string) string {
 // cmdNodeStatusJSON — G3 执行器入口：mynet node-status --json
 // 输出 ComputeNodeStatus 的 JSON，供 mynetd localapi 经 Ops 读取。
 func cmdNodeStatusJSON(args []string) int {
+	if len(args) == 2 && args[0] == "--json" && args[1] == "--activity" {
+		if err := json.NewEncoder(os.Stdout).Encode(readPeerActivity(utils.GetMyNetHome())); err != nil {
+			return 1
+		}
+		return 0
+	}
 	st := ComputeNodeStatus()
 	home := os.Getenv("MYNET_HOME")
 	if home == "" {
@@ -1085,4 +1091,46 @@ func clipText(s string, n int) string {
 		return s
 	}
 	return s[:n] + "\n…（已截断）"
+}
+
+// Activity sampling reads only the local GNB map. No route scans or active probes.
+type peerActivity struct {
+	NodeID   string               `json:"node_id"`
+	PID      int                  `json:"pid"`
+	Counters map[string][2]uint64 `json:"counters"`
+}
+
+func readPeerActivity(home string) peerActivity {
+	id := ActiveNodeID(home)
+	if id == "" {
+		return peerActivity{}
+	}
+	dir := gnbProjectionDir(home)
+	pid := readGnbPID(filepath.Join(dir, "gnb.pid"))
+	if run, err := utils.RunProjectionPath(id); err == nil && run != "" {
+		if pid <= 0 {
+			pid = readGnbPID(filepath.Join(run, "gnb.pid"))
+		}
+		if _, err := os.Stat(filepath.Join(run, "gnb.map")); err == nil {
+			dir = run
+		}
+	}
+	if pid <= 0 || !pidAlive(pid) {
+		return peerActivity{}
+	}
+	return activityForObserver(id, pid, driver.GnbPeerLinks(dir))
+}
+
+func activityForObserver(id string, pid int, links map[int64]driver.PeerLink) peerActivity {
+	local, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || links[local].Link != "local" {
+		return peerActivity{}
+	}
+	a := peerActivity{id, pid, make(map[string][2]uint64)}
+	for nid, l := range links {
+		if nid != local && (l.Link == "direct" || l.Link == "relay") {
+			a.Counters[strconv.FormatInt(nid, 10)] = [2]uint64{l.PeerIn, l.PeerOut}
+		}
+	}
+	return a
 }
