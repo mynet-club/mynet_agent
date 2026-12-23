@@ -275,11 +275,9 @@ case "$kind" in
                     if [ -z "$_ssl_prefix" ] && [ "$arch" = arm64 ] && [ -d /opt/openssl-linux-arm64 ]; then
                         _ssl_prefix=/opt/openssl-linux-arm64
                     fi
-                    if [ -z "${PACKAGE_STATIC:-}" ]; then
-                        set -- "$@" "STATIC=0"
-                    fi
                 fi
-                [ -z "${PACKAGE_STATIC:-}" ] || set -- "$@" "STATIC=$PACKAGE_STATIC"
+                # Linux 发行包默认动态链接（STATIC=0），避免静态链接导致体积膨胀（~9MB/二进制）。
+                set -- "$@" "STATIC=${PACKAGE_STATIC:-0}"
                 [ -z "$_ssl_prefix" ] || set -- "$@" "OPENSSL_PREFIX=$_ssl_prefix" ;;
             openwrt)
                 : "${OPENWRT_SDK:?交叉构建 OpenWrt utc-client 需设置 OPENWRT_SDK}"
