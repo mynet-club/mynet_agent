@@ -27,6 +27,20 @@ func relayToBackForTenant(ctx context.Context, method, backPath string, body []b
 	if gw == "" {
 		return nil, 0, fmt.Errorf("网关未配置（$MYNET_GATEWAYS / conf/gateways.json / conf/agent.json.gateway 均无），无法中继到后端")
 	}
+	req, err := wizardRelayRequest(ctx, gw, method, backPath, body, tenantID)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := (&http.Client{Timeout: relayTimeout}).Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	return raw, resp.StatusCode, err
+}
+
+func wizardRelayRequest(ctx context.Context, gw, method, backPath string, body []byte, tenantID string) (*http.Request, error) {
 	target := strings.TrimRight(gw, "/") + "/v1/relay?path=" + url.QueryEscape(backPath)
 	var rd io.Reader
 	if body != nil {
@@ -34,7 +48,7 @@ func relayToBackForTenant(ctx context.Context, method, backPath string, body []b
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -44,13 +58,7 @@ func relayToBackForTenant(ctx context.Context, method, backPath string, body []b
 	if req.URL != nil && req.URL.Host != "" {
 		req.Header.Set("X-Original-Host", req.URL.Host)
 	}
-	resp, err := (&http.Client{Timeout: relayTimeout}).Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	return raw, resp.StatusCode, err
+	return req, nil
 }
 
 func anyToStrSafe(v any) string {
@@ -111,6 +119,10 @@ func machineName() string {
 func (s *Server) registerWizardRoutes() {
 	s.mux.HandleFunc("/api/v1/wizard/zone-context", getOnly(s.handleWizardZoneContext))
 	s.mux.HandleFunc("/api/v1/wizard/login", s.handleWizardLogin)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/providers", s.handleDesktopOAuth)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/start", s.handleDesktopOAuth)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/cancel", s.handleDesktopOAuth)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/poll", s.handleDesktopOAuth)
 	s.mux.HandleFunc("/api/v1/wizard/logout", s.handleWizardLogout)
 	s.mux.HandleFunc("/api/v1/wizard/state", s.handleWizardState)
 	s.mux.HandleFunc("/api/v1/wizard/resolve-machine", s.handleWizardResolveMachine)
@@ -248,6 +260,10 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.finishWizardLogin(w, raw, code, "")
+}
+
+func (s *Server) finishWizardLogin(w http.ResponseWriter, raw []byte, code int, expectedTenant string) {
 	var env struct {
 		Success bool `json:"success"`
 		Data    struct {
@@ -264,7 +280,9 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 		} `json:"data"`
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&env); err != nil {
 		writeJSON(w, 502, map[string]any{"success": false, "message": "登录响应无法解析"})
 		return
 	}
@@ -274,6 +292,11 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 			msg = fmt.Sprintf("登录失败（HTTP %d）", code)
 		}
 		writeJSON(w, code, map[string]any{"success": false, "message": msg})
+		return
+	}
+
+	if expectedTenant != "" && (code != 200 || anyToStrSafe(env.Data.TenantID) != expectedTenant || env.Data.RefreshToken == "" || anyToStrSafe(env.Data.User.UserID) == "") {
+		writeJSON(w, 502, map[string]any{"success": false, "message": "登录会话与网络区不匹配"})
 		return
 	}
 
