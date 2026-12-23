@@ -38,6 +38,7 @@ type Config struct {
 }
 
 type Server struct {
+	desktopLogins         sync.Map // 临时本机句柄 -> desktopLogin；不落盘
 	network               networkService
 	UpgradeCheckAgent     func() (UpgradeStatusResponse, error)
 	UpgradeCheckComponent func(component string) (UpgradeStatusResponse, error)

@@ -30,7 +30,7 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"success": false, "message": "缺少 path 参数：/api/v1/relay?path=<back-api-path>"})
 		return
 	}
-	if !relaypolicy.IsAllowed(rawPath) {
+	if strings.HasPrefix(rawPath, "/api/v1/auth/desktop/") || !relaypolicy.IsAllowed(rawPath) {
 		writeJSON(w, 403, map[string]any{"success": false, "message": "path 不在中继白名单内；鉴权归后端"})
 		return
 	}
