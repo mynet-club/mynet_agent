@@ -845,11 +845,21 @@ func (d *GNBDriver) Status() (*domain.DriverStatus, error) {
 // 两个节点的输出会报出五十多个 peer —— 头部行、分隔行、每个字段行全被算进去。
 // 而它的测试夹具是 `"peer 1 PONG\npeer 2 down\n"`，那**不是 gnb_ctl 的输出格式**。
 // 解析器和测试一起错，所以一直没暴露。夹具现已换成按上游源码逐行推导的真实形状。
+// GNBLinkFreshnessWindowSec 来自 mynet_gnb/src/gnb_node_worker.c：
+// GNB_NODE_PING_INTERVAL_SEC = 37，GNB_NODE_UPDATE_INTERVAL_SEC = 37*2+1 = 75。
+// 超过该窗口未收到对端回包/中继帧时，历史 PONG/延迟均视为过期，不得继续判定已连接。
+const (
+	GNBLinkFreshnessWindowSec = 75
+	GNBClockSkewToleranceSec  = 5
+)
+
 func parseGNBStatus(out string) []*domain.VPNPeer {
 	var peers []*domain.VPNPeer
 	var cur *domain.VPNPeer
 	now := time.Now().Unix()
-	fresh := func(ts int64) bool { return ts > 0 && ts <= now && now-ts <= 75 }
+	fresh := func(ts int64) bool {
+		return ts > 0 && ts <= now+GNBClockSkewToleranceSec && now-ts <= GNBLinkFreshnessWindowSec
+	}
 	var rxFields bool
 	var relay, sent int64
 
@@ -936,6 +946,7 @@ func parseGNBStatus(out string) []*domain.VPNPeer {
 			rxFields = true
 			cur.Addr6UpdateTsSec = int64(firstUint(afterKey(line)))
 		case strings.HasPrefix(line, "relay_rx_ts_sec:"):
+			rxFields = true
 			relay = int64(firstUint(afterKey(line)))
 		}
 	}
@@ -1383,14 +1394,18 @@ func RenderGNBNodeConfFromBundle(b *domain.VPNBundle) string {
 }
 
 // PeerLink 对端链路态（gnb_ctl -s）。
-// Link 取值：direct / relay / local / offline / unknown
+// Link 为兼容字段：direct / relay / local / offline / unknown；
+// ConnectionStatus 为统一双状态模型标准枚举：direct / relay / disconnected / connecting / unknown / local。
 type PeerLink struct {
-	NodeID    int64
-	Overlay   string
-	Link      string
-	LatencyMs float64
+	NodeID           int64
+	Overlay          string
+	Link             string
+	ConnectionStatus string
+	LatencyMs        float64
 	// LastPing 最近的收包证据。旧版 gnb_ctl 不提供接收时间，保留零值。
 	LastPing time.Time
+	// LastConfirmedAt 最近一次有效链路收包确认的 Unix 秒时间戳（旧版 gnb_ctl 缺省为 nil）。
+	LastConfirmedAt *int64
 }
 
 // GnbPeerLinks 读 gnb_ctl 的对端链路表。key = nodeID。
@@ -1402,8 +1417,8 @@ type PeerLink struct {
 //   - `Local node`   → local
 //   - `Direct`       → direct
 //   - 明确 relay 证据 → relay
-//   - `InDirect`     → offline（该地址族未置位 PONG，连接未确认）
-//   - 其它/无状态    → offline
+//   - `InDirect`     → offline / disconnected（该地址族未置位 PONG，连接未确认）
+//   - 其它/无状态    → offline / disconnected
 func GnbPeerLinks(confDir string) map[int64]PeerLink {
 	d := NewGNBDriver(0)
 	d.ConfDir = confDir
@@ -1422,15 +1437,40 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 	m := make(map[int64]PeerLink, len(peers))
 	for _, p := range peers {
 		link := linkFromStatus(p)
+		var confirmed *int64
+		if !p.LastSeen.IsZero() {
+			ts := p.LastSeen.Unix()
+			confirmed = &ts
+		}
 		m[p.NodeID] = PeerLink{
-			NodeID:    p.NodeID,
-			Overlay:   p.VirtualIP,
-			Link:      link,
-			LatencyMs: p.LatencyMs,
-			LastPing:  p.LastSeen,
+			NodeID:           p.NodeID,
+			Overlay:          p.VirtualIP,
+			Link:             link,
+			ConnectionStatus: ConnectionStatusFromLink(link),
+			LatencyMs:        p.LatencyMs,
+			LastPing:         p.LastSeen,
+			LastConfirmedAt:  confirmed,
 		}
 	}
 	return m
+}
+
+// ConnectionStatusFromLink 把旧 link 枚举归一化到统一 ConnectionStatus 枚举。
+func ConnectionStatusFromLink(link string) string {
+	switch strings.ToLower(strings.TrimSpace(link)) {
+	case "local":
+		return "local"
+	case "direct":
+		return "direct"
+	case "relay":
+		return "relay"
+	case "connecting":
+		return "connecting"
+	case "offline", "disconnected":
+		return "disconnected"
+	default:
+		return "unknown"
+	}
 }
 
 // linkFromStatus 把 VPNPeer 的 ConnectionStatus 映射成 UI 用的链路词。

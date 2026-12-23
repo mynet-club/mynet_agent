@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/driver"
 	"github.com/mynet-club/mynet_agent/shared/utils"
@@ -45,22 +46,25 @@ type NodeStatus struct {
 	// 按钮文案（前端直接用，保证「一言之」与按钮用词一致）
 	Labels map[string]string `json:"labels"`
 	// 明细区
-	Home           string   `json:"home"`
-	GnbBin         string   `json:"gnb_bin"`
-	Installed      bool     `json:"installed"`
-	Configured     bool     `json:"configured"`
-	ProcessUp      bool     `json:"process_up"`
-	ProcessPID     int      `json:"process_pid,omitempty"`
-	TunIface       string   `json:"tun_iface,omitempty"`
-	OverlayIP      string   `json:"overlay_ip,omitempty"`
-	TunUp          bool     `json:"tun_up"`
-	RoutesOK       bool     `json:"routes_ok"`
-	NodeID         string   `json:"node_id,omitempty"`
-	ActiveNodeID   string   `json:"active_node_id,omitempty"`
-	ConfigMismatch bool     `json:"config_mismatch"`
-	PeersTotal     int      `json:"peers_total"`
-	PeersRouted    int      `json:"peers_routed"`
-	MissingRoutes  []string `json:"missing_routes,omitempty"`
+	Home             string   `json:"home"`
+	Driver           string   `json:"driver,omitempty"`
+	GnbBin           string   `json:"gnb_bin"`
+	Installed        bool     `json:"installed"`
+	Configured       bool     `json:"configured"`
+	ProcessUp        bool     `json:"process_up"`
+	ProcessPID       int      `json:"process_pid,omitempty"`
+	TunIface         string   `json:"tun_iface,omitempty"`
+	OverlayIP        string   `json:"overlay_ip,omitempty"`
+	TunUp            bool     `json:"tun_up"`
+	RoutesOK         bool     `json:"routes_ok"`
+	NodeID           string   `json:"node_id,omitempty"`
+	ActiveNodeID     string   `json:"active_node_id,omitempty"`
+	ConfigMismatch   bool     `json:"config_mismatch"`
+	ObservedAt       int64    `json:"observed_at,omitempty"`
+	LinkFreshnessSec int      `json:"link_freshness_sec,omitempty"`
+	PeersTotal       int      `json:"peers_total"`
+	PeersRouted      int      `json:"peers_routed"`
+	MissingRoutes    []string `json:"missing_routes,omitempty"`
 	// Detail 一言之外的补充说明（可空），比如「缺 2 条路由」
 	Detail string `json:"detail,omitempty"`
 
@@ -96,15 +100,24 @@ type IndexNodeRow struct {
 }
 
 // PeerRow 对端表一行。Routed 是内核路由是否装上 —— 这是 DEGRADED 的判据。
+// ConnectionStatus/LocalNodeID/LastConfirmedAt/ObservedAt 为双状态模型标准字段，
+// Link/LatencyMs 保留向后兼容。
 type PeerRow struct {
-	NodeID  string `json:"node_id"`
-	Overlay string `json:"overlay,omitempty"`
-	IsSelf  bool   `json:"is_self"`
-	Routed  bool   `json:"routed"`
-	// Link 链路态：Direct / Relay / unknown（gnb_ctl 不可用时）
+	LocalNodeID string `json:"local_node_id,omitempty"`
+	NodeID      string `json:"node_id"`
+	Overlay     string `json:"overlay,omitempty"`
+	IsSelf      bool   `json:"is_self"`
+	Routed      bool   `json:"routed"`
+	// Link 兼容链路态：direct / relay / offline / unknown / local
 	Link string `json:"link,omitempty"`
-	// LatencyMs gnb_ctl 报的时延；0 表示未知
+	// ConnectionStatus 统一连接状态：direct / relay / disconnected / connecting / unknown / local
+	ConnectionStatus string `json:"connection_status,omitempty"`
+	// LatencyMs gnb_ctl 报的时延（ms）；0 表示未测量或非直连
 	LatencyMs int `json:"latency_ms,omitempty"`
+	// LastConfirmedAt 最近一次有效链路收包确认时间（Unix 秒）
+	LastConfirmedAt *int64 `json:"last_confirmed_at,omitempty"`
+	// ObservedAt 本次状态采集时间（Unix 秒）
+	ObservedAt int64 `json:"observed_at,omitempty"`
 }
 
 // 动作 id —— 前后端共用的契约
@@ -168,9 +181,11 @@ func defaultProbe() statusProbe {
 
 // PeerLinkInfo 本地网界面的对端链路态（脱敏后的最小子集）。
 type PeerLinkInfo struct {
-	Link      string
-	Overlay   string
-	LatencyMs float64
+	Link             string
+	ConnectionStatus string
+	Overlay          string
+	LatencyMs        float64
+	LastConfirmedAt  *int64
 }
 
 // gnbPeerLinksOf 委托 driver 包读 gnb_ctl。失败返回 nil ——
@@ -182,7 +197,13 @@ func gnbPeerLinksOf(confDir string) map[int64]PeerLinkInfo {
 	}
 	m := make(map[int64]PeerLinkInfo, len(raw))
 	for id, p := range raw {
-		m[id] = PeerLinkInfo{Link: p.Link, Overlay: p.Overlay, LatencyMs: p.LatencyMs}
+		m[id] = PeerLinkInfo{
+			Link:             p.Link,
+			ConnectionStatus: p.ConnectionStatus,
+			Overlay:          p.Overlay,
+			LatencyMs:        p.LatencyMs,
+			LastConfirmedAt:  p.LastConfirmedAt,
+		}
 	}
 	return m
 }
@@ -494,9 +515,13 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	gnbConf := gnbProjectionDir(home)
 	bundlePath := filepath.Join(home, "var", "bundle.json")
 
+	observedAt := time.Now().Unix()
 	st := NodeStatus{
-		Home:  home,
-		Peers: []PeerRow{},
+		Home:             home,
+		Driver:           "gnb",
+		ObservedAt:       observedAt,
+		LinkFreshnessSec: driver.GNBLinkFreshnessWindowSec,
+		Peers:            []PeerRow{},
 		Actions: map[string]bool{
 			ActInstall: false, ActConfigure: false, ActStart: false,
 			ActRestart: false, ActStop: false, ActFixRoutes: false,
@@ -650,12 +675,29 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	}
 	// 本机行在最前（与 route.conf 约定同形：第一条 = 本机）
 	st.Peers = append(st.Peers, PeerRow{
-		NodeID:  st.NodeID,
-		Overlay: st.OverlayIP,
-		IsSelf:  true,
-		Routed:  st.TunUp, // 本机行的「路由」= tun 是否在
-		Link:    "local",
+		LocalNodeID:      st.NodeID,
+		NodeID:           st.NodeID,
+		Overlay:          st.OverlayIP,
+		IsSelf:           true,
+		Routed:           st.TunUp, // 本机行的「路由」= tun 是否在
+		Link:             "local",
+		ConnectionStatus: "local",
+		ObservedAt:       observedAt,
 	})
+	applyPeerLink := func(row *PeerRow, l PeerLinkInfo) {
+		row.Link = l.Link
+		if l.ConnectionStatus != "" {
+			row.ConnectionStatus = l.ConnectionStatus
+		} else {
+			row.ConnectionStatus = driver.ConnectionStatusFromLink(l.Link)
+		}
+		if row.ConnectionStatus == "direct" && l.LatencyMs > 0 {
+			row.LatencyMs = int(l.LatencyMs)
+		} else {
+			row.LatencyMs = 0
+		}
+		row.LastConfirmedAt = l.LastConfirmedAt
+	}
 	for _, r := range peerRoutes {
 		if r.PeerIP == "" {
 			continue
@@ -667,31 +709,35 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 			missing = append(missing, r.PeerIP)
 		}
 		row := PeerRow{
-			NodeID:  r.NodeID,
-			Overlay: r.PeerIP,
-			Routed:  ok,
-			Link:    "unknown", // gnb_ctl 不可用时如实说未知，别猜
+			LocalNodeID:      st.NodeID,
+			NodeID:           r.NodeID,
+			Overlay:          r.PeerIP,
+			Routed:           ok,
+			Link:             "unknown", // gnb_ctl 不可用时如实说未知，别猜
+			ConnectionStatus: "unknown",
+			ObservedAt:       observedAt,
 		}
 		if links != nil {
 			if pid, err := strconv.ParseInt(r.NodeID, 10, 64); err == nil {
 				if l, ok := links[pid]; ok {
-					row.Link = l.Link
-					row.LatencyMs = int(l.LatencyMs)
+					applyPeerLink(&row, l)
 				}
 			}
 			if row.Link == "unknown" {
 				// node_id 缺失/对不上时按 overlay 兜底
 				for _, l := range links {
 					if l.Overlay == r.PeerIP && l.Link != "" {
-						row.Link = l.Link
-						row.LatencyMs = int(l.LatencyMs)
+						applyPeerLink(&row, l)
 						break
 					}
 				}
 			}
 		}
 		if !st.ProcessUp || !st.TunUp {
-			row.Link, row.LatencyMs = "offline", 0
+			row.Link = "offline"
+			row.ConnectionStatus = "disconnected"
+			row.LatencyMs = 0
+			row.LastConfirmedAt = nil
 		}
 		st.Peers = append(st.Peers, row)
 	}
