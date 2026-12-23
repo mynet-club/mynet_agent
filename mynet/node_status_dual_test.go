@@ -58,6 +58,15 @@ func TestNodeStatusDualModelFieldsAndLifecycle(t *testing.T) {
 	if st.Peers[3].ConnectionStatus != "direct" || st.Peers[3].LatencyMs != 0 {
 		t.Fatalf("zero-latency direct peer mismatch: %+v", st.Peers[3])
 	}
+	links := p.gnbPeerLinks("")
+	links[9999] = links[1002]
+	delete(links, 1002)
+	p.gnbPeerLinks = func(string) map[int64]PeerLinkInfo { return links }
+	if got := computeNodeStatus(p).Peers[1]; got.ConnectionStatus != "unknown" || got.LatencyMs != 0 || got.LastConfirmedAt != nil {
+		t.Fatalf("reused overlay inherited another node's link: %+v", got)
+	}
+	links[1002] = links[9999]
+	delete(links, 9999)
 	// when local GNB stops, connection_status must become disconnected and clear confirmation/latency
 	p.pidAlive = func(int) bool { return false }
 	stopped := computeNodeStatus(p)

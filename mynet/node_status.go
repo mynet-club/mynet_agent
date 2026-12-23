@@ -723,13 +723,20 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 					applyPeerLink(&row, l)
 				}
 			}
-			if row.Link == "unknown" {
-				// node_id 缺失/对不上时按 overlay 兜底
+			if r.NodeID == "" && r.PeerIP != "" {
+				// 仅旧路由无 ID 时允许唯一 IP 匹配，避免地址复用继承旧链路。
+				var match PeerLinkInfo
 				for _, l := range links {
 					if l.Overlay == r.PeerIP && l.Link != "" {
-						applyPeerLink(&row, l)
-						break
+						if match.Link != "" {
+							match = PeerLinkInfo{}
+							break
+						}
+						match = l
 					}
+				}
+				if match.Link != "" {
+					applyPeerLink(&row, match)
 				}
 			}
 		}
