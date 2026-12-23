@@ -74,6 +74,7 @@ func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 	}
 	if cores := runtime.NumCPU(); cores > 0 {
 		p["cpu_cores"] = cores
+		p["cpu_threads"] = cores
 	}
 	if _, ok := p["cpu_model"]; !ok {
 		if model := readHostCPUModel(); model != "" {
@@ -84,6 +85,17 @@ func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 		p["memory_total_mb"] = memMB
 	}
 
+	// 只报告可读的 IPv4 转发实测值。节点角色不代表系统已开启转发。
+	if forwarding, ok := hostIPv4Forwarding(); ok {
+		p["ip_forwarding"] = forwarding
+	}
+	if runtime.GOOS == "linux" {
+		if vendor, err := os.ReadFile("/sys/class/dmi/id/sys_vendor"); err == nil {
+			if platform := knownVirtualPlatform(string(vendor)); platform != "" {
+				p["virtualization"] = platform
+			}
+		}
+	}
 	// 2. 本机局域网 IP
 	if ips := collectLocalNonLoopbackIPs(); len(ips) > 0 {
 		p["local_ips"] = ips
@@ -252,4 +264,32 @@ func readLinuxMemoryTotalMB() int {
 		}
 	}
 	return 0
+}
+
+// Only send recognized platform names. Do not report machine identifiers.
+func knownVirtualPlatform(vendor string) string {
+	switch strings.ToLower(strings.TrimSpace(vendor)) {
+	case "amazon ec2":
+		return "AWS EC2"
+	case "alibaba cloud", "alibaba cloud computing":
+		return "Aliyun"
+	case "qemu":
+		return "QEMU"
+	case "vmware, inc.":
+		return "VMware"
+	case "xen":
+		return "Xen"
+	case "digitalocean":
+		return "DigitalOcean"
+	}
+	return ""
+}
+func forwardingFlag(s string) (int, bool) {
+	switch strings.TrimSpace(s) {
+	case "1":
+		return 1, true
+	case "0":
+		return 0, true
+	}
+	return 0, false
 }

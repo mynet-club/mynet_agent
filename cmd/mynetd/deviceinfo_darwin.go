@@ -24,3 +24,8 @@ func readHostMemoryTotalMB() int {
 	}
 	return 0
 }
+
+func hostIPv4Forwarding() (int, bool) {
+	n, err := unix.SysctlUint32("net.inet.ip.forwarding")
+	return int(n), err == nil && n <= 1
+}
