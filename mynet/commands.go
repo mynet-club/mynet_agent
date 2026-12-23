@@ -91,6 +91,16 @@ func Run(args []string) int {
 		return cmdRemoteDesktop(rest)
 	case "release-sign":
 		return cmdReleaseSign(rest)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return 0
+	case "version", "-v", "--version":
+		fmt.Println(Version)
+		// B4：版本戳三句话 —— 基线 / 补丁 / 构建者（ldflags 注入，dev 为默认）
+		fmt.Printf("baseline: %s\n", utils.GnbBaseline)
+		fmt.Printf("patches:  %s\n", utils.GnbPatchStack)
+		fmt.Printf("builder:  %s\n", utils.BuildStamp)
+		return 0
 	}
 	switch strings.SplitN(cmd, "-", 2)[0] {
 	case "detector":
@@ -193,16 +203,6 @@ func Run(args []string) int {
 		return cmdShare(rest)
 	case "monitor":
 		return cmdStub(cmd, rest)
-	case "help", "-h", "--help":
-		fmt.Print(usage)
-		return 0
-	case "version", "-v", "--version":
-		fmt.Println(Version)
-		// B4：版本戳三句话 —— 基线 / 补丁 / 构建者（ldflags 注入，dev 为默认）
-		fmt.Printf("baseline: %s\n", utils.GnbBaseline)
-		fmt.Printf("patches:  %s\n", utils.GnbPatchStack)
-		fmt.Printf("builder:  %s\n", utils.BuildStamp)
-		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n%s", cmd, usage)
 		return 2
