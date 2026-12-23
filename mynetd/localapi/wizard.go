@@ -119,10 +119,13 @@ func machineName() string {
 func (s *Server) registerWizardRoutes() {
 	s.mux.HandleFunc("/api/v1/wizard/zone-context", getOnly(s.handleWizardZoneContext))
 	s.mux.HandleFunc("/api/v1/wizard/login", s.handleWizardLogin)
-	s.mux.HandleFunc("/api/v1/wizard/oauth/providers", s.handleDesktopOAuth)
-	s.mux.HandleFunc("/api/v1/wizard/oauth/start", s.handleDesktopOAuth)
-	s.mux.HandleFunc("/api/v1/wizard/oauth/cancel", s.handleDesktopOAuth)
-	s.mux.HandleFunc("/api/v1/wizard/oauth/poll", s.handleDesktopOAuth)
+	for _, path := range []string{"/oauth/google/callback", "/oauth/github/callback", "/oauth/received"} {
+		s.mux.HandleFunc(path, s.desktopCallback)
+	}
+	s.mux.HandleFunc("/api/v1/wizard/oauth/loopback/providers", s.handleDesktopOAuth)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/loopback/start", s.handleDesktopOAuth)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/loopback/cancel", s.handleDesktopOAuth)
+	s.mux.HandleFunc("/api/v1/wizard/oauth/loopback/wait", s.handleDesktopOAuth)
 	s.mux.HandleFunc("/api/v1/wizard/logout", s.handleWizardLogout)
 	s.mux.HandleFunc("/api/v1/wizard/state", s.handleWizardState)
 	s.mux.HandleFunc("/api/v1/wizard/resolve-machine", s.handleWizardResolveMachine)

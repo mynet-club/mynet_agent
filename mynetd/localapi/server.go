@@ -38,7 +38,7 @@ type Config struct {
 }
 
 type Server struct {
-	desktopLogins         sync.Map // 临时本机句柄 -> desktopLogin；不落盘
+	desktopLogins         sync.Map // 一次性 state -> *desktopLogin；不落盘
 	network               networkService
 	UpgradeCheckAgent     func() (UpgradeStatusResponse, error)
 	UpgradeCheckComponent func(component string) (UpgradeStatusResponse, error)
@@ -332,8 +332,8 @@ func (s *Server) withSecurity(next http.Handler) http.Handler {
 			http.Error(w, `{"success":false,"message":"invalid origin"}`, http.StatusForbidden)
 			return
 		}
-		// 外部 /mcp 端点不下发本机鉴权 Cookie，防止向外部 MCP 客户端泄漏本机授权凭据。
-		if r.URL.Path != "/mcp" {
+		// MCP 与系统浏览器回调不需要本机管理凭据。
+		if r.URL.Path != "/mcp" && !strings.HasPrefix(r.URL.Path, "/oauth/") {
 			s.ensureToken(w, r)
 		}
 		next.ServeHTTP(w, r)
