@@ -205,7 +205,12 @@ func TestUpgradeExecutorRealUTCStateRestoreMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			home := t.TempDir()
+			// Keep the Unix socket path below macOS's sun_path limit.
+			home, err := os.MkdirTemp("", "utc-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(home) })
 			t.Setenv("MYNET_UTC_EDGE_SOCK", "")
 			t.Setenv("MYNET_UTC_CONTROL_SOCK", "")
 			t.Setenv("MYNET_UTC_RELAY_CONFIG", "")
