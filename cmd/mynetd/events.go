@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -487,6 +488,15 @@ func setRemoteCommandsAllowed(enabled bool) error {
 // 「执行中」，不回报就会永远卡在那个状态（CPI-4 的教训：静默失效最难查）。
 func (d *eventDispatcher) executeOne(ctx context.Context, cmd pendingCommand) {
 	id := cmd.ID.String()
+	if n, err := strconv.ParseUint(id, 10, 64); err != nil || n == 0 {
+		d.logf("command: 缺少有效指令 ID，跳过且无法回报")
+		return
+	}
+	if cmd.decodeError != "" {
+		d.logf("command: id=%s %s", id, cmd.decodeError)
+		d.reportResult(ctx, commands.Result{ID: id, Error: cmd.decodeError})
+		return
+	}
 
 	if !remoteCommandsAllowed() {
 		d.logf("command: 本机已关闭「接受云端远程监控与指令」（accept_remote_commands=false），拒绝执行 %s (id=%s)",

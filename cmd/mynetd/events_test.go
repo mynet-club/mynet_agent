@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -809,4 +810,34 @@ func TestDriverConfFingerprintConservativeFallback(t *testing.T) {
 			t.Fatalf("指纹文件损坏时必须 reload，实际 calls=%v", ex2.snapshot())
 		}
 	})
+}
+
+func TestPendingCommandIsolation(t *testing.T) {
+	var resp pendingCommandsResponse
+	if err := json.Unmarshal([]byte(`{"success":true,"commands":[
+		{"id":4024472941005100,"command":"mynet.route.refresh","params":[ ]},
+		{"id":2,"command":"mynet.route.refresh","params":[1]},
+		{"id":3,"command":false},
+		{"id":4,"command":"mynet.route.refresh","params":{"node_id":"77"}}
+	]}`), &resp); err != nil {
+		t.Fatal(err)
+	}
+	ex := &recordingExec{}
+	d, _ := newTestDispatcher(ex.run)
+	var results []commands.Result
+	d.report = func(_ context.Context, res commands.Result) error {
+		results = append(results, res)
+		return nil
+	}
+	for _, cmd := range resp.Commands {
+		d.executeOne(context.Background(), cmd)
+	}
+	if len(results) != 4 || results[0].ID != "4024472941005100" || !results[0].OK ||
+		results[1].ID != "2" || results[1].OK || results[2].ID != "3" || results[2].OK ||
+		results[3].ID != "4" || !results[3].OK {
+		t.Fatalf("unexpected reports: %+v", results)
+	}
+	if calls := ex.snapshot(); len(calls) != 2 || !strings.Contains(calls[1], "77") {
+		t.Fatalf("unexpected executions: %v", calls)
+	}
 }

@@ -362,11 +362,41 @@ func (c *backClient) reportDeviceInfo(ctx context.Context, payload map[string]an
 	return strings.TrimSpace(resp.Data.PublicIP), nil
 }
 
-// pendingCommand 是后端 `GET /api/v1/monitor/commands` 返回的单条命令。
+// pendingCommand 是后端 `GET /api/v1/node/commands` 返回的单条命令。
 type pendingCommand struct {
-	ID      json.Number    `json:"id"`
-	Command string         `json:"command"`
-	Params  map[string]any `json:"params"`
+	ID          json.Number    `json:"id"`
+	Command     string         `json:"command"`
+	Params      map[string]any `json:"params"`
+	decodeError string
+}
+
+// 后端下发前已标记执行中。保留可用 ID，让调度器逐条回报失败并继续拉取。
+func (cmd *pendingCommand) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		ID      json.Number     `json:"id"`
+		Command string          `json:"command"`
+		Params  json.RawMessage `json:"params"`
+	}
+	*cmd = pendingCommand{}
+	err := json.Unmarshal(data, &wire)
+	cmd.ID = wire.ID
+	if err != nil || wire.Command == "" {
+		cmd.decodeError = "invalid command"
+		return nil
+	}
+	cmd.Command = wire.Command
+	if len(wire.Params) == 0 {
+		return nil
+	}
+	// PHP 空关联数组会编码成 []。非空数组不能降级为无参数执行。
+	if wire.Params[0] == '[' && len(bytes.TrimSpace(wire.Params[1:len(wire.Params)-1])) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(wire.Params, &cmd.Params); err != nil {
+		cmd.Params = nil
+		cmd.decodeError = "invalid command params: expected object"
+	}
+	return nil
 }
 
 type pendingCommandsResponse struct {
