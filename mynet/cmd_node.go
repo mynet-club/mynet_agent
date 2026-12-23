@@ -346,7 +346,7 @@ func nodeClaim(args []string) int {
 
 // nodeClaimWithToken 免登录一次性引导 Token 认领路径（零用户 JWT 进终端）。
 //
-// 流程：本地生成密钥对 → 经本机 mynetd 中继调 POST /api/v1/system/node-claim（单次消费即焚）
+// 流程：本地生成密钥对或显式 --reuse-keys 复用原密钥 → 经本机 mynetd 中继调 POST /api/v1/system/node-claim（单次消费即焚）
 // → 拿到 node_id / tenant_id / back_pub_hex → 落盘 conf/online/<node_id>/（私钥 0600 + meta.json）
 // → 执行 mynet check 验收。重启 mynetd 后即可自动拉取 bundle 并上线。
 func nodeClaimWithToken(args []string) int {
@@ -354,6 +354,7 @@ func nodeClaimWithToken(args []string) int {
 	vpnType := "gnb"
 	nodeHint := ""
 	rebuildKeys := false
+	reuseKeys := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--token":
@@ -374,6 +375,8 @@ func nodeClaimWithToken(args []string) int {
 				fmt.Fprintf(os.Stderr, "✗ --node 必须是数字节点 ID（得到 %q）\n", nodeHint)
 				return 2
 			}
+		case "--reuse-keys":
+			reuseKeys = true
 		case "--rebuild-keys":
 			rebuildKeys = true
 		case "--vpn-type":
@@ -399,7 +402,11 @@ func nodeClaimWithToken(args []string) int {
 
 	// 本机已有该节点的私钥：默认绝不动它。
 	// 换钥会让旧私钥作废、旧设备与已同步旧公钥的对端全部失联，必须显式 --rebuild-keys。
-	if nodeHint != "" && !rebuildKeys {
+	if reuseKeys && (rebuildKeys || nodeHint == "" || vpnType != "gnb") {
+		fmt.Fprintln(os.Stderr, "复用原密钥需要指定 GNB 节点，不能同时重建密钥")
+		return 2
+	}
+	if nodeHint != "" && !rebuildKeys && !reuseKeys {
 		if p := existingLocalKeyPath(nodeHint); p != "" {
 			fmt.Fprintf(os.Stderr, "✗ 本机已有该设备的密钥：%s\n", p)
 			fmt.Fprintln(os.Stderr, "  认领会重新生成密钥并替换它，旧私钥随即失效、旧设备与已同步旧公钥的对端会失联。")
@@ -408,10 +415,16 @@ func nodeClaimWithToken(args []string) int {
 		}
 	}
 
-	// 1) 仅在本机生成私钥，绝不上传私钥
-	priv, pub, algo, err := keys.GenerateNodeKeys(vpnType)
+	var priv, pub, algo string
+	var err error
+	if reuseKeys {
+		pub, err = existingClaimPublicKey(nodeHint)
+		algo = "ed25519"
+	} else {
+		priv, pub, algo, err = keys.GenerateNodeKeys(vpnType)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "✗ 本地生成密钥对失败:", err)
+		fmt.Fprintln(os.Stderr, "✗ 准备本机密钥失败:", err)
 		return 1
 	}
 
@@ -460,6 +473,10 @@ func nodeClaimWithToken(args []string) int {
 		fmt.Fprintln(os.Stderr, "✗ 后端未返回完整的 node_id / back_pub_hex")
 		return 1
 	}
+	if reuseKeys && (nodeID != nodeHint || vpnType != "gnb") {
+		fmt.Fprintln(os.Stderr, "返回的节点与原密钥不匹配，未切换本机身份")
+		return 1
+	}
 	if tenantID == "" {
 		tenantID = "default"
 	}
@@ -479,7 +496,13 @@ func nodeClaimWithToken(args []string) int {
 		fmt.Fprintln(os.Stderr, "✗ 定位节点目录失败:", err)
 		return 1
 	}
-	if err := keys.WriteNodeKeys(dir, priv, pub, algo, nodeID, backPub); err != nil {
+	if reuseKeys {
+		// setup 只更新在线配置和节点元数据，原密钥文件保持不变。
+		err = keys.UpdateNodeMetaBackPub(dir, nodeID, backPub)
+	} else {
+		err = keys.WriteNodeKeys(dir, priv, pub, algo, nodeID, backPub)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "✗ 写入节点密钥失败:", err)
 		return 1
 	}
@@ -770,4 +793,31 @@ func cloudNodeVPN(rows []any, nodeID string) (string, error) {
 		return "", fmt.Errorf("不支持的设备 VPN 类型")
 	}
 	return "", fmt.Errorf("账号下找不到设备 %s", nodeID)
+}
+
+// existingClaimPublicKey 只复用指定在线节点的完整密钥对，不回退到其他节点或本地模式。
+func existingClaimPublicKey(nodeID string) (string, error) {
+	dir, err := utils.NodeRuntimePath(utils.NodeFormOnline, nodeID)
+	if err != nil {
+		return "", err
+	}
+	meta, err := keys.LoadNodeMeta(dir)
+	if err != nil || meta.NodeID != nodeID || meta.Algorithm != "ed25519" {
+		return "", fmt.Errorf("原密钥与节点不匹配，已停止绑定")
+	}
+	base := filepath.Join(dir, "security", nodeID)
+	priv, err := os.ReadFile(base + ".private")
+	if err != nil {
+		return "", fmt.Errorf("无法读取该节点原密钥，已停止绑定")
+	}
+	public, err := os.ReadFile(base + ".public")
+	pub := strings.TrimSpace(string(public))
+	if err != nil || pub == "" {
+		return "", fmt.Errorf("未找到该节点完整的原密钥，已停止绑定")
+	}
+	derived, err := keys.DerivePublicKeyFromPrivateHex(string(priv), meta.Algorithm)
+	if err != nil || !strings.EqualFold(derived, pub) {
+		return "", fmt.Errorf("原密钥校验失败，已停止绑定")
+	}
+	return pub, nil
 }
