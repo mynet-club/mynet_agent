@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,8 @@ func TestDesktopOAuthLocalBoundary(t *testing.T) {
 			proof, ticket := strings.Repeat("b", 64), strings.Repeat("a", 64)
 			state := strings.Repeat("c", 64)
 			base := map[string]string{"google": "https://accounts.google.com/o/oauth2/v2/auth", "github": "https://github.com/login/oauth/authorize"}[provider]
-			authURL := base + "?client_id=test&code_challenge=challenge&code_challenge_method=S256&state=" + state + "&redirect_uri=http://127.0.0.1:8096/oauth/" + provider + "/callback"
+			scope := map[string]string{"google": "openid email profile", "github": "read:user user:email"}[provider]
+			authURL := base + "?client_id=test&response_type=code&scope=" + url.QueryEscape(scope) + "&code_challenge=challenge&code_challenge_method=S256&state=" + state + "&redirect_uri=http://127.0.0.1:8096/oauth/" + provider + "/callback"
 			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/v1/relay" || r.Header.Get("X-Tenant-ID") != "123" || r.Header.Get("Accept") != "application/json" || strings.Contains(r.RequestURI, proof) {
 					t.Error("wrong relay or tenant")
@@ -151,6 +153,29 @@ func testLoopback(s *Server, gateway string, ttl time.Duration) *desktopLogin {
 	return l
 }
 
+func TestDesktopOAuthProviderStateRequiresContractURL(t *testing.T) {
+	state := strings.Repeat("e", 64)
+	valid := "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&response_type=code&scope=openid+email+profile&code_challenge=challenge&code_challenge_method=S256&state=" + state + "&redirect_uri=http://127.0.0.1:8096/oauth/google/callback"
+	if got := providerState(valid, "google"); got != state {
+		t.Fatalf("valid Google URL rejected: %q", got)
+	}
+	for _, bad := range []string{
+		strings.Replace(valid, "response_type=code", "response_type=token", 1),
+		strings.Replace(valid, "scope=openid+email+profile", "scope=openid", 1),
+		strings.Replace(valid, "code_challenge_method=S256", "code_challenge_method=plain", 1),
+		strings.Replace(valid, "redirect_uri=http://127.0.0.1:8096/oauth/google/callback", "redirect_uri=http://localhost:8096/oauth/google/callback", 1),
+		strings.Replace(valid, "state="+state, "state=short", 1),
+		strings.Replace(valid, "response_type=code", "response_type=code&response_type=code", 1),
+	} {
+		if got := providerState(bad, "google"); got != "" {
+			t.Fatalf("invalid URL accepted: %q", bad)
+		}
+	}
+	if got := providerState(valid, "github"); got != "" {
+		t.Fatal("Google URL accepted for GitHub")
+	}
+}
+
 func TestDesktopOAuthCancelAndExpiry(t *testing.T) {
 	s := newTestServer(t)
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,6 +204,74 @@ func TestDesktopOAuthCancelAndExpiry(t *testing.T) {
 	}
 	if post("wait") != 409 || post("cancel") != 200 || <-result != 410 {
 		t.Fatal("cancel must wake single waiter")
+	}
+}
+
+func TestDesktopOAuthWaitDisconnectCancelsCloudTicket(t *testing.T) {
+	s := newTestServer(t)
+	proof, ticket, state := strings.Repeat("b", 64), strings.Repeat("a", 64), strings.Repeat("d", 64)
+	authURL := "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&response_type=code&scope=openid+email+profile&code_challenge=challenge&code_challenge_method=S256&state=" + state + "&redirect_uri=http://127.0.0.1:8096/oauth/google/callback"
+	cancelled := make(chan struct{}, 1)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Query().Get("path"), desktopPrefix) {
+		case "providers":
+			w.Write([]byte(`{"providers":["google"]}`))
+		case "start":
+			w.WriteHeader(201)
+			json.NewEncoder(w).Encode(map[string]any{"ticket": ticket, "proof": proof, "authorize_url": authURL, "expires_in": 180})
+		case "cancel":
+			cancelled <- struct{}{}
+			w.Write([]byte(`{"status":"cancelled"}`))
+		default:
+			t.Error("unexpected exchange")
+		}
+	}))
+	defer gw.Close()
+	t.Setenv("MYNET_GATEWAYS", gw.URL)
+
+	var start struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(wizardReq(t, s, http.MethodPost, "/api/v1/wizard/oauth/loopback/start",
+		`{"tenant_id":"123","provider":"google"}`).Body.Bytes(), &start); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"handle":"` + start.Data["handle"] + `"}`
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/wizard/oauth/loopback/wait", strings.NewReader(body)).WithContext(ctx)
+	req.Host = "127.0.0.1:8096"
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		s.mux.ServeHTTP(rec, req)
+		close(done)
+	}()
+	v, ok := s.desktopLogins.Load(state)
+	if !ok {
+		t.Fatal("start did not retain loopback state")
+	}
+	login := v.(*desktopLogin)
+	deadline := time.Now().Add(time.Second)
+	for !login.waiting.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("wait never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+		if rec.Code != 410 {
+			t.Fatalf("wait status=%d", rec.Code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not return")
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("wait disconnect did not cancel cloud ticket")
 	}
 }
 

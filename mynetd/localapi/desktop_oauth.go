@@ -36,7 +36,13 @@ func providerState(raw, provider string) string {
 		return ""
 	}
 	q, err := url.ParseQuery(strings.TrimPrefix(raw, target+"?"))
-	if err != nil || !desktopNonce.MatchString(q.Get("state")) || q.Get("redirect_uri") != "http://"+loopback+"/oauth/"+provider+"/callback" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || q.Get("client_id") == "" {
+	scopes := map[string][]string{
+		"google": {"openid", "email", "profile"},
+		"github": {"read:user", "user:email"},
+	}[provider]
+	if err != nil || !desktopNonce.MatchString(q.Get("state")) || q.Get("redirect_uri") != "http://"+loopback+"/oauth/"+provider+"/callback" ||
+		q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" ||
+		q.Get("client_id") == "" || !oauthScopeHasAll(q.Get("scope"), scopes) {
 		return ""
 	}
 	for _, values := range q {
@@ -45,6 +51,23 @@ func providerState(raw, provider string) string {
 		}
 	}
 	return q.Get("state")
+}
+
+func oauthScopeHasAll(scope string, want []string) bool {
+	got := strings.Fields(scope)
+	for _, w := range want {
+		found := false
+		for _, g := range got {
+			if g == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // No browser cookies or GUI credentials are needed on the cross-site redirect.
@@ -197,6 +220,15 @@ func (s *Server) handleDesktopOAuth(w http.ResponseWriter, r *http.Request) {
 		defer context.AfterFunc(login.done, cancel)()
 		select {
 		case <-ctx.Done():
+			// The GUI cancels its wait by aborting this request. It may not get a
+			// chance to send the explicit cancel request before the record below
+			// is dropped, so revoke the cloud ticket using an independent context.
+			// Timeout is harmless here: the server already expires the ticket.
+			if login.done.Err() == nil {
+				cancelCtx, cancelCloud := context.WithTimeout(context.Background(), 5*time.Second)
+				login.send(cancelCtx, "cancel", "", "")
+				cancelCloud()
+			}
 			fail(410, "登录已取消或超时")
 			return
 		case value = <-login.callback:
@@ -232,6 +264,10 @@ func (s *Server) handleDesktopOAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "providers":
+		if status != http.StatusOK {
+			fail(502, "授权响应无效")
+			return
+		}
 		providers := []string{}
 		for _, p := range out.Providers {
 			if p == "google" || p == "github" {
@@ -257,13 +293,13 @@ func (s *Server) handleDesktopOAuth(w http.ResponseWriter, r *http.Request) {
 		context.AfterFunc(login.done, func() { s.desktopLogins.CompareAndDelete(login.state, login) })
 		ok(map[string]string{"handle": login.handle, "authorize_url": out.URL})
 	case "cancel":
-		if out.Status != "cancelled" {
+		if status != http.StatusOK || out.Status != "cancelled" {
 			fail(502, "无法确认取消")
 			return
 		}
 		ok(map[string]string{"status": "cancelled"})
 	case "complete":
-		if out.Status != "completed" || len(out.Session) == 0 || ctx.Err() != nil || login.done.Err() != nil || !s.desktopLogins.CompareAndDelete(login.state, login) {
+		if status != http.StatusOK || out.Status != "completed" || len(out.Session) == 0 || ctx.Err() != nil || login.done.Err() != nil || !s.desktopLogins.CompareAndDelete(login.state, login) {
 			fail(502, "登录会话无效")
 			return
 		}
