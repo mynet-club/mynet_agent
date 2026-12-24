@@ -136,8 +136,8 @@ def main() -> int:
                                      dir=os.environ.get("TMPDIR", "/tmp")))
     evidence.chmod(0o700)
     variant = os.environ.get("MYNET_P66_PAIR_VARIANT", "budget")
-    if variant not in {"budget", "rate", "gui"}:
-        raise ValueError("MYNET_P66_PAIR_VARIANT must be budget, rate or gui")
+    if variant not in {"budget", "rate", "gui", "takeover"}:
+        raise ValueError("MYNET_P66_PAIR_VARIANT must be budget, rate, gui or takeover")
     home, temp_root = evidence / "home", evidence / "tmp"
     home.mkdir(mode=0o700)
     temp_root.mkdir(mode=0o700)
@@ -156,6 +156,7 @@ def main() -> int:
     gui_mac_process: subprocess.Popen | None = None
     facts: dict = {}
     gui_facts: dict = {}
+    originals = {}
     api_sources: list = []
     exit_code = 125
     start = time.time()
@@ -166,7 +167,7 @@ def main() -> int:
                 UTC_TESTS / "managed_rate_fixture.py",
                 API / "tests/fixtures/utc-core-sync.php",
                 API / "vendor/autoload.php"]
-    if variant == "gui":
+    if variant in {"gui", "takeover"}:
         required.extend([GUI / "node_modules/.bin/vitest",
                          GUI / "src/services/local/__tests__/p66GuiManagerRuntime.integration.test.ts",
                          ROOT / "cmd/mynetd/p66_gui_utc_manager_helper_test.go"])
@@ -201,6 +202,8 @@ def main() -> int:
             harness_children.append(process)
             return process
         process = real_harness_start(harness, *args, **kwargs)
+        if variant == "takeover" and args and args[0] in {"n178", "n182"}:
+            originals[args[0]] = (harness, process, Path(kwargs["config"]))
         tracked.append(process)
         harness_children.append(process)
         if variant == "gui" and args and args[0] == "mac":
@@ -211,6 +214,46 @@ def main() -> int:
         if variant == "gui" and not gui_session:
             start_gui_test()
         return real_verify_bidir_udp(*args, **kwargs)
+
+    def takeover_probe(root, _stack, send_a, port_a, receive_b, port_b, _data1):
+        # The harness has already verified both directions with the old clients.
+        core_log = root / "core.log"
+        previous = core_log.read_text()
+        old_matches = set(re.findall(r"global rendezvous START pair=1001 gen=1 match=(\d+)", previous))
+        if not old_matches or set(originals) != {"n178", "n182"}:
+            raise AssertionError("missing active original pair")
+        retired = {}
+        for node, (harness, child, _) in originals.items():
+            harness.stop(child)
+            retired[node] = {"pid": child.pid, "exit": child.wait(timeout=10)}
+            if child.returncode != 0:
+                raise AssertionError(f"{node} did not exit cleanly")
+        gui_facts.update(retired=retired, previous_matches=sorted(old_matches))
+        for node in ("n178", "n182"):
+            harness, _, config = originals[node]
+            replacement = launch_gui_helper(root, node, config)
+            harness.processes.append(replacement)
+            tracked.append(replacement)
+            harness_children.append(replacement)
+        start_gui_test()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            common = set(re.findall(r"global rendezvous START pair=1001 gen=1 match=(\d+)",
+                                    core_log.read_text()[len(previous):])) - old_matches
+            for side, helper in enumerate(gui_helpers):
+                log = helper["log"].read_text(errors="replace")
+                if f"material bundle installed pair=1001 gen=1 side={side} window=1 " not in log:
+                    common.clear()
+                common.intersection_update(re.findall(
+                    r"state=START request=\d+ pair=1001 gen=1 match=(\d+)", log))
+            if common:
+                gui_facts.update(replacement_matches=sorted(common))
+                break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError("no fresh shared Core START with both material sides")
+        finish_gui_probe(send_a, port_a, receive_b, port_b)
+        print("PASS runtime manager takeover restored bidirectional payloads after old process exit")
 
     def capture_port():
         port = real_free_port()
@@ -351,12 +394,7 @@ def main() -> int:
             time.sleep(0.05)
 
     def finish_gui_probe(send_a, port_a, receive_b, port_b):
-        unique_ab, unique_ba = b"P66_A_B_" + os.urandom(16), b"P66_B_A_" + os.urandom(16)
-        send_a.sendto(unique_ab, ("127.0.0.1", port_a))
-        delivered_ab = receive_b.recv(2048)
-        receive_b.sendto(unique_ba, ("127.0.0.1", port_b))
-        delivered_ba = send_a.recv(2048)
-        payload_ok = delivered_ab == unique_ab and delivered_ba == unique_ba
+        real_verify_bidir_udp(send_a, port_a, receive_b, port_b, "GUI manager pair", timeout=6)
 
         if len(api_sources) != 1:
             raise AssertionError(f"expected one isolated Laravel source, got {len(api_sources)}")
@@ -433,8 +471,8 @@ def main() -> int:
         gui_facts.update(vitest_command=gui_session["command"],
                          vitest_elapsed_seconds=round(time.monotonic() - gui_session["started"], 3),
                          vitest_exit=process.returncode, vitest_summary=filtered_vitest)
-        if process.returncode != 0 or not payload_ok:
-            raise RuntimeError(f"GUI manager chain or bidirectional payload assertion failed exit={process.returncode} payload_ok={payload_ok}")
+        if process.returncode != 0:
+            raise RuntimeError(f"GUI manager chain or bidirectional payload assertion failed exit={process.returncode}")
         rows = []
         for row in gui_helpers:
             child = row["process"]
@@ -452,7 +490,7 @@ def main() -> int:
             rows.append({"node": row["node"], "helper_pid": child.pid, "helper_exit": child_exit,
                          "status": status, "command": row["command"], "log": str(row["log"])})
         gui_facts.update(helpers=rows, gui_command=gui_session["command"], gui_exit=process.returncode,
-                         unique_payload_ab=payload_ok, unique_payload_ba=payload_ok,
+                         unique_payload_ab=True, unique_payload_ba=True,
                          manager_children_stopped=True)
         if gui_harness is not None and gui_mac_process is not None and gui_mac_process.poll() is None:
             gui_harness.stop(gui_mac_process)
@@ -497,10 +535,13 @@ def main() -> int:
                 e2e.Harness.start = capture_client_start
                 e2e.free_port = capture_port
                 rate_fixture.LaravelRateSource = InventoryLaravelRateSource
-                if variant == "gui":
+                if variant in {"gui", "takeover"}:
                     def run_with_gui_probe(run_root, args, stack):
-                        args.gnb_probe = gui_probe
-                        e2e.verify_bidir_udp = capture_verify_bidir_udp
+                        if variant == "gui":
+                            args.gnb_probe = gui_probe
+                            e2e.verify_bidir_udp = capture_verify_bidir_udp
+                        else:
+                            args.gnb_probe = takeover_probe
                         return real_e2e_run(run_root, args, stack)
                     e2e.run = run_with_gui_probe
                 sys.argv = helper_command[1:]
@@ -591,12 +632,14 @@ def main() -> int:
                    "PASS 1 Mbps Pair throttled, 150 unique 900-byte payloads",
                    "PASS managed mTLS snapshot to both live Relay rate buckets; both pairs still forward",
                    "PASS zero stops only the exhausted pair; empty snapshot stops the remaining pair"]
-    else:
+    elif variant in {"gui", "takeover"}:
         markers = ["PASS Step 1:", "PASS Step 2:",
                    "PASS GUI localApi enabled two real Agent managers and stopped both processes",
                    "PASS same pair forwarded distinct payloads in both directions while managers ran",
                    "PASS Laravel empty snapshot revoked both live Relay lanes while original manager PIDs remained active",
                    "PASS distinct post-revoke probes delivered zero packets in either direction"]
+        if variant == "takeover":
+            markers.append("PASS runtime manager takeover restored bidirectional payloads")
     output = log_path.read_text(errors="replace")
     found = [marker for marker in markers if marker in output]
     lease_rows = facts.get("endpoint_lease_install_lines", [])
@@ -653,7 +696,13 @@ def main() -> int:
             facts.get("gui_runtime", {}).get("denied_ba_delivered") == 0 and
             facts.get("gui_runtime", {}).get("vitest_exit") == 0)
         facts_ok = common_facts_ok and gui_ok
-    passed = exit_code == 0 and len(found) == len(markers) and facts_ok
+        if variant == "takeover":
+            runtime = facts.get("gui_runtime", {})
+            facts_ok = (facts_ok and approvals_revoked and bool(runtime.get("replacement_matches"))
+                        and len(runtime.get("retired", {})) == 2
+                        and any("Tests  1 passed (1)" in line for line in runtime.get("vitest_summary", [])))
+    passed = (exit_code == 0 and len(found) == len(markers) and facts_ok
+              and before == after and run_root is not None and not run_root.exists())
 
     artifact_paths = [Path(__file__), UTC_TESTS / "test_multi_control_edge_rendezvous.py",
                       UTC_TESTS / "managed_rate_fixture.py", UTC_TESTS / "test_control_data_separation.py",
@@ -689,7 +738,7 @@ def main() -> int:
              "- Inputs and changed-file hashes: inputs.json, after.json. Artifact hashes: artifact-sha256.json."]
     (evidence / "INDEX.md").write_text("\n".join(index) + "\n")
     original_stdout.write(str(evidence / "INDEX.md") + "\n")
-    return 0 if passed and before == after and (run_root is None or not run_root.exists()) else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

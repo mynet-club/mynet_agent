@@ -135,3 +135,19 @@ P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔
 - p66pair-runtime.q231dazz 和 p66pair-runtime.cqsx2cg5 是已建链后替换客户端的失败记录，出现位置失效和材料获取失败。p66pair-runtime.2ehv2ew4 的冻结输入发生变化，不计验收。最终冷启动通过，未证明运行中接管成功。
 
 **收口边界**。已验证真实管理器、租约两侧安装、双向数据、撤销停流、限速与计量。GUI 采用真实服务客户端，未挂载桌面外壳；active 回调和本机凭据为夹具。真实 UTC 场景用预置审批和策略快照撤销，未把 GUI 自助 pair/revoke 与真实 Core 分配接到同一用户会话。限速测试没有实测默认 100 Mbps 的稳态吞吐。后续优先贯通该自助链及运行中接管，不将隔离 UDP 探针扩展为 GNB 真机验收结论。P6.5 尾项保持独立。
+
+## P6.6 同会话自助管理与运行中接管
+
+GUI 的 Vitest 调用真实 localApi，经回环 Cookie、Origin 和 POST /api/v1/utc/actions 进入公共 Client.Execute。Agent 记录意图、查找审批修订、下载并投影配置，管理器负责启停。测试的本机凭据、活动账号回调及 Go 到 Laravel 的 JSONL 传输为夹具。Laravel 使用真实 Sanctum 会话、SQLite、资格检查和策略。管理面以 mTLS 调用 Core。Core 分配 ID，Relay 执行已应用的许可。GUI 不根据进程状态判断连通。
+
+| 隔离场景 | 已核对结果 | 边界 |
+| --- | --- | --- |
+| 自助管理 | p66self-core.c4ta7cyd，Go、Vitest、PHPUnit 各 1 项通过，PHPUnit 50 断言。队头阻塞返回 UTC_SYNC_PENDING，调度投递后重试。A-B 重复请求保持 1646680006777269，A-C 为 6002375467048579。默认 100 Mbps 和 10^15 字节，显式 250 Mbps 和 2×10^15 字节。撤销后 Core 两对四侧 revision=2、state=0。 | 阻塞反例由 PHP 桥在首次请求内执行。enable 连接隔离监听器。未证明动态配对租约或流量。 |
+| 双端接管 | p66pair-runtime.dsr3ao0_，外层退出 0，7/7 观测点，冻结与恢复一致。旧 PID 2601、2602 均退出 0；新管理器两侧重新安装 1001 gen=1 window=1，Core 与两端 START 匹配从 3 变为 11。双向实收，策略撤回后双向新探针均未送达，再由 GUI 停止。 | 使用预置审批和 Laravel 快照撤回。未计量动态 ID。zgrj83ju 冻结不一致，旧索引误报，已排除。 |
+| 同库 managed 同步 | p66self-core.8kreu3jq 失败，首次访问时审批表尚不存在，观测不到两个动态 ID 的有效快照。进程、运行目录已回收。 | 不计通过。桌面外壳、真机和线上均未验证。 |
+
+旧接管测试在单次收包超时后过早取消。新入口等待旧实例退出、双方材料安装及同一新 START，再有界验证双向载荷。Core 的 material_authorize 可因许可、有效期、APPLIED 摘要等检查返回 4。旧记录无法唯一定位该分支，本轮未复现永久材料失效，未改 UTC 的拒绝或校验语义。
+
+在 Agent 仓分别使用 python3 scripts/test_p66_utc_self_pair_live_core.py 和 MYNET_P66_PAIR_VARIANT=takeover python3 scripts/test_p66_utc_pair_budget_revoke.py。证据根沿用上节，核对 INDEX.md、core-live-pair-state.json、runtime-facts.json 和具名日志。自助入口在验收后整理了临时密钥回收和诊断，未重跑。失败的共享库草稿不进入默认入口。
+
+P6.6 尚未收口。下一步在临时库建表完成后才允许 CoreSync 访问，以真实动态 ID 的有效快照、managed_sync 写入的 pair_policy、Core 热加载、Relay APPLIED、两侧材料与双向数据作为逐级条件，最后由同一会话撤销并验证停流。P6.5 三项继续独立跟踪。

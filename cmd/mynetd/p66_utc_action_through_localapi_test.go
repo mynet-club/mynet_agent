@@ -431,7 +431,7 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	defer edgeListener.Close()
 	bridge, err := startP66PairLaravel(ctx, apiRoot, phpHome, phpunit, edgeAddress)
 	if err != nil {
-		t.Fatal("start isolated Laravel pair bridge failed")
+		t.Fatalf("start isolated Laravel pair bridge failed: %v", err)
 	}
 	defer bridge.Close()
 
@@ -558,6 +558,7 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	vitestStarted := time.Now()
 	if err := cmd.Run(); err != nil {
 		_ = bridge.Finish()
+		t.Logf("P66 Laravel bridge sanitized summary: %s", safeP66BridgeDiagnostics(bridge.output.String()))
 		reason := "unknown"
 		if match := regexpP66LocalReason.FindStringSubmatch(vitestOutput.String()); len(match) == 2 {
 			reason = match[1]
@@ -565,6 +566,7 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 		mu.Lock()
 		routeTrace := append([]string(nil), calls...)
 		mu.Unlock()
+		t.Logf("P66 GUI action failure detail: %s", p66LocalActionFailure(vitestOutput.String()))
 		t.Fatalf("GUI pair action bridge failed: child_status=nonzero local_reason=%s routes=%v manager_enabled=%t running=%t peers=%d", reason, routeTrace, manager.Status().Enabled, manager.Status().Running, len(manager.Status().Peers))
 	}
 	t.Logf("nested Vitest command=vitest %s elapsed_ms=%d exit=0", strings.Join(vitestArgs, " "), time.Since(vitestStarted).Milliseconds())
@@ -579,11 +581,23 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	}
 	t.Log("nested Laravel PHPUnit summary: " + phpSummary)
 	quotaSummary := regexp.MustCompile(`P66_DB_SUMMARY ensure_calls=(\d+) policy_count=(\d+) default_mbps=(\d+) default_bytes=(\d+) explicit_mbps=(\d+) explicit_bytes=(\d+)`).FindStringSubmatch(bridge.output.String())
-	wantQuotaSummary := []string{"2", "2", "100", "1000000000000000", "250", "2000000000000000"}
+	wantEnsureCalls := "2"
+	if strings.Contains(bridge.output.String(), "P66_LIVE_CORE_PAIR_RESPONSE_COUNT 2") {
+		wantEnsureCalls = "0"
+		t.Log("live Core admin mTLS returned two distinct pair IDs; no frame count inferred from route success")
+	}
+	wantQuotaSummary := []string{wantEnsureCalls, "2", "100", "1000000000000000", "250", "2000000000000000"}
 	if len(quotaSummary) != len(wantQuotaSummary)+1 || !reflect.DeepEqual(quotaSummary[1:], wantQuotaSummary) {
 		t.Fatal("Laravel database quota summary missing or inconsistent")
 	}
 	t.Logf("Laravel DB assertions: ensure_calls=%s policy_count=%s default=%s Mbps/%s bytes explicit=%s Mbps/%s bytes", quotaSummary[1], quotaSummary[2], quotaSummary[3], quotaSummary[4], quotaSummary[5], quotaSummary[6])
+	for _, line := range strings.Split(bridge.output.String(), "\n") {
+		if strings.HasPrefix(line, "P66_LIVE_CORE_PAIR_RESPONSE_COUNT ") ||
+			strings.HasPrefix(line, "P66_LIVE_CORE_DESIRED ") ||
+			strings.HasPrefix(line, "P66_DB_SUMMARY ") {
+			t.Log(line)
+		}
+	}
 	status := manager.Status()
 	_, activeConfigErr := os.Stat(utcConfigPath())
 	if status.Enabled || status.Running || len(status.Peers) != 0 || activeConfigErr == nil {
@@ -658,6 +672,20 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	t.Log("single Laravel DB pair sequence completed; final projection archived, refs retained, manager restart stayed disabled")
 }
 
+func safeP66BridgeDiagnostics(output string) string {
+	var rows []string
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "P66 API route ") || strings.HasPrefix(line, "P66_DB_SUMMARY ") {
+			rows = append(rows, line)
+		}
+	}
+	if len(rows) > 12 {
+		rows = rows[len(rows)-12:]
+	}
+	return strings.Join(rows, " | ")
+}
+
 func containsP66(values []string, want string) bool {
 	for _, v := range values {
 		if v == want {
@@ -667,7 +695,7 @@ func containsP66(values []string, want string) bool {
 	return false
 }
 
-var regexpP66LocalReason = regexp.MustCompile(`local action rejected: ([A-Z_]+)`)
+var regexpP66LocalReason = regexp.MustCompile(`local action [a-z]+ peer=[0-9-]+ rejected: ([A-Z_0-9]+)`)
 
 func setupP66PairActionManager(t *testing.T, ctx context.Context, tenantID, userID string) *utcManager {
 	t.Helper()
@@ -737,6 +765,19 @@ func p66SafeTestSummary(output string) string {
 		return "missing named test summary"
 	}
 	return strings.Join(lines, " | ")
+}
+
+func p66LocalActionFailure(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "local action ") && strings.Contains(line, " rejected: ") {
+			if len(line) > 240 {
+				line = line[:240]
+			}
+			return line
+		}
+	}
+	return "no local action detail emitted"
 }
 
 type p66PairLaravel struct {
@@ -861,6 +902,13 @@ func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEd
 	cmd := exec.CommandContext(cmdCtx, phpunit, "--filter", "test_agent_pair_jsonl_bridge_keeps_one_database_and_session", "app/Modules/Utc/tests/Feature/P66PairActionBridgeTest.php")
 	cmd.Dir = apiRoot
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home, "APP_ENV=testing", "APP_CONFIG_CACHE=" + filepath.Join(home, "config.php"), "DB_CONNECTION=sqlite", "DB_DATABASE=:memory:", "DB_URL=", "UTC_P66_PAIR_BRIDGE=1", "MYNET_P66_LOOPBACK_EDGE=" + loopbackEdge}
+	for _, key := range []string{"MYNET_P66_CORE_ADMIN_ADDR", "MYNET_P66_CORE_ADMIN_CA",
+		"MYNET_P66_CORE_ADMIN_CERT", "MYNET_P66_CORE_ADMIN_KEY",
+		"MYNET_P66_CORE_SPKI_3764021915150631", "MYNET_P66_CORE_SPKI_3764021915150632"} {
+		if value := os.Getenv(key); value != "" {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
 	cmd.ExtraFiles = []*os.File{writeFD3}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -887,7 +935,7 @@ func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEd
 		_ = bridge.stdin.Close()
 		_ = bridge.fd3.Close()
 		_ = bridge.cmd.Wait()
-		return nil, errors.New("Laravel identity handshake missing")
+		return nil, fmt.Errorf("Laravel identity handshake missing: %s", safeP66BridgeDiagnostics(bridge.output.String()))
 	}
 	var hello struct {
 		Kind string `json:"kind"`
