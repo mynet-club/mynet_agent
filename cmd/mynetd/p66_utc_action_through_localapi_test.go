@@ -436,6 +436,23 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	defer bridge.Close()
 
 	manager := setupP66PairActionManager(t, ctx, bridge.identity.TenantID, bridge.identity.UserID)
+	runtimeDir := os.Getenv("MYNET_P66_RUNTIME")
+	if runtimeDir != "" {
+		defer manager.SetEnabled(false)
+		dir := filepath.Join(os.Getenv("MYNET_HOME"), "conf", "probe", "udp")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "node.conf"), []byte("listen "+os.Getenv("MYNET_P66_PORT")+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(runtimeDir, "ready"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !p66Gate(ctx, runtimeDir, "registered", 60*time.Second) {
+			t.Fatal("Core registration timeout")
+		}
+	}
 	var mu sync.Mutex
 	var calls []string
 	var executorProbe *p66ExecutorProbe
@@ -491,6 +508,13 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 		if err != nil {
 			return nil, 502, errors.New("isolated Laravel pair bridge request failed")
 		}
+		// Hold the successful revoke response until Relay denial is measured
+		// with the same live manager, before local empty projection can stop it.
+		if runtimeDir != "" && result.Status == 200 && strings.HasSuffix(path, "/revoke") {
+			if !p66Gate(ctx, runtimeDir, "denied", 19*time.Second) {
+				return nil, 504, errors.New("missing Relay denial")
+			}
+		}
 		raw, err := json.Marshal(result.JSON)
 		if err != nil {
 			return nil, 502, err
@@ -524,6 +548,14 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 		if executeErr == nil && action.Operation == "enable" {
 			mu.Lock()
 			previous := executorProbe
+			if runtimeDir != "" {
+				mu.Unlock()
+				peers := manager.Status().Peers
+				if len(peers) != 1 {
+					return out, errors.New("missing projected peer")
+				}
+				return out, os.WriteFile(filepath.Join(runtimeDir, "bind"), []byte(peers[0].UDPBind), 0600)
+			}
 			mu.Unlock()
 			probe, probeErr := runP66ExecutorProbe(actionCtx, utcdBinary, utcConfigPath(), manager, edgeListener, previous)
 			mu.Lock()
@@ -553,6 +585,11 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	cmd := exec.CommandContext(vitestCtx, vitest, vitestArgs...)
 	cmd.Dir = guiRoot
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "MYNET_P66_BRIDGE_URL=" + baseURL, "NODE_ENV=test"}
+	if runtimeDir != "" {
+		cmd.Env = append(cmd.Env, "MYNET_P66_RUNTIME="+runtimeDir)
+		vitestArgs = append(vitestArgs, "-t", "holds a self-service pair")
+		cmd.Args = append([]string{vitest}, vitestArgs...)
+	}
 	var vitestOutput bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &vitestOutput, &vitestOutput
 	vitestStarted := time.Now()
@@ -580,6 +617,15 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 		t.Fatalf("nested PHPUnit named test summary missing or failed: %s", phpSummary)
 	}
 	t.Log("nested Laravel PHPUnit summary: " + phpSummary)
+	if runtimeDir != "" {
+		revoked := regexp.MustCompile(`P66_DYNAMIC_REVOKED [1-9][0-9]+`).FindString(bridge.output.String())
+		st := manager.Status()
+		if revoked == "" || len(checkedStates) != 1 || len(checkFailures) != 0 || st.Enabled || st.Running || len(st.Peers) != 0 {
+			t.Fatal("dynamic revoke or projection incomplete")
+		}
+		t.Log(revoked, "projection checked and manager stopped")
+		return
+	}
 	quotaSummary := regexp.MustCompile(`P66_DB_SUMMARY ensure_calls=(\d+) policy_count=(\d+) default_mbps=(\d+) default_bytes=(\d+) explicit_mbps=(\d+) explicit_bytes=(\d+)`).FindStringSubmatch(bridge.output.String())
 	wantEnsureCalls := "2"
 	if strings.Contains(bridge.output.String(), "P66_LIVE_CORE_PAIR_RESPONSE_COUNT 2") {
@@ -893,6 +939,17 @@ func p66ListenerReleased(address string) bool {
 	return false
 }
 
+func p66Gate(ctx context.Context, dir, name string, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
 func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEdge string) (*p66PairLaravel, error) {
 	readFD3, writeFD3, err := os.Pipe()
 	if err != nil {
@@ -901,8 +958,23 @@ func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEd
 	cmdCtx, cancel := context.WithTimeout(ctx, 190*time.Second)
 	cmd := exec.CommandContext(cmdCtx, phpunit, "--filter", "test_agent_pair_jsonl_bridge_keeps_one_database_and_session", "app/Modules/Utc/tests/Feature/P66PairActionBridgeTest.php")
 	cmd.Dir = apiRoot
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home, "APP_ENV=testing", "APP_CONFIG_CACHE=" + filepath.Join(home, "config.php"), "DB_CONNECTION=sqlite", "DB_DATABASE=:memory:", "DB_URL=", "UTC_P66_PAIR_BRIDGE=1", "MYNET_P66_LOOPBACK_EDGE=" + loopbackEdge}
-	for _, key := range []string{"MYNET_P66_CORE_ADMIN_ADDR", "MYNET_P66_CORE_ADMIN_CA",
+	db := ":memory:"
+	if dir := os.Getenv("MYNET_P66_RUNTIME"); dir != "" {
+		st, err := os.Lstat(dir)
+		if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 || filepath.Dir(dir) != "/tmp" || !strings.HasPrefix(filepath.Base(dir), "utc-multi-ctrl-") {
+			return nil, errors.New("invalid private UTC runtime")
+		}
+		db = filepath.Join(dir, "api.sqlite")
+		f, err := os.OpenFile(db, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err = f.Close(); err != nil {
+			return nil, err
+		}
+	}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home, "APP_ENV=testing", "APP_CONFIG_CACHE=" + filepath.Join(home, "config.php"), "DB_CONNECTION=sqlite", "DB_DATABASE=" + db, "DB_URL=", "UTC_P66_PAIR_BRIDGE=1", "MYNET_P66_LOOPBACK_EDGE=" + loopbackEdge}
+	for _, key := range []string{"MYNET_P66_RUNTIME", "MYNET_P66_EDGE_INVENTORY", "MYNET_P66_CONTROL", "MYNET_P66_CORE_ADMIN_ADDR", "MYNET_P66_CORE_ADMIN_CA",
 		"MYNET_P66_CORE_ADMIN_CERT", "MYNET_P66_CORE_ADMIN_KEY",
 		"MYNET_P66_CORE_SPKI_3764021915150631", "MYNET_P66_CORE_SPKI_3764021915150632"} {
 		if value := os.Getenv(key); value != "" {

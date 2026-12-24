@@ -151,3 +151,21 @@ GUI 的 Vitest 调用真实 localApi，经回环 Cookie、Origin 和 POST /api/v
 在 Agent 仓分别使用 python3 scripts/test_p66_utc_self_pair_live_core.py 和 MYNET_P66_PAIR_VARIANT=takeover python3 scripts/test_p66_utc_pair_budget_revoke.py。证据根沿用上节，核对 INDEX.md、core-live-pair-state.json、runtime-facts.json 和具名日志。自助入口在验收后整理了临时密钥回收和诊断，未重跑。失败的共享库草稿不进入默认入口。
 
 P6.6 尚未收口。下一步在临时库建表完成后才允许 CoreSync 访问，以真实动态 ID 的有效快照、managed_sync 写入的 pair_policy、Core 热加载、Relay APPLIED、两侧材料与双向数据作为逐级条件，最后由同一会话撤销并验证停流。P6.5 三项继续独立跟踪。
+
+## P6.6 同库动态配对贯通（2026-12-24）
+
+本节更新上一节的 managed 阻塞结论。运行入口为 Agent 仓的 `python3 -B scripts/test_p66_utc_self_pair_live_core.py --managed`。需要相邻 API、GUI、UTC 仓和上节的本机依赖。该模式只运行动态用例，旧多对端用例被 Vitest 筛掉。未传参数时沿用原管理面测试。
+
+**根因和修复**。PHPUnit 的 Tests/TestCase 以独占锁优化单进程 SQLite，原脚本又在建表前放行 CoreSync。两个独立 PHP 进程因而无法在活动窗口可靠地共享数据库。新入口由 Go 排他创建私有空库，PHPUnit 建表后只为该测试重开 SQLite 连接，验证 normal 锁并开启 WAL。第二个连接只读核验四个测试 Edge、零审批，再启动 Core。CoreSync 通过回环 mTLS 校验实际客户端指纹，调用 Laravel 内部接口。启动模板中无关的测试 ID 不作断言依据。动态目标没有预置审批、许可或材料。
+
+| 阶段 | 同一配对 3212758211527027 的实际证据 |
+| --- | --- |
+| GUI → 公共 Agent | Vitest 通过真实 localApi、Cookie、Origin 和回环 HTTP 请求 actions。Execute 完成 pair、enable、revoke。Agent 投影通过 utcd --check，管理器启动 PID 58973。 |
+| Laravel → Core | 同一 Sanctum 用户及两个自有节点。Core 管理面 mTLS 分配 ID。快照 revision 8 为空，15 包含目标，17 仅列出撤销。有效策略为 100 Mbps、10^15 字节。 |
+| 签发和安装 | managed_sync 写入 pair.policy，Core 发布 gen=1、window=1。两端分别安装 side 0、1，Core 与双方 START 均为 match=3，跨两个 Ctrl。初次请求在策略就绪前被拒绝，后续请求成功。 |
+| Relay 与数据面 | Relay 1 应用代次 2→3，带宽日志 100 Mbps，两个方向均获准接入。两端各实收并校验 900 字节 UDP 载荷及来源地址。 |
+| GUI 撤销 | API 完成撤销后，测试桥暂缓返回给 Agent。Relay 1 撤销计数 0→2，采样时 APPLIED 已到 5。原 PID 58973、58978 仍存活，双向各发 12 个新探针，均收 0。放行响应后管理器停机，投影为空。 |
+
+**证据**。目录 `/var/folders/fy/391zlg_x2kz6g59nj729sddm0000gn/T/p66self-core.5y0u45vc/`。先看 INDEX.md 及 chain.jsonl，再对照 go-self-pair.log、core.log、peer.log、data1.log 和 api-http.log。Go 1、PHPUnit 1（23 断言）、Vitest 1 通过，旧用例 1 跳过，0 失败。外层退出 0，冻结前后一致，进程及临时运行目录已回收。3help5rc 缺少清理前的对端原始日志且少计筛掉的用例，ue8gp7tr 构建前变量错误，均不作最终验收依据。
+
+**边界**。本次同库动态配对的隔离验收通过。GUI 未挂载桌面窗口，活动账号与本机凭据为测试夹具，Agent 到 Laravel 由 JSONL 桥进入真实路由。A 使用管理器及真实签发身份，B 由测试环境登记独立证书并直接启动 utcd。UDP 探针替代 GNB 负载。未测稳态吞吐、实际业务计费、真机或线上环境。未修改产品授权、材料校验或重试策略。后续优先做同租户真实桌面双端验收，不重复本节。P6.5 仍独立跟踪。

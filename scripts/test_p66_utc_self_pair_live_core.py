@@ -54,6 +54,12 @@ def main() -> int:
     go_process: subprocess.Popen | None = None
     go_log_handle = None
     go_admin_port = 0
+    managed = None
+    if not __debug__:
+        raise RuntimeError("Python assertions required")
+    if "--managed" in sys.argv:
+        from p66_managed import ManagedPair
+        managed = ManagedPair(evidence, ports)
     result = 1
     started = time.time()
 
@@ -70,7 +76,26 @@ def main() -> int:
         return str(path)
 
     def capture_launch(stack, command, logpath, extra_env=None):
-        process = real_launch(stack, command, logpath, extra_env)
+        if managed:
+            if logpath.exists():
+                raise FileExistsError(logpath)
+            managed.record("launch", command=list(map(str, command)), cwd=os.getcwd(), log=logpath.name)
+            # Store only runtime text logs, never PKI or the SQLite database.
+            log = stack.enter_context((evidence / logpath.name).open("xb"))
+            process = subprocess.Popen(command, stdout=log, stderr=log, env={
+                **os.environ, "MN_UTC_CORE_AUTH_POOL_WORKER":"0", **(extra_env or {})})
+            os.symlink(log.name, logpath)
+            def stop():
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+            stack.callback(stop)
+        else:
+            process = real_launch(stack, command, logpath, extra_env)
         started_processes.append(process)
         return process
 
@@ -124,6 +149,23 @@ def main() -> int:
                    HOME=str(home), TMPDIR=str(temp_root))
         command = ["go", "test", "-count=1", "-timeout=220s", "-v", "-run",
                    "^TestP66GUIAxiosPairsThroughSingleLaravelProcess$", "./cmd/mynetd"]
+        if managed:
+            managed.configure(root, env)
+            binary = evidence / "p66.test"
+            build = ["go", "test", "-c", "-o", str(binary), "./cmd/mynetd"]
+            env["GOCACHE"] = subprocess.check_output(["go", "env", "GOCACHE"], text=True,
+                env={**env, "HOME": previous_home or str(home)}).strip()
+            with (evidence / "build.log").open("x") as log:
+                t0 = time.time()
+                rc = subprocess.run(build, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=200).returncode
+                arch = subprocess.check_output(["file", str(binary)], text=True).strip() if not rc else ""
+                managed.record("build", command=build, cwd=str(ROOT), started=t0, code=rc, arch=arch)
+                if not rc and os.uname().machine not in arch:
+                    raise RuntimeError("unexpected host architecture")
+                if rc or not binary.is_file():
+                    raise RuntimeError("Go build")
+            managed.utcd = env["MYNET_UTCD_CHECK_BINARY"]
+            command = [str(binary), "-test.v", "-test.timeout=180s", "-test.run", command[-2]]
         go_log_handle = (evidence / "go-self-pair.log").open("x", encoding="utf-8")
         go_log_handle.write("cwd=" + str(ROOT) + "\ncommand=" + json.dumps(command) + "\n")
         go_log_handle.write(f"target=127.0.0.1:{go_admin_port} auth=temporary-mTLS tenant=1\n")
@@ -134,7 +176,8 @@ def main() -> int:
 
     def run_with_real_core_probe(root, args, stack):
         def live_core_self_pair(_root, _stack, *_payload_args):
-            start_go_test(root)
+            if not managed:
+                start_go_test(root)
             try:
                 code = go_process.wait(timeout=240)
             except subprocess.TimeoutExpired:
@@ -155,6 +198,18 @@ def main() -> int:
                         "P66_LIVE_CORE_PAIR_RESPONSE_COUNT 2",
                         "P66_LIVE_CORE_DESIRED A=outbox B=HubAdminTransport.deliver C=HubAdminTransport.deliver scope=utc",
                         "P66_DB_SUMMARY ensure_calls=0 policy_count=2"]
+            if managed:
+                pair = next(iter(managed.active))
+                expected = required[:3] + ["holds a self-service pair for managed Relay traffic before revoke",
+                                           f"P66_DYNAMIC_REVOKED {pair} projection checked and manager stopped"]
+                if code or not all(key in output for key in expected) or "--- SKIP:" in output or "--- FAIL:" in output:
+                    raise RuntimeError("incomplete dynamic assertions")
+                if not re.search(r"Tests\s+1 passed \| 1 skipped \(2\)", output):
+                    raise RuntimeError("unexpected Vitest selection")
+                managed.record("suite", go_pass=1, gui_pass=1, php_pass=1, failed=0,
+                               gui_skipped=1, excluded="legacy pair-chain", pair=pair)
+                managed.complete = True
+                return
             misses = [marker for marker in required if marker not in output]
             if code != 0 or misses:
                 raise RuntimeError(f"live Core GUI pair bridge exit={code}; missing markers={misses}")
@@ -194,7 +249,11 @@ def main() -> int:
                 "raw_log": str(evidence / "go-self-pair.log"),
                 "limitations": ["data-plane payload for dynamically allocated Core pair is not asserted"]}, indent=2) + "\n")
 
-        args.gnb_probe = live_core_self_pair
+        if managed:
+            managed.start, managed.process, managed.finish = start_go_test, lambda: go_process, live_core_self_pair
+            args.laravel_source, args.managed_probe = managed.source, managed.probe
+        else:
+            args.gnb_probe = live_core_self_pair
         return real_run(root, args, stack)
 
     try:
@@ -211,6 +270,10 @@ def main() -> int:
                     "--edge-runner", str(UTC / "bin/macos/utc-edge"),
                     "--grant-runner", str(UTC / "bin/macos/utc"),
                     "--utcd", str(UTC / "bin/macos/utcd"), "--utc", str(UTC / "bin/macos/utc")]
+        if managed:
+            sys.argv += ["--laravel-rates", str(API)]
+            managed.record("entry", command=[sys.executable,"-B",str(Path(__file__).resolve()),"--managed"],
+                           embedded=sys.argv, cwd=os.getcwd())
         with log_path.open("x", encoding="utf-8") as log:
             original_out, original_err = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = log
@@ -236,10 +299,15 @@ def main() -> int:
         else:
             os.environ["TMPDIR"] = previous_tmpdir
 
+    if managed:
+        if not getattr(managed, "complete", False) or any(p.poll()!=0 for p in started_processes):
+            result = 1
+        managed.record("waited", exits=[[p.pid,p.poll()] for p in started_processes])
+        managed.events.close()
     all_stopped = all(process.poll() is not None for process in started_processes)
     if run_root is not None and run_root.exists() and all_stopped:
-        for name in ("core.log", "api-http.log"):
-            if (run_root / name).is_file():
+        for name in ("core.log", "api-http.log", "peer.log", "data1.log", "data2.log"):
+            if (run_root / name).is_file() and not (evidence / name).exists():
                 (evidence / name).write_text((run_root / name).read_text(errors="replace"))
         shutil.rmtree(run_root)
     cleaned = run_root is None or not run_root.exists()
@@ -251,17 +319,24 @@ def main() -> int:
                       API / "app/Modules/Utc/tests/Feature/P66PairActionBridgeTest.php",
                       UTC / "tests/test_multi_control_edge_rendezvous.py",
                       UTC / "bin/macos/utc-core", UTC / "bin/macos/utc-edge", UTC / "bin/macos/utcd"]
+    if managed:
+        artifact_files.extend([evidence / "p66.test", ROOT / "scripts/p66_managed.py",
+            GUI / "src/services/local/__tests__/p66UtcPairChain.integration.test.ts",
+            UTC / "tests/managed_rate_fixture.py", API / "tests/fixtures/utc-core-sync.php"])
     artifacts = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in artifact_files if path.is_file()}
     (evidence / "artifact-sha256.json").write_text(json.dumps(artifacts, indent=2) + "\n")
     lines = ["# P66 GUI self-pair live Core evidence", "",
+             ("- Dynamic suite: Go 1 PASS, PHPUnit 1 PASS, Vitest 1 PASS / 1 SKIP (legacy excluded), 0 FAIL."
+              if managed and result == 0 else "- See raw logs for individual assertions."),
              f"- {'PASS' if result == 0 and restored and all_stopped and cleaned else 'FAIL'} real Core admin mTLS GUI pair/revoke; exit={result}; worktree_restored={restored}",
              f"- raw UTC/Go logs={log_path}, {evidence / 'go-self-pair.log'}",
              f"- temporary admin key path={ (evidence / 'admin-key-location.txt').read_text().strip() if (evidence / 'admin-key-location.txt').is_file() else 'not-created' }; removed with run_root={cleaned}",
              f"- run_root cleaned={cleaned}; all tracked Core/edge/client processes exited={all_stopped}",
              f"- started={time.strftime('%FT%TZ', time.gmtime(started))} ended={time.strftime('%FT%TZ', time.gmtime())}",
              "- pair IDs are returned by real Core ENSURE_AD_PAIR and inserted into the same Laravel SQLite database.",
-             "- data-plane payload for the dynamically allocated Core pair remains outside this fixture."]
+             ("- Managed dynamic assertions in chain.jsonl. Only a complete suite is accepted." if managed else
+              "- data-plane payload for the dynamically allocated Core pair remains outside this fixture.")]
     (evidence / "INDEX.md").write_text("\n".join(lines) + "\n")
     print(evidence / "INDEX.md")
     return 0 if result == 0 and restored and all_stopped and cleaned else 1
