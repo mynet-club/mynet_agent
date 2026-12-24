@@ -186,3 +186,11 @@ P6.6 尚未收口。下一步在临时库建表完成后才允许 CoreSync 访�
 - GET actions 405 只证明路由存在。serveManagedGUI 优先加载受管版本，第一次切换仍返回旧页面。测试进程改用独立 MYNET_INSTALL_ROOT 后，两端实测入口 index-DeEfijpN.js、localApi-BwNZItsf.js 相同，后者含 /utc/actions。重开旧 WebView，操作前确认“申请配对”。服务重启后重新核对资源，Windows 临时环境项已恢复，Mac 原启动项未替换。
 - 两端在线节点同租户，保存的账号相同。Windows 经本机浏览器会话机制请求 enroll 返回 409 UTC_SESSION_CHANGED。登录状态仍为 true，但刷新凭据已于 12 月 23 日过期。需原账号重新登录并保持节点。Mac 独立 utcd 仍持有原桥，未接管。两端 GUI 配对、云端受理、配置投影、托管执行器、租约、双向 Relay 业务和撤销停流均待验。保留其他配对。
 - 私有证据与按端回滚命令见 /private/tmp/p66-device.oT1ax25h/INDEX.md。
+
+### P6.6 同租户真机双端（2026-12-24）
+
+Mac GUI 申请与撤销 → 本机 actions → 公共 Agent → Laravel 请求 30 → Core 配对 1067493801677578 → 双端管理器 utcd → Relay → GNB。Windows 原账号登录后通过本机 actions 注册和启用。修复新证书生效时差、Windows 空套接字等待、盘符路径和会话随机数。Mac 独立 utcd 交接时原桥短暂中断，管理器恢复原桥。
+
+- 第 13 代双端 bridge_up=1。组网 TCP 双向各 65536 字节，交叉 SHA-256 一致。同一会话 udp_to_tcp 3→85，tcp_to_udp 9→84。
+- GUI 断开后 approved rev1 → revoked rev2，双端 bridge_up=0，Windows Relay 数据连接消失，原桥仍在线。未核验服务端计量。Mac 残留租约仍显示有效，Windows 被撤销端空配置同步返回 409，需单独处理。真机主链已通，P6.6 仍有状态收敛缺口。
+- 证据 /private/tmp/p66-live.MP416moN/INDEX.md。Windows 测试服务使用独立 live 目录，未发布。

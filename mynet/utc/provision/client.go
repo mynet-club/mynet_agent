@@ -41,12 +41,38 @@ type Effective struct {
 
 var errUTCPending = errors.New("云端节点尚未就绪，请稍后重试")
 
-func verifyCA(bundle enrollment.UTCEnrollInstallRequest) error {
+// Wait for a freshly issued certificate to become valid on this device.
+// Never advance the verification clock or retry the enrollment request.
+func waitForValidity(ctx context.Context, start time.Time) error {
+	delay := time.Until(start)
+	if delay <= 0 {
+		return nil
+	}
+	if delay > 3*time.Second {
+		return errors.New("节点证书尚未生效，请核对本机与签发服务时间")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func verifyCA(ctx context.Context, bundle enrollment.UTCEnrollInstallRequest) error {
 	block, _ := pem.Decode([]byte(bundle.CertificatePEM))
 	roots := x509.NewCertPool()
 	if block != nil && roots.AppendCertsFromPEM([]byte(bundle.CAPEM)) {
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err == nil {
+			if err := waitForValidity(ctx, cert.NotBefore); err != nil {
+				return err
+			}
 			_, err = cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
 			if err == nil {
 				return nil
@@ -159,7 +185,7 @@ func (m Client) enroll(host Identity) error {
 	if !m.current() || bundle.Transport != m.Node || bundle.Node != m.Node {
 		return ErrAccount
 	}
-	if e = verifyCA(bundle.UTCEnrollInstallRequest); e != nil {
+	if e = verifyCA(m.Context, bundle.UTCEnrollInstallRequest); e != nil {
 		return e
 	}
 
