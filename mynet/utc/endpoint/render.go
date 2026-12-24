@@ -380,3 +380,16 @@ func parseNodeConfListenPort(raw string) int {
 	}
 	return 0
 }
+
+// NodeUDPTarget resolves only this node. A sibling's port must never be used.
+func NodeUDPTarget(dir string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "node.conf"))
+	if err != nil {
+		return "", err
+	}
+	port := parseNodeConfListenPort(string(raw))
+	if port == 0 {
+		return "", fmt.Errorf("当前节点缺少 GNB 监听端口")
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port), nil
+}

@@ -134,3 +134,32 @@ func TestEmbeddedLifecycle(t *testing.T) {
 	}
 
 }
+
+func TestEmbeddedNodeIsolation(t *testing.T) {
+	home := t.TempDir()
+	node := filepath.Join(home, "node")
+	if err := EnsureEmbeddedDir(home, filepath.Join(node, "utc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(node, filepath.Join(home, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(home, "alias", "utc"), home + "-other", node + "/../other"} {
+		if EnsureEmbeddedDir(home, dir) == nil {
+			t.Fatal("unsafe path accepted")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(node, "node.conf"), []byte("listen 9016\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NodeUDPTarget(node); err != nil || got != "127.0.0.1:9016" {
+		t.Fatalf("%v %v", got, err)
+	}
+	conf := filepath.Join(node, "utc", "utcd.conf")
+	if err := os.WriteFile(filepath.Join(node, "utc", "paused"), []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if EmbeddedEnabled(home, conf) {
+		t.Fatal("paused node enabled")
+	}
+}

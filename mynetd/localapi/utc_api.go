@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"encoding/json"
+	"github.com/mynet-club/mynet_agent/mynet/utc/enrollment"
 	"io"
 	"net/http"
 	"strconv"
@@ -77,30 +78,9 @@ type UTCSyncRequest struct {
 	Peers             []UTCSyncPeer `json:"peers"`
 }
 
-// UTCEnrollTrust carries the UTC Core public trust fields returned by cloud enroll.
-type UTCEnrollTrust struct {
-	CorePublicKey string `json:"core_public_key"`
-}
-
-// UTCEnrollMaterial carries the UTC material service endpoint and pins returned by cloud enroll.
-type UTCEnrollMaterial struct {
-	URL              string `json:"url"`
-	ServerPin        string `json:"server_pin"`
-	EdgePin          string `json:"edge_pin"`
-	CoreTicketPublic string `json:"core_ticket_public"`
-	Issuer           string `json:"issuer"`
-	KeyID            string `json:"key_id"`
-	RelayPin         string `json:"relay_pin"`
-	RelayPublic      string `json:"relay_public"`
-}
-
-// UTCEnrollInstallRequest is the JSON payload accepted by POST /api/v1/utc/enroll/install.
-type UTCEnrollInstallRequest struct {
-	CertificatePEM string            `json:"certificate_pem"`
-	CAPEM          string            `json:"ca_pem"`
-	Trust          UTCEnrollTrust    `json:"trust"`
-	Material       UTCEnrollMaterial `json:"material"`
-}
+type UTCEnrollTrust = enrollment.UTCEnrollTrust
+type UTCEnrollMaterial = enrollment.UTCEnrollMaterial
+type UTCEnrollInstallRequest = enrollment.UTCEnrollInstallRequest
 
 func (s *Server) registerUTCRoutes() {
 	s.mux.HandleFunc("/api/v1/utc/status", getOnly(s.handleUTCStatus))

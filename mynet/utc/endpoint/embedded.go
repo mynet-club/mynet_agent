@@ -32,6 +32,7 @@ type EmbeddedSync struct {
 	started        uint64
 	pendingSince   time.Time
 	historyChecked bool
+	Stage          int // host diagnostic, read only by serialized lifecycle owner
 	configSum      [32]byte
 }
 
@@ -51,7 +52,7 @@ func PrepareEmbedded(dir, tenant, boot string) (*EmbeddedSync, error) {
 	summary, err := ParseConfig(conf)
 	state := EmbeddedStateDir(dir, tenant)
 	home := filepath.Dir(filepath.Dir(filepath.Dir(dir)))
-	if home != utils.GetMyNetHome() || err != nil || tenant == "" || !isCanonicalBootIDHex(boot) || !filepath.IsAbs(dir) || summary.StateDir != state || len(summary.Peers) != 1 || !LoadUserUTCEnabled(home, conf) {
+	if home != utils.GetMyNetHome() || err != nil || tenant == "" || !isCanonicalBootIDHex(boot) || !filepath.IsAbs(dir) || summary.StateDir != state || len(summary.Peers) != 1 || !EmbeddedEnabled(home, conf) {
 		return nil, ErrEmbeddedUnavailable
 	}
 	raw, err := os.ReadFile(conf)
@@ -63,12 +64,8 @@ func PrepareEmbedded(dir, tenant, boot string) (*EmbeddedSync, error) {
 	if !ok || !bind.IP.IsLoopback() || peer.TransportID == 0 {
 		return nil, ErrEmbeddedUnavailable
 	}
-	if err = os.MkdirAll(state, 0700); err != nil {
+	if err = EnsureEmbeddedDir(home, state); err != nil {
 		return nil, err
-	}
-	real, err := filepath.EvalSymlinks(state)
-	if err != nil || real != state {
-		return nil, ErrEmbeddedUnavailable
 	}
 	// Serialize even two hosts racing before GNB has taken its managed lock.
 	writer, err := os.OpenFile(filepath.Join(dir, "utc", "sync.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
@@ -126,20 +123,24 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 	if s.writer == nil {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 1
 	o := s.opts
 	config, readErr := os.ReadFile(o.UTCDConfPath)
-	if !running || readErr != nil || sha256.Sum256(config) != s.configSum || !LoadUserUTCEnabled(o.MyNetHome, o.UTCDConfPath) {
+	if !running || readErr != nil || sha256.Sum256(config) != s.configSum || !EmbeddedEnabled(o.MyNetHome, o.UTCDConfPath) {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 2
 	st, ok := loadGNBStatusIdentity(s.dir)
 	if !ok || st.BootID != s.boot || st.ProcessID != uint64(os.Getpid()) {
 		return false, ErrEmbeddedUnavailable
 	}
 	o.NowUnix = uint64(time.Now().Unix())
+	s.Stage = 3
 	leases, err := LoadInstalledPairLeases(o.StateDir)
 	if err != nil || len(leases) != 1 {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 4
 	bridges, err := loadBridgeStatusesWithAlive(o.StateDir, o.ProcessAliveFn)
 	if err != nil {
 		return false, err
@@ -152,6 +153,7 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 		!((lease.SourceID == st.LocalID && lease.PeerID == s.peer) || (lease.PeerID == st.LocalID && lease.SourceID == s.peer)) {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 5
 	if st.Reason == "NEVER_ENABLED" {
 		if st.ConfigGen != 0 {
 			return false, ErrEmbeddedUnavailable
@@ -162,6 +164,7 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 			return false, ErrEmbeddedUnavailable
 		}
 	}
+	s.Stage = 6
 	if !s.historyChecked {
 		d := driver.GNBDriver{ConfDir: s.dir}
 		required, e := d.EmbeddedUTCRequired()
@@ -173,13 +176,16 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 		}
 		s.historyChecked = true
 	}
+	s.Stage = 7
 	if _, err = BootstrapUTCConfIfMissing(o); err != nil {
 		return false, err
 	}
+	s.Stage = 8
 	_, gen, err := ReconcileUTCConf(o, s.state)
 	if err != nil || gen == 0 {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 9
 	raw, err := os.ReadFile(o.UTCConfPath)
 	f := strings.Fields(string(raw))
 	num := func(v uint64) string { return strconv.FormatUint(v, 10) }
@@ -196,6 +202,7 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 		f[18] != num(uint64(s.bind.Port)) || f[19] != "0" || f[20] != lease.Manifest {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 10
 	if st.ConfigGen != gen {
 		if s.pendingSince.IsZero() {
 			s.pendingSince = time.Now()
@@ -205,6 +212,7 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 		}
 		return false, nil
 	}
+	s.Stage = 11
 	s.pendingSince = time.Time{}
 	status, err := os.ReadFile(filepath.Join(s.dir, "utc.status"))
 	// status-v1 records the internal export mode and IPv4 layout, not the
@@ -216,5 +224,33 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 		!strings.Contains(string(status), policy) || !strings.Contains(string(status), ack) {
 		return false, ErrEmbeddedUnavailable
 	}
+	s.Stage = 12
 	return true, nil
+}
+
+// EmbeddedEnabled preserves the desktop default and adds a per-node pause.
+// An unreadable pause marker never authorizes a connection.
+func EmbeddedEnabled(home, conf string) bool {
+	_, err := os.Lstat(filepath.Join(filepath.Dir(conf), "paused"))
+	return os.IsNotExist(err) && LoadUserUTCEnabled(home, conf)
+}
+
+// EnsureEmbeddedDir checks each component beneath the framework-owned app
+// home. Android may disallow lstat of ancestors outside the sandbox.
+func EnsureEmbeddedDir(home, dir string) error {
+	if !filepath.IsAbs(home) || filepath.Clean(home) != home || filepath.Clean(dir) != dir || !strings.HasPrefix(dir, home+string(os.PathSeparator)) {
+		return ErrEmbeddedUnavailable
+	}
+	cur := home
+	for _, part := range strings.Split(strings.TrimPrefix(dir, home+string(os.PathSeparator)), string(os.PathSeparator)) {
+		cur = filepath.Join(cur, part)
+		if err := os.Mkdir(cur, 0700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		info, err := os.Lstat(cur)
+		if err != nil || !info.IsDir() {
+			return ErrEmbeddedUnavailable
+		}
+	}
+	return nil
 }

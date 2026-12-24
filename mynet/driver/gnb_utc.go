@@ -143,6 +143,10 @@ func syncUTCHistory(path string) error {
 		if closeErr != nil {
 			return closeErr
 		}
+		// Android owns the app home, but cannot open its system-owned parents.
+		if runtime.GOOS == "android" && current == utils.GetMyNetHome() {
+			break
+		}
 		if current == filepath.Dir(current) {
 			break
 		}

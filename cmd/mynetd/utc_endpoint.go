@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/mynet/utc/enrollment"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -80,7 +81,7 @@ func ensureUTCRefs(refsPath string) (endpoint.Refs, error) {
 	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 		return refs, fmt.Errorf("创建 UTC 配置目录失败: %w", mkErr)
 	}
-	if wErr := writeFileAtomicPerm(refsPath, []byte(content), 0o600); wErr != nil {
+	if wErr := enrollment.WriteFileAtomicPerm(refsPath, []byte(content), 0o600); wErr != nil {
 		return refs, fmt.Errorf("自动写入 utcd.refs 失败: %w", wErr)
 	}
 	return endpoint.LoadRefs(refsPath)
