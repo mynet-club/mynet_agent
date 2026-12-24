@@ -283,3 +283,26 @@ func TestUTCHistoryCannotBeBypassedThroughDirectoryAlias(t *testing.T) {
 		t.Fatalf("canonical history lost after deletion %v %v", managed, err)
 	}
 }
+
+func TestEmbeddedHistorySurvivesDirectoryReplacement(t *testing.T) {
+	d := utcTestDriver(t)
+	if required, err := d.EmbeddedUTCRequired(); err != nil || required {
+		t.Fatal(required, err)
+	}
+	if err := d.MarkUTCManaged(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(d.ConfDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(d.ConfDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if required, err := d.EmbeddedUTCRequired(); err != nil || !required {
+		t.Fatal(required, err)
+	}
+	d.ConfDir += "other"
+	if required, err := d.EmbeddedUTCRequired(); err != nil || required {
+		t.Fatal(required, err)
+	}
+}

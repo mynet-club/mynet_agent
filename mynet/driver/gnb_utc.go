@@ -264,3 +264,16 @@ func canonicalUTCPath(path string) (string, error) {
 		current = parent
 	}
 }
+
+// EmbeddedUTCRequired checks the same monotonic launcher assertion without
+// executing a desktop binary. Split recovery needs a state-aware launcher.
+func (d *GNBDriver) EmbeddedUTCRequired() (bool, error) {
+	managed, split, err := d.utcHistory()
+	if err != nil {
+		return false, err
+	}
+	if split != "" {
+		return false, fmt.Errorf("UTC RECOVERY_REQUIRED: split state requires a capable launcher")
+	}
+	return managed, nil
+}

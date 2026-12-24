@@ -742,6 +742,7 @@ type ReconcileOptions struct {
 	UserEnabled       *bool
 	DownDebounceTicks int
 	DisableFailOpen   bool
+	RequireExport     bool // never publish DIRECT for a strict host
 	ProcessAliveFn    func(int) bool
 	Logf              func(string, ...any)
 }
@@ -828,10 +829,16 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 	// publishes a new utc.identity. Never fail silently when utc.identity is
 	// present but malformed or carries a non-live parent PID (e.g. daemonized gnb).
 	headerRebound := false
+	if opts.RequireExport && !isV2 {
+		return 0, 0, ErrEmbeddedUnavailable
+	}
 	if isV2 && !opts.DisableFailOpen {
 		headerLocalID, errLocal := strconv.ParseUint(header[3], 10, 64)
 		if errLocal == nil && headerLocalID != 0 {
 			ident, present, pidAlive, reason := loadGNBIdentityDetailed(opts.UTCConfPath, opts.ProcessAliveFn)
+			if opts.RequireExport && present && (!pidAlive || ident.LocalID != headerLocalID || reason != "") {
+				return 0, 0, ErrEmbeddedUnavailable
+			}
 			if present {
 				switch {
 				case reason != "":
@@ -998,6 +1005,9 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 		bridgeUp := hasBridge && st.BridgeUp && st.Alive
 		wantExport := userEnabled && bridgeUp && leaseValid
 
+		if opts.RequireExport && !wantExport {
+			return 0, 0, ErrEmbeddedUnavailable
+		}
 		if wantExport {
 			state.downTicks[key] = 0
 			if mode == 0 {
@@ -1174,6 +1184,9 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 				bridgeUp := hasBridge && st.BridgeUp && st.Alive
 				wantExport = userEnabled && bridgeUp && leaseValid
 				if !wantExport {
+					if opts.RequireExport {
+						return 0, 0, ErrEmbeddedUnavailable
+					}
 					rowMode = 0
 				}
 			}
