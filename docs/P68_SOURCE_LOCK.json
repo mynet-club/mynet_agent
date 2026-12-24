@@ -1,0 +1,21 @@
+{
+  "baseline": "P6.8",
+  "scope": "Committed source only. Excludes worktree changes, binaries, release tags and deployment state.",
+  "status": "source-only",
+  "requirements": [
+    "Build from clean checkouts of these commits. Do not reuse P6.7 artifacts.",
+    "Install the paired Agent before or with GUI. bind-connect and target_running are required."
+  ],
+  "commits": {
+    "mynet_agent": "8caf515533ff86333f83d654662f3a835c64f45f",
+    "mynet_android": "670d7aab0b20cdf623e7456e7f8e42380ff39221",
+    "mynet_ios": "53794fed76ff71317258bcec0d5848ae6a1d1448",
+    "mynet_desktop": "5842135f8e31dd8f98cd76358cf05e776c6ef80e",
+    "mynet_openwrt": "6a22bd8e255f210a7dd6e655cffc95857b6d6ceb",
+    "mynet_gui": "7004faa7af6dadaa7bb0b3a2cbc89091dc43391b",
+    "mynet_gnb": "90acd7a38d9adfb7bbb08f91e3ab8877aa74a05e",
+    "mynet_utc": "a9d1be42385159b4ca3988a07576b555e690a81b",
+    "mynet_api": "270958f544d889948d98426251fa934fb658ae62",
+    "mynet_ctl": "8c23899c05cdc7181735d68b68ee9f8ca8cfb75f"
+  }
+}
