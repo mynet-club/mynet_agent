@@ -216,3 +216,10 @@ localapi.Server 提供通用的 ServeListener、ListenerFile 和 Drain，复用�
 | Windows | 测试机独立 daemon 用例有 4 个原始 PASS，现有服务仍 RUNNING | windows-Test*.log、windows-service-after.txt。TestBundleIdentityReloadDuringFetch 缺落盘记录，补证时 SSH 认证失败，不计通过 |
 
 五项 daemon 断言为 TestSignerTransition、TestBundleSyncUpdatedThenUnchanged、TestBundleIdentityReloadDuringFetch、TestBundleRetryNeverForwardsValidatorToReplacement、TestProjectionRetryAfter304。隔离夹具不代表真实账号或节点切换。未确认同一租户第二个可安全切换的授权身份或节点；隔离 OpenWrt VM 没有已批准的在线通路。保留这两项及 Windows 缺证项，P6 未完全收口。后续仅补缺项；不操作跨租户连接，不覆盖签名不一致的 Android 包。
+
+## P6.7 公共会话、控制面与配置恢复（首批）
+
+- daemon 和 embedded 使用 mynetd/lifecycle.Session 管理一代节点任务。身份失效取消本代，外部所有者等待任务退出。连接断开只取消本次追平，后续连接仍可用。共用 30 秒心跳调度，daemon 保留启动即报，embedded 等待控制权并接受 VPN 事件唤醒。被动会话不启动心跳和 WS。
+- mynetd/bundle.Projection 记录应用失败和取消。daemon 下载成功后若 WS 已断开，保留待应用标记，避免下次 304 漏掉投影。embedded 在共享目录锁内同步应用，失败后强制重新获取。禁止跨代沿用失败标记。
+- 仍由宿主提供身份快照、控制权和具体执行器。daemon 保留命令回写、驱动与路由顺序，embedded 保留串行请求队列。下批优先收拢启动、重连和事件触发的配置调度，保留平台的执行方式。UTC 尾项独立。
+- 本机 darwin/arm64 定向 race 共 12 项最终通过。首批 2 项夹具路径错误，修正工作目录后只补失败及未执行项。证据 /private/tmp/p67.i5xwA8Oz/INDEX.md。未验证六端安装包。

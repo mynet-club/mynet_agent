@@ -15,7 +15,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynetd/bundle"
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
+	"github.com/mynet-club/mynet_agent/mynetd/lifecycle"
 	"github.com/mynet-club/mynet_agent/mynetd/transport"
 	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -159,8 +161,7 @@ func (r *Runtime) watch(ctx context.Context, done chan struct{}) {
 
 func (r *Runtime) retire() {
 	if old := r.active.Swap(nil); old != nil {
-		old.cancel()
-		old.jobs.Wait()
+		old.jobs.Stop()
 		if old.release != nil {
 			old.release()
 		}
@@ -236,26 +237,22 @@ func (r *Runtime) reconcile() {
 	r.next++
 	s := newSession(v, id, r.cfg, r.next)
 	if !s.current() {
-		s.cancel()
+		s.jobs.Cancel()
 		return
 	}
 	ws, err := s.socket()
 	if err != nil {
-		s.cancel()
+		s.jobs.Cancel()
 		return
 	}
 	s.ws = ws
+	r.active.Store(s)
+	s.jobs.Go(func(context.Context) { s.bundles() })
 	if v.shared.Passive {
-		s.jobs.Add(1)
-		r.active.Store(s)
-		go func() { defer s.jobs.Done(); s.bundles() }()
 		return
 	}
-	s.jobs.Add(2)
-	r.active.Store(s)
-	go func() {
-		defer s.jobs.Done()
-		defer s.cancel()
+	s.jobs.Go(func(context.Context) {
+		defer s.jobs.Cancel()
 		if s.cfg.EnterControl != nil {
 			release, err := s.cfg.EnterControl(s.ctx)
 			if err != nil {
@@ -268,11 +265,9 @@ func (r *Runtime) reconcile() {
 		}
 		// VPN statistics may arrive before the host finishes handing over
 		// control. Keep the signal queued until the lease has been acquired.
-		s.jobs.Add(1)
-		go func() { defer s.jobs.Done(); s.heartbeats() }()
+		s.jobs.Go(func(context.Context) { s.jobs.Heartbeats(false, s.beat, s.heartbeat) })
 		_ = ws.Run(s.ctx)
-	}()
-	go func() { defer s.jobs.Done(); s.bundles() }()
+	})
 }
 
 type session struct {
@@ -281,8 +276,8 @@ type session struct {
 	cfg                   Config
 	id                    *nodeIdentity
 	ctx                   context.Context
-	cancel                context.CancelFunc
-	jobs                  sync.WaitGroup
+	jobs                  *lifecycle.Session
+	projection            bundle.Projection
 	client                *nodeHTTPClient
 	ws                    *transport.Client
 	requests              chan request
@@ -292,24 +287,17 @@ type session struct {
 }
 
 func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64) *session {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &session{scope: v, cfg: cfg, id: id, ctx: ctx, cancel: cancel,
+	jobs := lifecycle.NewSession(context.Background(), func() bool {
+		resolved, err := cfg.resolve()
+		return err == nil && resolved.equal(v)
+	})
+	return &session{scope: v, cfg: cfg, id: id, ctx: jobs.Context(), jobs: jobs,
 		client:   &nodeHTTPClient{hc: &http.Client{Timeout: 15 * time.Second}},
 		requests: make(chan request), refresh: make(chan struct{}, 1), beat: make(chan struct{}, 1), report: make(chan struct{}, 1),
 		state: Status{Generation: generation, Account: v.account, Tenant: v.tenant, Node: v.node, Gateway: v.gateways[0]}}
 }
 
-func (s *session) current() bool {
-	if s.ctx.Err() != nil {
-		return false
-	}
-	v, err := s.cfg.resolve()
-	if err != nil || !v.equal(s.scope) {
-		s.cancel()
-		return false
-	}
-	return s.ctx.Err() == nil
-}
+func (s *session) current() bool { return s.jobs.Current() }
 
 // Transport callbacks can outlive a connection. They only signal their own
 // generation's bounded channels. No callback writes host state or starts work.
@@ -327,11 +315,11 @@ func (s *session) socket() (*transport.Client, error) {
 	cfg.NodeID, cfg.Gateways = s.scope.node, s.scope.gateways
 	return transport.New(cfg, transport.Handlers{
 		OnConnect: func(ctx context.Context) {
-			if ctx.Err() == nil {
+			s.jobs.Connected(ctx, func(context.Context) {
 				s.signal(s.report)
 				s.signal(s.refresh)
 				s.signal(s.beat)
-			}
+			})
 		},
 		OnEvent: func(name string, _ map[string]string) {
 			if name == "bundle_changed" || name == "config_changed" {
@@ -389,41 +377,28 @@ func (r *Runtime) UpdateVPN(generation uint64, st VPNStats) {
 	}
 }
 
-func (s *session) heartbeats() {
-	timer := time.NewTicker(30 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-s.beat:
-		case <-timer.C:
-		}
-		if !s.current() {
-			return
-		}
-		s.mu.RLock()
-		st, wan := s.state.VPN, s.state.ObservedIP
-		s.mu.RUnlock()
-		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-		obs, err := s.client.sendHeartbeat(ctx, s.id, s.scope.gateways, st, wan, s.cfg.Interface)
-		cancel()
-		if !s.current() {
-			return
-		}
-		s.mu.Lock()
-		s.state.HeartbeatOK = err == nil
-		if err != nil {
-			s.state.LastError = fmt.Sprintf("heartbeat: %v", err)
-		} else {
-			s.state.LastHeartbeatAt = time.Now().Unix()
-			s.state.LastError = ""
-			if obs != "" {
-				s.state.ObservedIP = obs
-			}
-		}
-		s.mu.Unlock()
+func (s *session) heartbeat(parent context.Context) {
+	s.mu.RLock()
+	st, wan := s.state.VPN, s.state.ObservedIP
+	s.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	obs, err := s.client.sendHeartbeat(ctx, s.id, s.scope.gateways, st, wan, s.cfg.Interface)
+	cancel()
+	if !s.current() {
+		return
 	}
+	s.mu.Lock()
+	s.state.HeartbeatOK = err == nil
+	if err != nil {
+		s.state.LastError = fmt.Sprintf("heartbeat: %v", err)
+	} else {
+		s.state.LastHeartbeatAt = time.Now().Unix()
+		s.state.LastError = ""
+		if obs != "" {
+			s.state.ObservedIP = obs
+		}
+	}
+	s.mu.Unlock()
 }
 
 // WithSession joins a host operation to the session visible at entry. Do not
@@ -437,10 +412,15 @@ func (r *Runtime) WithSession(fn func(context.Context) error) error {
 		r.life.Unlock()
 		return ErrInactive
 	}
-	s.jobs.Add(1)
-	r.life.Unlock()
-	defer s.jobs.Done()
-	err := fn(s.ctx)
+	var err error
+	if !s.jobs.Do(func(ctx context.Context) {
+		// Admit while still holding life, then let retirement cancel and join fn.
+		r.life.Unlock()
+		err = fn(ctx)
+	}) {
+		r.life.Unlock()
+		return ErrInactive
+	}
 	if r.active.Load() != s || !s.current() {
 		return ErrInactive
 	}

@@ -452,17 +452,12 @@ func runAgent(ctx context.Context) {
 		// 否则症状是「命令下发了但节点毫无反应」，比直接报错难查得多。
 		tryNodeFace := func() bool {
 			var nodeID string
-			jobs := lifecycle.New(daemon.Context())
+			config.MigrateLegacyModeFile(utils.GetMyNetHome())
+			session := lifecycle.NewSession(daemon.Context(), utils.PinMode())
+			jobs := session.Tasks
 			defer func() { jobs.Stop(); egressCache.reset() }()
 			nodeCtx := jobs.Context()
-			config.MigrateLegacyModeFile(utils.GetMyNetHome())
-			currentMode := utils.PinMode()
-			current := func() bool {
-				if !currentMode() {
-					jobs.Cancel()
-				}
-				return nodeCtx.Err() == nil
-			}
+			current := session.Current
 			hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
 			var bundlePullDone chan struct{}
 			var (
@@ -606,20 +601,11 @@ func runAgent(ctx context.Context) {
 				// 每次连上（含重连）先补发断线期间未上报的命令结果，再补拉 bundle 与待执行命令：
 				// 断线窗口里后端推的事件不会补发，这是 WS 链路唯一的追平机会。
 				OnConnect: func(conn context.Context) {
-					jobs.Do(func(parent context.Context) {
-						linked, cancel := context.WithCancel(parent)
-						defer cancel()
-						stop := context.AfterFunc(conn, cancel)
-						defer stop()
-						if conn.Err() != nil {
-							return
-						}
-						dispatcher.flushPendingResults()
-						dispatcher.catchUpContext(linked)
-						if linked.Err() == nil {
-							dispatcher.runCommandPull("ws_reconnect")
-						}
-					})
+					session.Connected(conn,
+						func(context.Context) { dispatcher.flushPendingResults() },
+						dispatcher.catchUpContext,
+						func(context.Context) { dispatcher.runCommandPull("ws_reconnect") },
+					)
 				},
 				OnEvent:  dispatcher.Handle,
 				OnResult: onResult,
@@ -697,7 +683,7 @@ func runAgent(ctx context.Context) {
 				}
 				return true
 			}
-			jobs.Go(hb.run)
+			jobs.Go(func(context.Context) { session.Heartbeats(true, nil, hb.beat) })
 			// 监听本机出口网卡/IP 变更（如 Wi-Fi ↔ 手机热点切换），防抖冷却后触发 gnb 重探测与路由刷新。
 			netWatcher := newNetChangeWatcher(func(oldIPs, newIPs []string) {
 				logger.Info("检测到本机出口 IP 变更，触发驱动重探测与路由刷新", "old_ips", oldIPs, "new_ips", newIPs)
@@ -910,20 +896,6 @@ func (h *heartbeatLoop) invalidateMetrics() {
 	h.mu.Lock()
 	h.metricsReady = false
 	h.mu.Unlock()
-}
-
-func (h *heartbeatLoop) run(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
-	defer t.Stop()
-	h.beat(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			h.beat(ctx)
-		}
-	}
 }
 
 func (h *heartbeatLoop) beat(ctx context.Context) {

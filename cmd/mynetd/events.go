@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynetd/bundle"
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
 	"github.com/mynet-club/mynet_agent/mynetd/lifecycle"
 	"github.com/mynet-club/mynet_agent/shared/logger"
@@ -101,7 +103,7 @@ type eventDispatcher struct {
 	deferredReloadArmed atomic.Bool
 	// Startup runs outside the WS dispatcher. Serialize executor calls too.
 	lifecycleMu      sync.Mutex
-	projectionFailed atomic.Bool
+	projectionFailed bundle.Projection
 }
 
 const (
@@ -199,12 +201,17 @@ func (d *eventDispatcher) catchUpBundle() {
 func (d *eventDispatcher) catchUpContext(ctx context.Context) {
 	status, ok := d.pullBundleContext(ctx, "ws 连接建立")
 	if ctx.Err() != nil {
+		// The cache may have committed before the socket closed. The next
+		// connection can get a 304 and must still project the downloaded file.
+		if ok && status == bundleStatusUpdated {
+			d.projectionFailed.Store(true)
+		}
 		return
 	}
 	if ok && d.syncApprovedUTC != nil {
 		d.syncApprovedUTC()
 	}
-	if !ok || (status != bundleStatusUpdated && !d.projectionFailed.Load()) {
+	if !ok || !d.projectionFailed.NeedsApply(status == bundleStatusUpdated) {
 		return
 	}
 	d.logf("event: 重连收到新配置或上次投影失败，执行落地链")
@@ -256,8 +263,12 @@ func (d *eventDispatcher) runBundleLifecycle() {
 		return
 	}
 	run := func() error {
-		d.projectionFailed.Store(!d.applyBundle())
-		return nil
+		return d.projectionFailed.Apply(d.tasks().Context(), func() error {
+			if !d.applyBundle() {
+				return errors.New("bundle projection failed")
+			}
+			return nil
+		})
 	}
 	if d.tryConfigExclusive == nil {
 		_ = run()

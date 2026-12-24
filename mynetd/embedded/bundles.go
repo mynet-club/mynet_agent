@@ -115,9 +115,9 @@ func (s *session) sync(ctx context.Context, cache *bundle.Cache, force bool) (bo
 			return nil
 		},
 		Ready:  func() bool { _, err := os.Stat(filepath.Join(s.scope.dir, "node.conf")); return err == nil },
-		Commit: func(string) error { return s.cfg.Apply() },
+		Commit: func(string) error { return s.projection.Apply(ctx, s.cfg.Apply) },
 	}
-	updated, err := cache.Sync(ctx, target, force, func(ctx context.Context, tag string) (int, string, []byte, error) {
+	updated, err := cache.Sync(ctx, target, s.projection.NeedsApply(force), func(ctx context.Context, tag string) (int, string, []byte, error) {
 		var headers map[string]string
 		if tag != "" {
 			headers = map[string]string{"If-None-Match": tag}
