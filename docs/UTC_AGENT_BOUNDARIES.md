@@ -169,3 +169,13 @@ P6.6 尚未收口。下一步在临时库建表完成后才允许 CoreSync 访�
 **证据**。目录 `/var/folders/fy/391zlg_x2kz6g59nj729sddm0000gn/T/p66self-core.5y0u45vc/`。先看 INDEX.md 及 chain.jsonl，再对照 go-self-pair.log、core.log、peer.log、data1.log 和 api-http.log。Go 1、PHPUnit 1（23 断言）、Vitest 1 通过，旧用例 1 跳过，0 失败。外层退出 0，冻结前后一致，进程及临时运行目录已回收。3help5rc 缺少清理前的对端原始日志且少计筛掉的用例，ue8gp7tr 构建前变量错误，均不作最终验收依据。
 
 **边界**。本次同库动态配对的隔离验收通过。GUI 未挂载桌面窗口，活动账号与本机凭据为测试夹具，Agent 到 Laravel 由 JSONL 桥进入真实路由。A 使用管理器及真实签发身份，B 由测试环境登记独立证书并直接启动 utcd。UDP 探针替代 GNB 负载。未测稳态吞吐、实际业务计费、真机或线上环境。未修改产品授权、材料校验或重试策略。后续优先做同租户真实桌面双端验收，不重复本节。P6.5 仍独立跟踪。
+
+## P6.6 桌面真机准入检查（2026-12-24）
+
+**BLOCKED**。同一网络区的 Mac 笔记本和和谐 Windows 均在线，GNB Dev 1.6.10。桌面 GUI 从极致版进入专家视图，查看本机 TCP 加速、云端准入和我的设备，结束后恢复极致版。Mac 现有一条其他对端的 TCP 桥，保持不动。Windows 不在云端已接入清单，本机 UTC 未配置、未启用、未运行。
+
+- Mac 运行 mynetd 0.5.0-rc.16.24，Windows 运行 0.5.0-rc.16.21。两端回环 GET actions 均为 404，状态接口 200，不存在路径 404。已注册 actions 的版本应对 GET 返回 405。两个运行制品都含状态路由而缺少完整 actions 路由。Mac 实际服务的 localApi-B_Wp4Hxl.js 仍调用旧接口。仓库代码与实装版本不同。
+- Mac 到 Windows 的组网 SSH 端口超时。改由 Windows 经 P2PNet 主动连接 Mac 组网地址的临时 TCP 监听，两端各收发 65,536 字节独立随机数据，双方 SHA-256 相符。仅证明普通 GNB 业务路径。临时监听关闭，两端进程与 UTC 状态不变。
+- 未发起旧版配对、同步或撤销，未更改任何已安装组件。真机自助开通、签发、Relay 转发与撤销均未验。证据见 `/tmp/p66-desktop.vFJMqw2S/INDEX.md`。
+
+下次从实装版本开始核对。两端需具备 Agent e925b99 和 GUI 585acea 对应能力，Windows 需完成合法 UTC 开通。仅撤销本次新建的配对。撤销后 GNB 可以回退原生 UDP，验收应核对目标配对的 Relay 计数、租约与 GNB 路径变化，不能以整机断网为成功条件。
