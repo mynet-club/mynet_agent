@@ -192,7 +192,7 @@ func parseWindowsSmbMappings(raw []byte) []ShareMountEntry {
 	}
 	type psMapping struct {
 		RemotePath string `json:"RemotePath"`
-		Status     string `json:"Status"`
+		Status     any    `json:"Status"`
 	}
 	var list []psMapping
 	if trimmed[0] == '[' {
@@ -221,13 +221,15 @@ func parseWindowsSmbMappings(raw []byte) []ShareMountEntry {
 		if idx := strings.Index(shareName, `\`); idx >= 0 {
 			shareName = shareName[:idx]
 		}
+		statusStr := strings.TrimSpace(fmt.Sprint(m.Status))
+		mounted := m.Status == nil || statusStr == "" || strings.EqualFold(statusStr, "OK") || statusStr == "0"
 		entries = append(entries, ShareMountEntry{
 			VIP:       vip,
 			ShareName: shareName,
 			Path:      `\\` + vip + `\` + shareName,
 			URL:       fmt.Sprintf("smb://%s/%s", vip, shareName),
 			Backend:   "windows_smb",
-			Mounted:   strings.EqualFold(strings.TrimSpace(m.Status), "OK") || m.Status == "",
+			Mounted:   mounted,
 		})
 	}
 	return entries
@@ -387,6 +389,7 @@ func mountWindowsSMB(ctx context.Context, root, vip, name, login, pass string) (
 	shortcut := filepath.Join(root, vip+"_"+name+".lnk")
 	psScript := `
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $unc = $env:MYNET_UNC
 $lnk = $env:MYNET_SHORTCUT
 $raw = [Console]::In.ReadToEnd()
@@ -409,7 +412,8 @@ if (-not $existing) {
       $msg = $msg + ' ' + $_.Exception.InnerException.Message
     }
     $code = $null
-    if ($_.Exception.NativeErrorCode) { $code = $_.Exception.NativeErrorCode }
+    if ($_.Exception.ErrorData -and $_.Exception.ErrorData.error_Code) { $code = $_.Exception.ErrorData.error_Code }
+    elseif ($_.Exception.NativeErrorCode -and ("$($_.Exception.NativeErrorCode)" -match '^\d+$')) { $code = $_.Exception.NativeErrorCode }
     elseif ($msg -match '(?i)(?:system error|error code|win32|status)\s*[:=#]?\s*(\d+)') { $code = $Matches[1] }
     if ($code) { [Console]::Error.WriteLine("MYNET_WIN32:$code") }
     [Console]::Error.WriteLine($msg)
@@ -504,7 +508,7 @@ func listMountedShares(u shareDesktopUser) ([]ShareMountEntry, error) {
 
 	switch runtime.GOOS {
 	case "windows":
-		ps := `Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -match '^\\\\\d+\.\d+\.\d+\.\d+\\' } | Select-Object RemotePath,Status | ConvertTo-Json -Compress`
+		ps := `Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -match '^\\\\\d+\.\d+\.\d+\.\d+\\' } | Select-Object RemotePath,@{N='Status';E={$_.Status.ToString()}} | ConvertTo-Json -Compress`
 		cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps)
 		done, err := prepareDesktopCommand(cmd)
 		if err != nil {
