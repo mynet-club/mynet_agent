@@ -320,6 +320,10 @@ func (m *utcManager) StartIfEnabled() {
 func (m *utcManager) SetEnabled(enabled bool) (localapi.UTCLocalStatus, error) {
 	m.bundleMu.Lock()
 	defer m.bundleMu.Unlock()
+	return m.setEnabledLocked(enabled)
+}
+
+func (m *utcManager) setEnabledLocked(enabled bool) (localapi.UTCLocalStatus, error) {
 	if enabled && !utcFileExists(utcConfigPath()) {
 		return m.Status(), errors.New("UTC 未配置：未找到 utcd.conf")
 	}

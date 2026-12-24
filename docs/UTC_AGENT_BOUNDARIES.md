@@ -77,7 +77,7 @@ P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔
 
 尚未统一的部分包括 Android Open 的单对端投影、桌面 Apply 的意图过滤与 UDP 映射、后台只增不删策略、旧本地接口。节点标记只约束撤销恢复，不迁移历史意图。云端确认与本地标记写入之间仍有崩溃窗口，同一节点的重复撤销会提示先同步。失败后应先同步。client-config 的 config_version 是格式版本，缺少可校验的拓扑代次与有效期，不能排除所有旧快照。utcManager.running 在启动执行循环后置位，不能证明子进程存活。
 
-### 验收矩阵与收口判断
+### 首批验收矩阵（同库补验前）
 
 复用入口为 Agent 仓的 `bash scripts/test_p66_utc_actions.sh`。依赖相邻 GUI 的 Vitest、API 的 PHPUnit、Go 和 UTC 的 bin/macos/utcd，其他本机路径可指定 MYNET_UTCD_CHECK_BINARY。缺依赖或缺具名 PASS 均不算通过。执行证据冻结在 Agent d4dfa05、GUI 585acea 加工作区差异、API 99ab112、UTC c7551ce。d4dfa05 是并行的共享目录变更。
 
@@ -92,4 +92,22 @@ P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔
 
 证据根目录 `/var/folders/fy/391zlg_x2kz6g59nj729sddm0000gn/T/`。p66actions.wo13gZXl/INDEX.md 为最终两项具名桥接，2 PASS、0 FAIL、0 SKIP。p66actions.wLy4SuQM/INDEX.md 为分段回归，其中 Go 原始日志按包为 11、5、5 个顶层 PASS（含一个无关用例，索引只列 13 个重点项），GUI 11 项、类型检查零错误，PHPUnit 合计 13 项跳过 1 项。该批未逐项列出 PHP 名称，不据此推断额度验收。早期撤销夹具初始即关闭，状态变化只采信最终批次。两批不累加。
 
-P6.6 未收口。下一步在隔离 Laravel 中保持同一会话与数据库，走真实 pair-requests 和撤销路由，捕获策略、重复操作和多对端状态；再在可恢复环境单独核对进程、租约和路径流量。P6.5 三项继续独立跟踪。
+### 同库配对和执行器补验
+
+新入口 `bash scripts/test_p66_utc_pair_chain.sh` 只跑 TestP66GUIAxiosPairsThroughSingleLaravelProcess，依赖与上面的独立桥接入口一致。业务输入为 Agent 5d83790、GUI d1f9e6f、API 99ab112 加冻结差异，UTC c7551ce。GUI 夹具已提交 b72e6ff，API 夹具已提交 c3784f6。
+
+**调用边界**。Vitest Node 运行真实 localApi.utcAction 和 Axios HTTP 适配器，经回环 ServeListener 的同源 Cookie 校验、UTCActionClient、provision.Client.Execute 和 utcActionHost 访问隔离 Laravel。测试适配器通过 STDIN / FD3 逐次转送请求，不缓存拓扑。一个 PHPUnit 进程持有同一个 SQLite 内存库与 Sanctum 测试身份。同租户自有三节点，B、C 的注册及开关由夹具准备，A 由首次 pair 按需提交 CSR，Laravel 用临时 CA 签发。每次配对经过 PairRequestController、资格判断、PairProvisioning、PairPolicyService 和数据库，未预置配对。GUI 未挂载 Vue，在线节点 active 回调和本机凭据为夹具，未经过实际网关，Core 管理传输与异步通知为模拟边界。
+
+| 操作顺序 | 实际结果 |
+|---|---|
+| 1–3 配对 B、重复配对 B、同步 | 同一配对 ID，策略 revision=1，默认 100 Mbps、1,000,000 GB。每次投影 1 个对端 |
+| 4–5 切换租户测试额度后配对 C、再次配对 B | C 使用显式 250 Mbps、2,000,000 GB。B 原额度与版本不变。四次配对合计两次模拟 Core 分配、两条真实策略。投影均为 2 个对端 |
+| 6–7 撤销 B、重复撤销 B | 仅剩 C，UDP 绑定及目标保留。重复操作返回 not_found、applied=false。C 保持 1 个对端的投影 |
+| 8 撤销 C | 两个配对均有 revision=2 的 revoked 记录。活动配置消失，refs 仍可用，重建管理器后仍停用且对端数为 0 |
+| 执行器 | 6 次已应用的非空配置通过真实 utcd --check。撤销 B 后夹具直接以单 C 配置启动 utcd，独占临时回环端口观察到 TCP 连接，随后取消、等待退出并确认端口释放。该进程在最后一次撤销前已退出 |
+
+**修复**。原先最后一个配对撤销只关闭开关，Status 仍解析旧 utcd.conf，重启或旧接口可能复用。现在仅在公共层确认空拓扑且无剩余批准记录后，宿主在同一把 bundleMu 下持久停用，核对当前配置与引用并原子移至同目录私有 .utc-retired-*/projection.conf。归档失败保留原件及待同步标记。手动暂停不归档，不清理历史或身份。每次归档独立留存，尚无自动回收策略。
+
+**原始证据**。沿用上节证据根目录。p66actions.lZ1EMWWR 记录停用后仍有一个对端的失败。p66actions.DChe5Lo9 中受影响的旧撤销用例通过，模拟引用无法通过真实执行器检查。改用同库签发后 p66actions.675TAKrZ 验证同库操作，最终 p66actions.e48s8gA1/same-db-pair-chain.log 验证新增执行器观测。最终 Go 1 PASS、0 FAIL、0 SKIP，内嵌 Vitest 1 项、PHPUnit 1 项 37 个断言。输入、制品及恢复见同目录 inputs.json、artifact-sha256.json、after.json。两处临时 HOME 已删除。复核后仅收紧 runner 汇总判据，要求实际连接、八次状态及清理记录齐全，未重跑已通过的业务用例。
+
+**P6.6 尚未收口**。数据库策略持久化与执行器发起 TCP 连接均有证据。没有真实 Core 签发、有效租约、Relay 限速与用量、GNB 受管路径或双端数据面证据。下一步需同租户两端、受控 Core / Relay、可信服务端身份与可恢复的运行环境，验证 GUI enable 经管理器实际启动、租约安装与撤销、双向载荷及计量变化。P6.5 三项继续独立跟踪。

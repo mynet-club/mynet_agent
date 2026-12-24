@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc/endpoint"
@@ -76,16 +78,46 @@ func (h utcActionHost) Result(peer uint64, state, reason string) error {
 	}
 	return nil
 }
+
+// Disable commits an authoritative empty topology. A manual toggle only
+// pauses the runtime and deliberately retains its active configuration.
 func (h utcActionHost) Disable() error {
+	h.m.bundleMu.Lock()
+	defer h.m.bundleMu.Unlock()
 	if !h.current() {
 		return provision.ErrAccount
 	}
-	_, err := h.m.SetEnabled(false)
-	if err != nil {
+	if _, err := h.m.setEnabledLocked(false); err != nil {
 		return errors.New("无法停用本机 UTC 服务")
+	}
+	// A v3 file needs a peer. Retire the active file without deleting the
+	// previous projection, identity bundle, local intents or managed history.
+	path := utcConfigPath()
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("无法核对待归档的 UTC 配置")
+	}
+	st := h.m.Status()
+	if !st.Configured || !st.RefsReady {
+		return errors.New("无法确认 UTC 配置归属，已停用并保留原文件")
+	}
+	if !h.current() {
+		return provision.ErrAccount
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".utc-retired-")
+	if err != nil {
+		return errors.New("无法创建 UTC 配置归档目录")
+	}
+	if err := os.Rename(path, filepath.Join(dir, "projection.conf")); err != nil {
+		_ = os.Remove(dir)
+		return errors.New("无法归档已撤销的 UTC 配置，请重新同步")
 	}
 	return nil
 }
+
 func (h utcActionHost) Apply(cfg provision.Topology) error {
 	h.m.bundleMu.Lock()
 	defer h.m.bundleMu.Unlock()

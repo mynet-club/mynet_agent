@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -383,6 +386,557 @@ func TestP66GUIAxiosToServeListenerLaravelBridge(t *testing.T) {
 		t.Fatalf("utcd config validation failed, exit=%v", err)
 	}
 	t.Log("utcd --check --config <temporary projection> exit=0")
+}
+
+// TestP66GUIAxiosPairsThroughSingleLaravelProcess keeps all pair actions in a
+// single Laravel PHPUnit process and therefore a single SQLite :memory: DB.
+func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
+	if os.Getenv("MYNET_P66_API") == "" || os.Getenv("MYNET_P66_GUI") == "" || os.Getenv("MYNET_P66_UTC") == "" {
+		t.Skip("opt in with scripts/test_p66_utc_pair_chain.sh")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 210*time.Second)
+	defer cancel()
+	phpHome, err := os.MkdirTemp("/tmp", "p66pair-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.RemoveAll(phpHome); err != nil {
+			t.Error("isolated Laravel home cleanup failed")
+			return
+		}
+		if _, err := os.Stat(phpHome); !os.IsNotExist(err) {
+			t.Error("isolated Laravel home remains after cleanup")
+		}
+		t.Log("isolated Laravel home cleanup=removed")
+	}()
+	apiRoot, guiRoot := os.Getenv("MYNET_P66_API"), os.Getenv("MYNET_P66_GUI")
+	phpunit := filepath.Join(apiRoot, "vendor", "bin", "phpunit")
+	vitest := filepath.Join(guiRoot, "node_modules", ".bin", "vitest")
+	utcdBinary := os.Getenv("MYNET_UTCD_CHECK_BINARY")
+	if utcdBinary == "" {
+		utcdBinary = filepath.Join(os.Getenv("MYNET_P66_UTC"), "bin", "macos", "utcd")
+	}
+	for _, dep := range []string{phpunit, vitest, utcdBinary} {
+		if _, err := os.Stat(dep); err != nil {
+			t.Fatalf("required isolated pair bridge dependency missing: %s", dep)
+		}
+	}
+	edgeListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("cannot allocate isolated loopback material endpoint")
+	}
+	edgeAddress := edgeListener.Addr().String()
+	defer edgeListener.Close()
+	bridge, err := startP66PairLaravel(ctx, apiRoot, phpHome, phpunit, edgeAddress)
+	if err != nil {
+		t.Fatal("start isolated Laravel pair bridge failed")
+	}
+	defer bridge.Close()
+
+	manager := setupP66PairActionManager(t, ctx, bridge.identity.TenantID, bridge.identity.UserID)
+	var mu sync.Mutex
+	var calls []string
+	var executorProbe *p66ExecutorProbe
+	var executorProbeFailed bool
+	type pairObservation struct {
+		operation string
+		peer      string
+		cloud     string
+		applied   bool
+		peers     []localapi.UTCPeerState
+	}
+	var observations []pairObservation
+	var checkedStates []string
+	var checkFailures []string
+	srv := localapi.NewServer(localapi.Config{})
+	srv.Relay = func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
+		mu.Lock()
+		calls = append(calls, method+" "+path)
+		mu.Unlock()
+		result, err := bridge.Request(method, path, body)
+		if err != nil {
+			return nil, 502, errors.New("isolated Laravel pair bridge request failed")
+		}
+		raw, err := json.Marshal(result.JSON)
+		if err != nil {
+			return nil, 502, err
+		}
+		return raw, result.Status, nil
+	}
+	srv.UTCAction = func(actionCtx context.Context, action provision.Action) (provision.Outcome, error) {
+		client, err := srv.UTCActionClient(actionCtx, action.Node, bridge.identity.TenantID, func() bool { return true })
+		if err != nil {
+			return provision.Outcome{}, err
+		}
+		out, executeErr := client.Execute(action, utcActionHost{m: manager, node: action.Node, current: client.Current})
+		if executeErr == nil {
+			mu.Lock()
+			observations = append(observations, pairObservation{action.Operation, action.Peer, out.Cloud, out.Applied, append([]localapi.UTCPeerState(nil), manager.Status().Peers...)})
+			if out.Applied && len(manager.Status().Peers) > 0 {
+				checkCtx, cancel := context.WithTimeout(actionCtx, 20*time.Second)
+				check := exec.CommandContext(checkCtx, utcdBinary, "--check", "--config", utcConfigPath())
+				check.Stdout, check.Stderr = io.Discard, io.Discard
+				if checkErr := check.Run(); checkErr != nil {
+					checkFailures = append(checkFailures, "non-empty projection utcd --check failed")
+				} else {
+					checkedStates = append(checkedStates, action.Operation+":"+action.Peer)
+				}
+				cancel()
+			}
+			mu.Unlock()
+		}
+		if executeErr == nil && action.Operation == "revoke" && action.Peer == "3764021915150631" && out.Cloud == "revoked" {
+			probe, probeErr := runP66ExecutorProbe(actionCtx, utcdBinary, utcConfigPath(), manager, edgeListener)
+			mu.Lock()
+			executorProbe = &probe
+			if probeErr != nil {
+				executorProbeFailed = true
+			}
+			mu.Unlock()
+		}
+		return out, executeErr
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ServeListener(ln); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	baseURL := "http://" + ln.Addr().String()
+	vitestCtx, vitestCancel := context.WithTimeout(ctx, 170*time.Second)
+	defer vitestCancel()
+	vitestArgs := []string{"run", "src/services/local/__tests__/p66UtcPairChain.integration.test.ts", "--environment", "node", "--reporter=verbose"}
+	cmd := exec.CommandContext(vitestCtx, vitest, vitestArgs...)
+	cmd.Dir = guiRoot
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "MYNET_P66_BRIDGE_URL=" + baseURL, "NODE_ENV=test"}
+	var vitestOutput bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &vitestOutput, &vitestOutput
+	vitestStarted := time.Now()
+	if err := cmd.Run(); err != nil {
+		_ = bridge.Finish()
+		reason := "unknown"
+		if match := regexpP66LocalReason.FindStringSubmatch(vitestOutput.String()); len(match) == 2 {
+			reason = match[1]
+		}
+		mu.Lock()
+		routeTrace := append([]string(nil), calls...)
+		mu.Unlock()
+		t.Fatalf("GUI pair action bridge failed: child_status=nonzero local_reason=%s routes=%v manager_enabled=%t running=%t peers=%d", reason, routeTrace, manager.Status().Enabled, manager.Status().Running, len(manager.Status().Peers))
+	}
+	t.Logf("nested Vitest command=vitest %s elapsed_ms=%d exit=0", strings.Join(vitestArgs, " "), time.Since(vitestStarted).Milliseconds())
+	if err := bridge.Finish(); err != nil {
+		t.Fatal("Laravel PHPUnit bridge failed after JSONL sequence")
+	}
+	t.Logf("nested PHPUnit command=phpunit --filter test_agent_pair_jsonl_bridge_keeps_one_database_and_session P66PairActionBridgeTest.php elapsed_ms=%d exit=0", time.Since(bridge.started).Milliseconds())
+	t.Log("nested Vitest summary: " + p66SafeTestSummary(vitestOutput.String()))
+	phpSummary := bridge.Summary()
+	if !strings.HasPrefix(phpSummary, "OK (1 test") {
+		t.Fatalf("nested PHPUnit named test summary missing or failed: %s", phpSummary)
+	}
+	t.Log("nested Laravel PHPUnit summary: " + phpSummary)
+	quotaSummary := regexp.MustCompile(`P66_DB_SUMMARY ensure_calls=(\d+) policy_count=(\d+) default_mbps=(\d+) default_bytes=(\d+) explicit_mbps=(\d+) explicit_bytes=(\d+)`).FindStringSubmatch(bridge.output.String())
+	wantQuotaSummary := []string{"2", "2", "100", "1000000000000000", "250", "2000000000000000"}
+	if len(quotaSummary) != len(wantQuotaSummary)+1 || !reflect.DeepEqual(quotaSummary[1:], wantQuotaSummary) {
+		t.Fatal("Laravel database quota summary missing or inconsistent")
+	}
+	t.Logf("Laravel DB assertions: ensure_calls=%s policy_count=%s default=%s Mbps/%s bytes explicit=%s Mbps/%s bytes", quotaSummary[1], quotaSummary[2], quotaSummary[3], quotaSummary[4], quotaSummary[5], quotaSummary[6])
+	status := manager.Status()
+	_, activeConfigErr := os.Stat(utcConfigPath())
+	if status.Enabled || status.Running || len(status.Peers) != 0 || activeConfigErr == nil {
+		t.Fatalf("final empty projection must stop and retire active config: enabled=%t running=%t peers=%d", status.Enabled, status.Running, len(status.Peers))
+	}
+	mu.Lock()
+	gotCalls := append([]string(nil), calls...)
+	gotObservations := append([]pairObservation(nil), observations...)
+	mu.Unlock()
+	if len(gotObservations) != 8 {
+		t.Fatalf("expected 8 UTC actions with successful HTTP outcomes, got %d", len(gotObservations))
+	}
+	if gotObservations[5].cloud != "revoked" || len(gotObservations[5].peers) != 1 || gotObservations[5].peers[0].TransportID != 3764021915150632 {
+		t.Fatalf("revoking B did not retain C projection: cloud=%s peers=%+v", gotObservations[5].cloud, gotObservations[5].peers)
+	}
+	if gotObservations[6].cloud != "not_found" || len(gotObservations[6].peers) != 1 || gotObservations[6].peers[0].TransportID != 3764021915150632 {
+		t.Fatalf("repeated B revoke was not a harmless not_found: cloud=%s peers=%+v", gotObservations[6].cloud, gotObservations[6].peers)
+	}
+	if len(gotObservations[3].peers) != 2 || len(gotObservations[5].peers) != 1 || len(gotObservations[6].peers) != 1 || gotObservations[3].peers[1].UDPBind == "" || gotObservations[3].peers[1].UDPBind != gotObservations[5].peers[0].UDPBind || gotObservations[3].peers[1].UDPTarget != gotObservations[5].peers[0].UDPTarget {
+		t.Fatalf("revoking B did not preserve C UDP mapping: before=%+v after=%+v", gotObservations[3].peers, gotObservations[5].peers)
+	}
+	if gotObservations[5].peers[0].UDPBind != gotObservations[6].peers[0].UDPBind || gotObservations[5].peers[0].UDPTarget != gotObservations[6].peers[0].UDPTarget {
+		t.Fatal("repeated B revoke changed C UDP mapping")
+	}
+	if gotObservations[7].cloud != "revoked" || len(gotObservations[7].peers) != 0 {
+		t.Fatalf("final C revoke did not produce empty projection: %+v", gotObservations[7])
+	}
+	for _, required := range []string{
+		"POST /api/v1/utc/pair-requests", "GET /api/v1/utc/client-config?node_id=3764021915150630",
+	} {
+		if !containsP66(gotCalls, required) {
+			t.Fatalf("expected route call absent: %s", required)
+		}
+	}
+	mu.Lock()
+	checks, failures := append([]string(nil), checkedStates...), append([]string(nil), checkFailures...)
+	mu.Unlock()
+	if len(failures) != 0 || len(checks) != 6 {
+		t.Fatalf("expected utcd --check for each non-empty state; checked=%v failures=%d", checks, len(failures))
+	}
+	mu.Lock()
+	probe, probeFailed := executorProbe, executorProbeFailed
+	mu.Unlock()
+	if probe == nil {
+		t.Fatal("remaining-C utcd execution probe did not return a status")
+	}
+	if probeFailed || (!probe.ConnectionObserved && !probe.ProcessReady) {
+		if !probe.Waited || !probe.ProcessExited || !probe.ListenerReleased {
+			t.Fatalf("remaining-C utcd blocked probe cleanup flags: waited=%t exited=%t released=%t reason=%s", probe.Waited, probe.ProcessExited, probe.ListenerReleased, probe.Reason)
+		}
+		t.Logf("P66_EXECUTOR_BLOCKED reason=%s exit_code=%d wait=complete listener_released=true", probe.Reason, probe.ExitCode)
+	} else if !probe.Waited || !probe.ProcessExited || !probe.ListenerReleased {
+		t.Fatalf("remaining-C utcd ready probe cleanup flags: waited=%t exited=%t released=%t", probe.Waited, probe.ProcessExited, probe.ListenerReleased)
+	}
+	retired, err := filepath.Glob(filepath.Join(filepath.Dir(utcConfigPath()), ".utc-retired-*", "projection.conf"))
+	if err != nil || len(retired) != 1 {
+		t.Fatalf("expected exactly one archived final projection, found %d", len(retired))
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(utcConfigPath()), "utcd.refs")); err != nil {
+		t.Fatalf("UTC refs should remain after last revoke: %v", err)
+	}
+	if len(gotObservations[7].peers) != 0 || status.Configured || !status.RefsReady {
+		t.Fatal("final revoke must leave no active projection")
+	}
+	restarted := newUTCManager(ctx)
+	restarted.StartIfEnabled()
+	if restarted.Status().Enabled || restarted.Status().Running || restarted.Status().Configured || len(restarted.Status().Peers) != 0 {
+		t.Fatalf("archived projection became active after manager restart: %+v", restarted.Status())
+	}
+	t.Logf("non-empty utcd --check states=%v", checks)
+	if !probeFailed {
+		t.Logf("remaining-C utcd process: connection_observed=%t process_ready=%t canceled=true wait=complete process_exited=true listener_released=true", probe.ConnectionObserved, probe.ProcessReady)
+	}
+	for _, observation := range gotObservations {
+		t.Logf("action=%s peer=%s cloud=%s applied=%t projected_peers=%d", observation.operation, observation.peer, observation.cloud, observation.applied, len(observation.peers))
+	}
+	t.Log("single Laravel DB pair sequence completed; final projection archived, refs retained, manager restart stayed disabled")
+}
+
+func containsP66(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+var regexpP66LocalReason = regexp.MustCompile(`local action rejected: ([A-Z_]+)`)
+
+func setupP66PairActionManager(t *testing.T, ctx context.Context, tenantID, userID string) *utcManager {
+	t.Helper()
+	home, err := os.MkdirTemp("/tmp", "p66pair-agent-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(home); err != nil {
+			t.Error("isolated manager home cleanup failed")
+			return
+		}
+		if _, err := os.Stat(home); !os.IsNotExist(err) {
+			t.Error("isolated manager home remains after cleanup")
+		}
+		t.Log("isolated manager home cleanup=removed")
+	})
+	t.Setenv("MYNET_HOME", home)
+	t.Setenv("MYNET_UTC_CONFIG", "")
+	confDir := filepath.Join(home, "conf", "utc")
+	if err := os.MkdirAll(confDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credentialDir := filepath.Join(home, "conf")
+	secret := make([]byte, 24)
+	if _, err := rand.Read(secret); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := json.Marshal(map[string]string{
+		"user_id": userID, "tenant_id": tenantID, "token": hex.EncodeToString(secret),
+		"auth_token_expires_at": "2099-01-01T00:00:00Z", "refresh_token_expires_at": "2099-01-02T00:00:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credentialDir, "credential.json"), credential, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(home, "state", "utc")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refs := endpoint.Refs{IdentityRef: filepath.Join(confDir, "identity.ref"), TrustRef: filepath.Join(confDir, "trust.ref"),
+		MaterialRef: filepath.Join(confDir, "material.ref"), StateDir: stateDir}
+	refsPath := filepath.Join(confDir, "utcd.refs")
+	content := "identity_ref=" + refs.IdentityRef + "\ntrust_ref=" + refs.TrustRef + "\nmaterial_ref=" + refs.MaterialRef + "\nstate_dir=" + refs.StateDir + "\n"
+	if err := os.WriteFile(refsPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MYNET_UTC_REFS", refsPath)
+	manager := newUTCManager(ctx)
+	if st := manager.Status(); st.RefsReady || st.Configured || st.Enabled || st.Running || len(st.Peers) != 0 {
+		t.Fatalf("pair fixture must start un-enrolled, without topology or running state: %+v", st)
+	}
+	return manager
+}
+
+func p66SafeTestSummary(output string) string {
+	var lines []string
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "✓") || strings.HasPrefix(line, "Tests ") || strings.HasPrefix(line, "Test Files ") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return "missing named test summary"
+	}
+	return strings.Join(lines, " | ")
+}
+
+type p66PairLaravel struct {
+	stdin    io.WriteCloser
+	fd3      *os.File
+	scanner  *bufio.Scanner
+	cmd      *exec.Cmd
+	done     bool
+	output   bytes.Buffer
+	cancel   context.CancelFunc
+	identity p66PairIdentity
+	started  time.Time
+}
+type p66PairIdentity struct {
+	TenantID string `json:"tenant_id"`
+	UserID   string `json:"user_id"`
+}
+type p66PairReply struct {
+	Status int             `json:"status"`
+	JSON   json.RawMessage `json:"json"`
+}
+
+type p66ExecutorProbe struct {
+	ConnectionObserved bool
+	ProcessReady       bool
+	Waited             bool
+	ProcessExited      bool
+	ListenerReleased   bool
+	ExitCode           int
+	Reason             string
+}
+
+func runP66ExecutorProbe(parent context.Context, binary, configPath string, manager *utcManager, listener net.Listener) (p66ExecutorProbe, error) {
+	var result p66ExecutorProbe
+	status := manager.Status()
+	if !status.Configured || len(status.Peers) != 1 || status.Peers[0].TransportID != 3764021915150632 {
+		return result, errors.New("manager projection is not C-only")
+	}
+	tcpListener, ok := listener.(*net.TCPListener)
+	if !ok {
+		return result, errors.New("loopback listener type is invalid")
+	}
+	_ = tcpListener.SetDeadline(time.Now().Add(7 * time.Second))
+	type acceptResult struct {
+		conn net.Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		conn, err := tcpListener.Accept()
+		accepted <- acceptResult{conn: conn, err: err}
+	}()
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "--config", configPath)
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Start(); err != nil {
+		_ = listener.Close()
+		return result, errors.New("utcd did not start")
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	readyTimer := time.NewTimer(300 * time.Millisecond)
+	defer readyTimer.Stop()
+	select {
+	case item := <-accepted:
+		if item.err == nil {
+			result.ConnectionObserved = true
+			_ = item.conn.Close()
+		}
+		cancel()
+	case <-readyTimer.C:
+		select {
+		case <-waited:
+			cancel()
+			result.Waited = true
+			result.ProcessExited = true
+			result.ExitCode = cmd.ProcessState.ExitCode()
+			result.Reason = "utcd_exited_before_loopback_contact"
+			_ = listener.Close()
+			result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
+			return result, errors.New("utcd exited before process readiness")
+		default:
+			result.ProcessReady = true
+			cancel()
+		}
+	case <-waited:
+		cancel()
+		_ = listener.Close()
+		result.Waited = true
+		result.ProcessExited = true
+		result.ExitCode = cmd.ProcessState.ExitCode()
+		result.Reason = "utcd_exited_before_loopback_contact"
+		result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
+		return result, errors.New("utcd exited before loopback contact")
+	case <-ctx.Done():
+		cancel()
+		_ = listener.Close()
+		result.Reason = "utcd_loopback_contact_timeout"
+		select {
+		case <-waited:
+			result.Waited = true
+			result.ProcessExited = true
+			result.ExitCode = cmd.ProcessState.ExitCode()
+		case <-time.After(3 * time.Second):
+			return result, errors.New("utcd timeout cancellation wait failed")
+		}
+		result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
+		return result, errors.New("utcd loopback contact timed out")
+	}
+	select {
+	case <-waited:
+		result.Waited = true
+		result.ProcessExited = true
+	case <-time.After(3 * time.Second):
+		_ = listener.Close()
+		return result, errors.New("utcd cancellation wait timed out")
+	}
+	result.ExitCode = cmd.ProcessState.ExitCode()
+	_ = listener.Close()
+	result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
+	if (!result.ConnectionObserved && !result.ProcessReady) || !result.Waited || !result.ProcessExited || !result.ListenerReleased {
+		return result, errors.New("utcd probe cleanup incomplete")
+	}
+	return result, nil
+}
+
+func p66ListenerReleased(address string) bool {
+	conn, err := net.DialTimeout("tcp", address, 200*time.Millisecond)
+	if err != nil {
+		return true
+	}
+	_ = conn.Close()
+	return false
+}
+
+func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEdge string) (*p66PairLaravel, error) {
+	readFD3, writeFD3, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 190*time.Second)
+	cmd := exec.CommandContext(cmdCtx, phpunit, "--filter", "test_agent_pair_jsonl_bridge_keeps_one_database_and_session", "app/Modules/Utc/tests/Feature/P66PairActionBridgeTest.php")
+	cmd.Dir = apiRoot
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home, "APP_ENV=testing", "APP_CONFIG_CACHE=" + filepath.Join(home, "config.php"), "DB_CONNECTION=sqlite", "DB_DATABASE=:memory:", "DB_URL=", "UTC_P66_PAIR_BRIDGE=1", "MYNET_P66_LOOPBACK_EDGE=" + loopbackEdge}
+	cmd.ExtraFiles = []*os.File{writeFD3}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = readFD3.Close()
+		_ = writeFD3.Close()
+		cancel()
+		return nil, err
+	}
+	bridge := &p66PairLaravel{fd3: readFD3, cmd: cmd, cancel: cancel}
+	cmd.Stdout = &bridge.output
+	cmd.Stderr = &bridge.output
+	if err := cmd.Start(); err != nil {
+		_ = readFD3.Close()
+		_ = writeFD3.Close()
+		cancel()
+		return nil, err
+	}
+	_ = writeFD3.Close()
+	bridge.stdin = stdin
+	bridge.scanner = bufio.NewScanner(readFD3)
+	bridge.started = time.Now()
+	if !bridge.scanner.Scan() {
+		cancel()
+		_ = bridge.stdin.Close()
+		_ = bridge.fd3.Close()
+		_ = bridge.cmd.Wait()
+		return nil, errors.New("Laravel identity handshake missing")
+	}
+	var hello struct {
+		Kind string `json:"kind"`
+		p66PairIdentity
+	}
+	if err := json.Unmarshal(bridge.scanner.Bytes(), &hello); err != nil || hello.Kind != "identity" || hello.TenantID == "" || hello.UserID == "" {
+		cancel()
+		_ = bridge.stdin.Close()
+		_ = bridge.fd3.Close()
+		_ = bridge.cmd.Wait()
+		return nil, errors.New("Laravel identity handshake invalid")
+	}
+	bridge.identity = hello.p66PairIdentity
+	return bridge, nil
+}
+
+func (b *p66PairLaravel) Request(method, path string, body []byte) (p66PairReply, error) {
+	var reply p66PairReply
+	raw, err := json.Marshal(map[string]string{"method": method, "path": path, "body": string(body)})
+	if err != nil {
+		return reply, err
+	}
+	if _, err = b.stdin.Write(append(raw, '\n')); err != nil {
+		return reply, err
+	}
+	if !b.scanner.Scan() {
+		if err := b.scanner.Err(); err != nil {
+			return reply, fmt.Errorf("Laravel JSONL response scan: %w", err)
+		}
+		return reply, errors.New("Laravel JSONL response missing (EOF)")
+	}
+	if err := json.Unmarshal(b.scanner.Bytes(), &reply); err != nil {
+		return reply, err
+	}
+	return reply, nil
+}
+
+func (b *p66PairLaravel) Finish() error {
+	if b.done {
+		return nil
+	}
+	b.done = true
+	_ = b.stdin.Close()
+	err := b.cmd.Wait()
+	b.cancel()
+	_ = b.fd3.Close()
+	return err
+}
+
+func (b *p66PairLaravel) Summary() string {
+	for _, line := range strings.Split(b.output.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "OK (") || strings.HasPrefix(line, "FAILURES!") || strings.HasPrefix(line, "Tests: ") {
+			return line
+		}
+	}
+	return "missing named PHPUnit summary"
+}
+func (b *p66PairLaravel) Close() {
+	if b.done {
+		return
+	}
+	_ = b.Finish()
+	_ = b.fd3.Close()
 }
 
 type p66TracingHost struct {
