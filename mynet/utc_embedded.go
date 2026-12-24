@@ -16,8 +16,8 @@ import (
 )
 
 type EmbeddedUTC struct {
-	Tenant, Node, Dir string
-	Current           func() bool
+	Account, Tenant, Node, Dir string
+	Current                    func() bool
 }
 type UTCTarget struct{ ID, Name string }
 type UTCSettings struct {
@@ -31,7 +31,7 @@ var embeddedUTCChange sync.Mutex
 func (m EmbeddedUTC) client() (*backClient, error) {
 	c := LoadCredential()
 	expected, e := utils.NodeRuntimePath(utils.NodeFormOnline, m.Node)
-	if e != nil || m.Dir != expected || m.Tenant == "" || c == nil || c.TenantID != m.Tenant || !m.Current() {
+	if e != nil || m.Dir != expected || m.Tenant == "" || c == nil || (m.Account != "" && c.UserID != m.Account) || c.TenantID != m.Tenant || !m.Current() {
 		return nil, provision.ErrAccount
 	}
 	return newBackClientFor(c), nil
@@ -149,6 +149,9 @@ func (m EmbeddedUTC) Configure(peer string, on bool) error {
 	if !on {
 		if err := cloud.SetEnabled(false); err != nil {
 			return err
+		}
+		if !m.Current() {
+			return provision.ErrAccount
 		}
 		return endpoint.WriteConfigAtomic(filepath.Join(dir, "paused"), "1\n")
 	}

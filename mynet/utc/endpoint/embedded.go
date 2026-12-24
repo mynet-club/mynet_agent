@@ -129,7 +129,7 @@ func (s *EmbeddedSync) Tick(running bool) (bool, error) {
 	}
 	s.Stage = 2
 	st, ok := loadGNBStatusIdentity(s.dir)
-	if !ok || st.BootID != s.boot || st.ProcessID != uint64(os.Getpid()) {
+	if !ok || strconv.FormatUint(st.LocalID, 10) != filepath.Base(s.dir) || st.BootID != s.boot || st.ProcessID != uint64(os.Getpid()) {
 		return false, ErrEmbeddedUnavailable
 	}
 	o.NowUnix = uint64(time.Now().Unix())
