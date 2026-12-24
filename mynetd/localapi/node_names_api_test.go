@@ -28,7 +28,7 @@ func TestNodeNamesCachePersistsAndServes(t *testing.T) {
 		t.Fatalf("refresh status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	// 文件落盘
-	if _, err := os.Stat(filepath.Join(home, "var", "node_names.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(home, "var", "node_names_anon.json")); err != nil {
 		t.Fatalf("names file missing: %v", err)
 	}
 

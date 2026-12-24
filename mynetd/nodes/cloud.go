@@ -1,14 +1,18 @@
 package nodes
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/shared/creds"
+	"github.com/mynet-club/mynet_agent/shared/domain"
 )
 
 // 自动缓存策略：读名称时缺条目或过期就静默拉一次；60s 内失败不重试（防打爆）。
@@ -17,28 +21,59 @@ const (
 	nodeNamesRetryAfter = 60 * time.Second
 )
 
+type nameScope struct {
+	home    string
+	account string
+	tenant  string
+}
+
 var (
 	nodeNamesMu        sync.Mutex
-	lastNamesAttemptAt time.Time
+	lastNamesAttemptBy = map[nameScope]time.Time{}
 )
 
-// 节点显示名本地缓存：node_id → 名称。
-// 目的：设备名一次拿到后本机永久保存，断网/会话失效也能显示名称，
-// 只在显式刷新（/config/cloud 或 peers/names/refresh）时更新；文件丢失则重新学习。
+// 节点显示名本地缓存：显式绑定账号与租户边界，避免切换账号/租户后沿用旧名称或共享冷却。
 type nodeNameCache struct {
-	Names map[string]string `json:"names"`
+	AccountID string            `json:"account_id,omitempty"`
+	TenantID  string            `json:"tenant_id,omitempty"`
+	Names     map[string]string `json:"names"`
 }
 
-func nodeNamesPath() string {
-	home := os.Getenv("MYNET_HOME")
+func currentHome() string {
+	home := strings.TrimSpace(os.Getenv("MYNET_HOME"))
 	if home == "" {
-		home = "."
+		return "."
 	}
-	return filepath.Join(home, "var", "node_names.json")
+	return home
 }
 
-func loadNodeNames() map[string]string {
-	raw, err := os.ReadFile(nodeNamesPath())
+func currentNameScope() nameScope {
+	s := nameScope{home: currentHome()}
+	if c := creds.LoadCredential(); c != nil {
+		s.account = strings.TrimSpace(c.UserID)
+		s.tenant = strings.TrimSpace(c.TenantID)
+	}
+	if s.tenant == "" {
+		if raw, err := os.ReadFile(filepath.Join(s.home, "conf", "mode.json")); err == nil {
+			if m, err := domain.DecodeModeFile(raw); err == nil && m.Mode == domain.ModeOnline {
+				s.tenant = strings.TrimSpace(m.Active.TenantID)
+			}
+		}
+	}
+	return s
+}
+
+func nodeNamesPathFor(s nameScope) string {
+	base := "node_names_anon.json"
+	if s.account != "" || s.tenant != "" {
+		sum := sha256.Sum256([]byte(s.account + "\x00" + s.tenant))
+		base = "node_names_" + hex.EncodeToString(sum[:8]) + ".json"
+	}
+	return filepath.Join(s.home, "var", base)
+}
+
+func loadNodeNamesFor(s nameScope) map[string]string {
+	raw, err := os.ReadFile(nodeNamesPathFor(s))
 	if err != nil {
 		return map[string]string{}
 	}
@@ -46,34 +81,42 @@ func loadNodeNames() map[string]string {
 	if json.Unmarshal(raw, &c) != nil || c.Names == nil {
 		return map[string]string{}
 	}
+	if c.AccountID != s.account || c.TenantID != s.tenant {
+		return map[string]string{}
+	}
 	return c.Names
 }
 
-func saveNodeNames(names map[string]string) error {
+func saveNodeNamesFor(s nameScope, names map[string]string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	p := nodeNamesPath()
+	p := nodeNamesPathFor(s)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(nodeNameCache{Names: names})
+	raw, err := json.Marshal(nodeNameCache{
+		AccountID: s.account,
+		TenantID:  s.tenant,
+		Names:     names,
+	})
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(p+".tmp", raw, 0o600); err != nil {
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(p+".tmp", p)
+	return os.Rename(tmp, p)
 }
 
-// mergeNodeNames 从云端节点清单抽取 id→name 并入缓存（不删旧条目）。
-func mergeNodeNames(data map[string]any) {
+// mergeNodeNamesFor 从云端节点清单抽取 id→name 并入当前身份的独立缓存（不删旧条目）。
+func mergeNodeNamesFor(s nameScope, data map[string]any) {
 	nodes, _ := data["nodes"].([]any)
 	if len(nodes) == 0 {
 		return
 	}
-	cur := loadNodeNames()
+	cur := loadNodeNamesFor(s)
 	changed := false
 	for _, item := range nodes {
 		n, ok := item.(map[string]any)
@@ -97,7 +140,7 @@ func mergeNodeNames(data map[string]any) {
 		}
 	}
 	if changed {
-		_ = saveNodeNames(cur)
+		_ = saveNodeNamesFor(s, cur)
 	}
 }
 
@@ -122,8 +165,8 @@ func anyString(v any) string {
 	}
 }
 
-func namesEmptyOrStale() bool {
-	st, err := os.Stat(nodeNamesPath())
+func namesEmptyOrStaleFor(s nameScope) bool {
+	st, err := os.Stat(nodeNamesPathFor(s))
 	if err != nil {
 		return true
 	}
@@ -140,45 +183,67 @@ func missingRequested(names map[string]string, idsParam string) bool {
 	return false
 }
 
-// autoRefreshNames 自动补缓存：有冷却，失败保留旧缓存。
-func Names(ids string, run Query) map[string]string {
-	cur := loadNodeNames()
-	if !namesEmptyOrStale() && !missingRequested(cur, ids) {
+// Names 自动补缓存：按 (account, tenant) 独立隔离缓存文件与刷新冷却，失败保留同身份旧缓存。
+func Names(ids string, run Query) (result map[string]string) {
+	scope := currentNameScope()
+	defer func() {
+		if currentNameScope() != scope {
+			result = map[string]string{}
+		}
+	}()
+	cur := loadNodeNamesFor(scope)
+	if !namesEmptyOrStaleFor(scope) && !missingRequested(cur, ids) {
 		return cur
 	}
 	nodeNamesMu.Lock()
-	if time.Since(lastNamesAttemptAt) < nodeNamesRetryAfter {
+	if last, ok := lastNamesAttemptBy[scope]; ok && time.Since(last) < nodeNamesRetryAfter {
 		nodeNamesMu.Unlock()
 		return cur
 	}
-	lastNamesAttemptAt = time.Now()
+	lastNamesAttemptBy[scope] = time.Now()
 	nodeNamesMu.Unlock()
 
-	_, err := Cloud(run)
-	if err != nil {
-		return cur // 未登录/离线：静默保留旧名
+	if _, err := Cloud(run); err != nil {
+		return cur // 未登录/离线：静默保留同身份旧名
 	}
-	return loadNodeNames()
+	// 请求结束后只读取原请求所属缓存，防止期间切换账号/租户时返回旧身份缓存。
+	return loadNodeNamesFor(scope)
 }
 
 type Query func([]string) (map[string]any, error)
 
 func Cloud(run Query) (map[string]any, error) {
+	before := currentNameScope()
 	data, err := run([]string{"config", "cloud", "--json"})
+	if currentNameScope() != before {
+		return nil, creds.ErrAccountChanged
+	}
 	if err != nil {
 		return nil, err
 	}
 	nodeNamesMu.Lock()
 	defer nodeNamesMu.Unlock()
-	mergeNodeNames(data)
+	// 异步/耗时请求完成后重新确认所属账号与租户，不一致则禁止写入新身份缓存。
+	if currentNameScope() != before {
+		return nil, creds.ErrAccountChanged
+	}
+	mergeNodeNamesFor(before, data)
+	if currentNameScope() != before {
+		return nil, creds.ErrAccountChanged
+	}
 	return data, nil
 }
 
 func RefreshNames(run Query) (map[string]string, error) {
+	scope := currentNameScope()
 	if _, err := Cloud(run); err != nil {
 		return nil, err
 	}
-	return loadNodeNames(), nil
+	names := loadNodeNamesFor(scope)
+	if currentNameScope() != scope {
+		return nil, creds.ErrAccountChanged
+	}
+	return names, nil
 }
 
 // AuthExpired 判定云端登录/续期是否失效。覆盖 CLI 文本嗅探的历史形态

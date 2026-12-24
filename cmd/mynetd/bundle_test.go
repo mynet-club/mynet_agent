@@ -498,7 +498,7 @@ func TestBundleRetryNeverForwardsValidatorToReplacement(t *testing.T) {
 	defer srv.Close()
 	s.client.relayBase = srv.URL
 	s.client.hc = srv.Client()
-	s.client.authFailStreak.Store(1)
+	s.client.authTracker.Record(http.StatusUnauthorized, false)
 	s.client.setIdentityReloader(func() (*nodeIdentity, error) { return &nodeIdentity{nodeID: "other", signer: id.signer}, nil }, nil)
 	if _, err := s.Sync(context.Background(), s.client.fetchBundle); err == nil || !strings.Contains(err.Error(), "signer changed") {
 		t.Fatalf("retry was not rejected: %v", err)

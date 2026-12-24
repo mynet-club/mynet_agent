@@ -29,6 +29,7 @@ import (
 	"github.com/mynet-club/mynet_agent/mynetd"
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
 	"github.com/mynet-club/mynet_agent/mynetd/localapi"
+	"github.com/mynet-club/mynet_agent/mynetd/nodes"
 	"github.com/mynet-club/mynet_agent/mynetd/transport"
 	"github.com/mynet-club/mynet_agent/shared"
 	"github.com/mynet-club/mynet_agent/shared/config" // GUARD-OK 组合根：ProxyLoad/Save 注入源
@@ -210,17 +211,8 @@ func runAgent(ctx context.Context) {
 	// B2：proxy 状态读写经注入，localapi 不 import shared/config / mynet
 	api.ProxyLoad = config.LoadProxyIntent
 	api.ProxySave = config.SaveProxyIntent
-	api.ProxySyncPlugin = func(p *domain.ProxyPolicy) error {
-		return proxysync.SyncPluginProxyFromPolicy(p)
-	}
-	// 出口实际生效值在插件壳里（intent 允许为空），界面需要它才不会误报未选中
-	api.ProxyPluginExits = func() ([]domain.ProxyExit, int, error) {
-		pc, err := proxysync.LoadPluginProxyConfig()
-		if err != nil {
-			return nil, 0, err
-		}
-		return pc.Exits, pc.MaxExits, nil
-	}
+	api.ProxySyncPlugin = proxysync.SyncPluginProxyFromPolicy
+	api.ProxyPluginExits = proxysync.PluginExits
 	egressCache := &egressIPCache{}
 	// 本机 UTC 加速开关与配对状态（B2：由组合根注入，localapi 不 import mynet）。
 	utcMgr := newUTCManager(ctx)
@@ -287,44 +279,50 @@ func runAgent(ctx context.Context) {
 		return creds.SaveCredential(&sess)
 	}
 
+	// Publish callbacks once, before serving requests. A captured endpoint
+	// stays tied to its own node group through shutdown.
+	type endpoint struct {
+		jobs            *lifecycle.Tasks
+		client          *backClient
+		result          func(string, bool, string, string)
+		lastConfigError func() string
+	}
+	var active atomic.Pointer[endpoint]
 	var (
 		gwCliMu sync.RWMutex
 		gwCli   *transport.Client
 	)
 	api.GatewayStatus = func() map[string]any {
+		cfgErr := ""
+		if ep := active.Load(); ep != nil && ep.lastConfigError != nil {
+			cfgErr = ep.lastConfigError()
+		}
 		gwCliMu.RLock()
 		cli := gwCli
 		gwCliMu.RUnlock()
 		if cli != nil {
 			st := cli.Status()
-			return map[string]any{
-				"connected":         st.Connected,
-				"gateway":           st.Gateway,
-				"last_connected_at": st.LastConnectedAt,
-				"last_error":        st.LastError,
-			}
+			return nodes.BuildGatewayStatus(nodes.GatewayStatusSnapshot{
+				Connected:       st.Connected,
+				Gateway:         st.Gateway,
+				LastConnectedAt: st.LastConnectedAt,
+				GatewayError:    st.LastError,
+				ConfigError:     cfgErr,
+			})
 		}
 		gwURL := ""
 		if gl, _, err := utils.ResolveGateways(); err == nil && len(gl) > 0 {
 			gwURL = gl[0]
 		}
-		return map[string]any{
-			"connected":  false,
-			"gateway":    gwURL,
-			"last_error": "节点身份或网关通道尚未就绪",
-		}
+		return nodes.BuildGatewayStatus(nodes.GatewayStatusSnapshot{
+			Connected:    false,
+			Gateway:      gwURL,
+			GatewayError: "节点身份或网关通道尚未就绪",
+			ConfigError:  cfgErr,
+		})
 	}
 	api.RemoteMonitorGet = remoteCommandsAllowed
 	api.RemoteMonitorSet = setRemoteCommandsAllowed
-
-	// Publish callbacks once, before serving requests. A captured endpoint
-	// stays tied to its own node group through shutdown.
-	type endpoint struct {
-		jobs   *lifecycle.Tasks
-		client *backClient
-		result func(string, bool, string, string)
-	}
-	var active atomic.Pointer[endpoint]
 	api.CaptureProxyWriteback = func() (localapi.ProxyWritebackFunc, func() bool) {
 		ep := active.Load()
 		sameMode := utils.PinMode()
@@ -621,7 +619,7 @@ func runAgent(ctx context.Context) {
 			})
 			startupOK := false
 			if bc != nil {
-				active.Store(&endpoint{jobs, bc, localResultReporter(report)})
+				active.Store(&endpoint{jobs, bc, localResultReporter(report), dispatcher.projectionFailed.LastError})
 				client := bc
 				bundlePullDone = control.Start(func(nodeCtx context.Context) {
 					ctx, cancel := context.WithTimeout(nodeCtx, bundleSyncTimeout)

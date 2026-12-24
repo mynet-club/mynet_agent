@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/gateway/relaypolicy"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -131,7 +132,7 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode == http.StatusUnauthorized && injectedCred != nil && injectedCred.RefreshToken != "" && !isStream {
-		if refreshed, ok := s.refreshLocalCredential(r.Context(), injectedCred.Token); ok && refreshed != nil && refreshed.Token != "" {
+		if refreshed, ok := s.refreshLocalCredential(r.Context(), injectedCred); ok && refreshed != nil && refreshed.Token != "" && creds.SameAccount(refreshed, injectedCred) {
 			if retryReq, rErr := buildProxyReq(refreshed.Token, refreshed.TenantID); rErr == nil {
 				if retryResp, dErr := client.Do(retryReq); dErr == nil {
 					resp.Body.Close()

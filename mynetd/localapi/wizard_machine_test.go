@@ -172,7 +172,7 @@ func TestBindConnectPinsTarget(t *testing.T) {
 	for _, tc := range []struct {
 		cloud, tenant string
 		code, count   int
-	}{{"46", "9001", 502, 0}, {"45", "9002", 400, 2}, {"45", "9001", 200, 8}} {
+	}{{"46", "9001", 502, 0}, {"45", "9002", 400, 3}, {"45", "9001", 200, 9}} {
 		calls := 0
 		binds := 0
 		s := setupWizardMachineTestServer(t, func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
@@ -184,10 +184,13 @@ func TestBindConnectPinsTarget(t *testing.T) {
 		})
 		s.Ops = func(args []string) (any, error) {
 			calls++
-			if calls == 1 && strings.Join(args, " ") != "setup --online --tenant 9001 --node-id 45" {
+			if calls == 1 && strings.Join(args, " ") != "config status --json" {
+				t.Fatal("expected switch snapshot")
+			}
+			if calls == 2 && strings.Join(args, " ") != "setup --online --tenant 9001 --node-id 45" {
 				t.Fatal("setup target changed")
 			}
-			if calls == 2 {
+			if calls == 3 {
 				return opsOut(`{"mode":"online","initialized":true,"active":{"node_id":"45","tenant_id":"` + tc.tenant + `","driver":"gnb"}}`), nil
 			}
 			return opsOut("{}"), nil

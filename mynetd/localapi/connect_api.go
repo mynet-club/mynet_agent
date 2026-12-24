@@ -45,7 +45,7 @@ func (s *Server) handleConfigConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]any{"success": false, "message": "POST only"})
 		return
 	}
-	writeConnection(w, s.nodeOperations().Connect("", ""))
+	writeConnectionResult(w, s.nodeOperations().Connect("", ""), true)
 }
 
 func (s *Server) nodeOperations() nodes.Operations {
@@ -57,13 +57,25 @@ func (s *Server) nodeOperations() nodes.Operations {
 }
 
 func writeConnection(w http.ResponseWriter, out nodes.Outcome) {
+	writeConnectionResult(w, out, false)
+}
+func writeConnectionResult(w http.ResponseWriter, out nodes.Outcome, allowRetry bool) {
 	status := 502
 	if out.Stage == "started" {
 		status = 200
 	} else if out.Invalid {
 		status = 400
 	}
-	payload := map[string]any{"success": status == 200, "stage": out.Stage, "message": redactSecrets(out.Message), "steps": out.Steps, "retryable": status == 502}
+	payload := map[string]any{"success": status == 200, "stage": out.Stage, "message": redactSecrets(out.Message), "steps": out.Steps, "retryable": allowRetry && status == 502}
+	if out.Data != nil {
+		payload["data"] = out.Data
+	}
+	if status != 200 && (out.Recovered || out.RecoveryError != "") {
+		payload["recovered"] = out.Recovered
+		if out.RecoveryError != "" {
+			payload["recovery_error"] = redactSecrets(out.RecoveryError)
+		}
+	}
 	if status == 502 && nodes.AuthExpired(out.Message) {
 		status = 401
 		payload["code"] = "need_login"

@@ -352,7 +352,7 @@ func TestSignerTransition(t *testing.T) {
 				next.nodeID = "43"
 			}
 			c := &backClient{id: old}
-			c.authFailStreak.Store(1)
+			c.authTracker.Record(http.StatusUnauthorized, false)
 			var calls, changes atomic.Int32
 			replace := func(id *nodeIdentity) { c.idMu.Lock(); c.id = id; c.idMu.Unlock() }
 			winner := makeID("42")

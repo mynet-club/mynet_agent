@@ -15,20 +15,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-type mcpCredential struct {
-	UserID            string `json:"user_id"`
-	UserEmail         string `json:"user_email"`
-	Token             string `json:"token"`
-	RefreshToken      string `json:"refresh_token"`
-	DeviceFingerprint string `json:"device_fingerprint,omitempty"`
-	TenantID          string `json:"tenant_id,omitempty"`
-	CreatedAt         string `json:"created_at,omitempty"`
-	AuthExpiresAt     string `json:"auth_token_expires_at,omitempty"`
-	RefreshExpiresAt  string `json:"refresh_token_expires_at,omitempty"`
-}
+type mcpCredential = creds.Credential
 
 type mcpCredStatus struct {
 	Cred             *mcpCredential
@@ -337,7 +328,7 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && cred != nil && cred.Token != "" && cred.RefreshToken != "" && !strings.Contains(backPath, "/auth/refresh-token") {
-		if refreshed, ok := s.refreshLocalCredential(ctx, cred.Token); ok && refreshed != nil && refreshed.Token != "" {
+		if refreshed, ok := s.refreshLocalCredential(ctx, cred); ok && refreshed != nil && refreshed.Token != "" {
 			// Never replay an authenticated request under a replacement account.
 			if refreshed.UserID != cred.UserID || refreshed.TenantID != cred.TenantID {
 				return raw, resp.StatusCode, nil
@@ -370,109 +361,52 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 	return raw, resp.StatusCode, err
 }
 
-// refreshLocalCredential 单飞刷新本机 credential.json 中的 access/refresh token，
-// 防止并发 401 同时消费同一个一次性 refresh_token 导致会话被踢。
-func (s *Server) refreshLocalCredential(ctx context.Context, failedToken string) (*mcpCredential, bool) {
-	s.credRefreshMu.Lock()
-	defer s.credRefreshMu.Unlock()
-
-	st := readMCPCredential()
-	if st.Cred == nil {
+// refreshLocalCredential 通过共享 creds.SessionManager 单飞刷新本机 credential.json，
+// 防止并发 401 重复消费一次性 refresh_token，并在轮转后落盘失败时显式中止重试。
+func (s *Server) refreshLocalCredential(ctx context.Context, failed *mcpCredential) (*mcpCredential, bool) {
+	if failed == nil {
 		return nil, false
 	}
-	// 其他并发请求已经完成刷新并落盘新 token，直接复用即可。
-	if st.Cred.Token != "" && st.Cred.Token != failedToken {
-		return st.Cred, true
-	}
-	if st.Cred.RefreshToken == "" {
-		return nil, false
-	}
-
-	payload, _ := json.Marshal(map[string]string{
-		"refresh_token": st.Cred.RefreshToken,
+	updated, err := creds.DefaultSessionManager().Refresh(ctx, creds.RefreshOptions{
+		FailedToken: failed.Token, ExpectedUser: failed.UserID, ExpectedTenant: failed.TenantID, CheckIdentity: true,
+		Save:        s.saveRotation,
+		MachineID:   s.machineID,
+		Fingerprint: s.fingerprint,
+		Exchange: func(ctx context.Context, cur *creds.Credential) ([]byte, int, error) {
+			payload, _ := json.Marshal(map[string]string{
+				"refresh_token": cur.RefreshToken,
+			})
+			if s.Relay != nil {
+				return s.Relay(ctx, http.MethodPost, "/api/v1/auth/refresh-token", payload)
+			}
+			gw := firstGateway()
+			if gw == "" {
+				return nil, 0, fmt.Errorf("网关未配置")
+			}
+			target := strings.TrimRight(gw, "/") + "/v1/relay?path=" + url.QueryEscape("/api/v1/auth/refresh-token")
+			req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
+			if rErr != nil {
+				return nil, 0, rErr
+			}
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set("Content-Type", "application/json")
+			if fp := s.fingerprint(); fp != "" {
+				req.Header.Set("X-Device-Fingerprint", fp)
+			}
+			if cur.TenantID != "" {
+				req.Header.Set("X-Tenant-ID", cur.TenantID)
+			}
+			resp, dErr := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+			if dErr != nil {
+				return nil, 0, dErr
+			}
+			defer resp.Body.Close()
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			return raw, resp.StatusCode, readErr
+		},
 	})
-	var raw []byte
-	var code int
-	var err error
-	if s.Relay != nil {
-		raw, code, err = s.Relay(ctx, http.MethodPost, "/api/v1/auth/refresh-token", payload)
-	} else {
-		gw := firstGateway()
-		if gw == "" {
-			return nil, false
-		}
-		target := strings.TrimRight(gw, "/") + "/v1/relay?path=" + url.QueryEscape("/api/v1/auth/refresh-token")
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
-		if rErr != nil {
-			return nil, false
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("Content-Type", "application/json")
-		if fp := s.fingerprint(); fp != "" {
-			req.Header.Set("X-Device-Fingerprint", fp)
-		}
-		if st.Cred.TenantID != "" {
-			req.Header.Set("X-Tenant-ID", st.Cred.TenantID)
-		}
-		resp, dErr := (&http.Client{Timeout: 20 * time.Second}).Do(req)
-		if dErr != nil {
-			return nil, false
-		}
-		defer resp.Body.Close()
-		code = resp.StatusCode
-		raw, err = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	}
-	if err != nil || code < 200 || code >= 300 {
+	if err != nil {
 		return nil, false
-	}
-	var env struct {
-		Success bool `json:"success"`
-		Data    struct {
-			AuthToken          string `json:"auth_token"`
-			RefreshToken       string `json:"refresh_token"`
-			AuthTokenExpiresIn int    `json:"auth_token_expires_in"`
-			RefreshExpiresIn   int    `json:"refresh_token_expires_in"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(raw, &env) != nil || !env.Success || env.Data.AuthToken == "" {
-		return nil, false
-	}
-
-	nextRefresh := env.Data.RefreshToken
-	if nextRefresh == "" {
-		nextRefresh = st.Cred.RefreshToken
-	}
-	nextAuthExp := st.Cred.AuthExpiresAt
-	if env.Data.AuthTokenExpiresIn > 0 {
-		nextAuthExp = expiryFromSecs(env.Data.AuthTokenExpiresIn)
-	}
-	nextRefExp := st.Cred.RefreshExpiresAt
-	if env.Data.RefreshExpiresIn > 0 {
-		nextRefExp = expiryFromSecs(env.Data.RefreshExpiresIn)
-	}
-	updated := &mcpCredential{
-		UserID:            st.Cred.UserID,
-		UserEmail:         st.Cred.UserEmail,
-		Token:             env.Data.AuthToken,
-		RefreshToken:      nextRefresh,
-		TenantID:          st.Cred.TenantID,
-		DeviceFingerprint: s.fingerprint(),
-		AuthExpiresAt:     nextAuthExp,
-		RefreshExpiresAt:  nextRefExp,
-	}
-	if s.SaveLoginSession != nil {
-		_ = s.SaveLoginSession(LoginSession{
-			UserID:            updated.UserID,
-			UserEmail:         updated.UserEmail,
-			Token:             updated.Token,
-			RefreshToken:      updated.RefreshToken,
-			TenantID:          updated.TenantID,
-			MachineID:         s.machineID(),
-			DeviceFingerprint: updated.DeviceFingerprint,
-			AuthExpiresAt:     updated.AuthExpiresAt,
-			RefreshExpiresAt:  updated.RefreshExpiresAt,
-			CreatedAt:         time.Now().UTC().Format(time.RFC3339),
-		})
 	}
 	return updated, true
 }

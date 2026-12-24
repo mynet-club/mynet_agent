@@ -39,16 +39,52 @@ func credentialPath() string {
 	return filepath.Join(confDir(), "credential.json")
 }
 
-// SaveCredential 0600：含用户 token。
+// SaveCredential 0600 原子落盘：含用户 token，避免并发读写看到半截文件。
 func SaveCredential(c *Credential) error {
-	if err := os.MkdirAll(confDir(), 0o700); err != nil {
+	return saveCredential(nil, c)
+}
+
+// Serialize the final comparison and rename with login/logout across processes.
+func saveCredential(previous, c *Credential) error {
+	unlock, err := lockCredential(".credential.write.lock")
+	if err != nil {
 		return err
+	}
+	defer unlock()
+	if previous != nil {
+		disk, _, err := LoadCredentialStatus()
+		if err != nil || *disk != *previous {
+			return ErrAccountChanged
+		}
 	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(credentialPath(), append(b, '\n'), 0o600)
+	p := credentialPath()
+	tmp := fmt.Sprintf("%s.tmp.%d", p, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// RemoveCredential 删除本机账号凭证文件（幂等）。
+func RemoveCredential() error {
+	unlock, err := lockCredential(".credential.write.lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = os.Remove(credentialPath())
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // LoadCredential 读不到/解析失败返回 nil（按未登录处理）。

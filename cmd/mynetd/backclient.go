@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
@@ -41,8 +40,8 @@ type backClient struct {
 
 	hc *http.Client
 
-	// authFailStreak 连续非时钟类 401 次数，达到阈值（2）触发磁盘密钥热重载。
-	authFailStreak atomic.Int32
+	// authTracker 统一追踪连续非时钟类 401 次数，达到阈值触发磁盘密钥热重载。
+	authTracker nodehttp.AuthTracker
 
 	// onReloadIdentity 可选：连续 401 时从磁盘重读最新节点身份。
 	onReloadIdentity func() (*nodeIdentity, error)
@@ -144,18 +143,17 @@ func (c *backClient) doSignedFull(
 			return 0, nil, nil, fmt.Errorf("node signer changed during request")
 		}
 		reload := false
-		switch {
-		case code >= 200 && code < 400:
-			c.authFailStreak.Store(0)
-		case attempt == 0 && !retried && code == http.StatusUnauthorized:
-			reload = c.authFailStreak.Add(1) >= 2
+		if attempt == 0 {
+			reload = c.authTracker.Record(code, retried)
+		} else if code >= 200 && code < 400 {
+			c.authTracker.Reset()
 		}
 		c.idMu.RUnlock()
 		if reload {
 			next, changed := c.tryReloadIdentity(id)
 			if changed {
 				// Bundle validators and response ownership are tied to the exact signer.
-				if next == nil || method != http.MethodGet || len(sendBody) != 0 || len(extraHeaders) != 0 || ctx.Value(bundleSignerKey{}) != nil {
+				if next == nil || !nodehttp.CanRetryAfterKeyRotation(method, sendBody, extraHeaders, ctx.Value(bundleSignerKey{}) != nil) {
 					return 0, nil, nil, fmt.Errorf("node signer changed before retry")
 				}
 				id = next
@@ -180,7 +178,7 @@ func (c *backClient) tryReloadIdentity(old *nodeIdentity) (*nodeIdentity, bool) 
 		logger.Warn("连续 401 后热重载节点身份失败", "err", err)
 		return nil, false
 	}
-	if next.nodeID == old.nodeID && bytes.Equal(old.signer.Shared(), next.signer.Shared()) {
+	if nodehttp.SameSigner(old.nodeID, old.signer.Shared(), next.nodeID, next.signer.Shared()) {
 		return nil, false
 	}
 	c.idMu.Lock()
@@ -188,7 +186,7 @@ func (c *backClient) tryReloadIdentity(old *nodeIdentity) (*nodeIdentity, bool) 
 		c.idMu.Unlock()
 		return nil, true
 	}
-	c.authFailStreak.Store(0)
+	c.authTracker.Reset()
 	if next.nodeID != old.nodeID {
 		c.id = nil
 		c.idMu.Unlock()

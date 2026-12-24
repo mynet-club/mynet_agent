@@ -71,18 +71,6 @@ func TestRelayInjectsLocalCredentialAndSingleFlightRefreshesOn401(t *testing.T) 
 	srv := NewServer(Config{})
 	srv.DeviceFingerprint = func() string { return "local-host-fp-1234" }
 	srv.MachineID = func() string { return "v1:0123456789abcdef0123456789abcdef" }
-	srv.SaveLoginSession = func(sess LoginSession) error {
-		writeTestCredential(t, home, map[string]any{
-			"user_id":            sess.UserID,
-			"user_email":         sess.UserEmail,
-			"token":              sess.Token,
-			"refresh_token":      sess.RefreshToken,
-			"tenant_id":          sess.TenantID,
-			"device_fingerprint": sess.DeviceFingerprint,
-		})
-		return nil
-	}
-
 	var wg sync.WaitGroup
 	errs := make(chan string, 4)
 	for i := 0; i < 4; i++ {
@@ -149,5 +137,50 @@ func TestWizardLoginNeverLeaksTokensToBrowser(t *testing.T) {
 	}
 	if saved.Token != "secret-auth-tok-xyz" || saved.DeviceFingerprint != "local-host-fp-5678" { // GUARD-OK 单测模拟令牌与指纹
 		t.Fatalf("expected session saved with host fingerprint, got %+v", saved)
+	}
+}
+
+func TestRelayRefreshFailsWhenCredentialSaveFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	writeTestCredential(t, home, map[string]any{
+		"user_id":       "u-demo-1",
+		"user_email":    "demo@example.invalid",
+		"token":         "expired-access-token",
+		"refresh_token": "refresh-token-1",
+		"tenant_id":     "9001",
+	})
+
+	var nodeCalls atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Query().Get("path")
+		if p == "/api/v1/auth/refresh-token" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"success":true,"data":{"auth_token":"fresh-access-token","refresh_token":"refresh-token-2","auth_token_expires_in":3600,"refresh_token_expires_in":86400}}`))
+			return
+		}
+		nodeCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"success":false,"message":"expired"}`))
+	}))
+	defer gw.Close()
+	t.Setenv("MYNET_GATEWAYS", gw.URL)
+
+	srv := NewServer(Config{})
+	srv.DeviceFingerprint = func() string { return "local-host-fp-1234" }
+	srv.MachineID = func() string { return "v1:0123456789abcdef0123456789abcdef" }
+	srv.saveRotation = func(*LoginSession) error {
+		return os.ErrPermission
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/relay?path=%2Fapi%2Fv1%2Fnodes", nil)
+	rec := httptest.NewRecorder()
+	srv.handleRelay(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when rotated credential cannot be saved, got %d", rec.Code)
+	}
+	if nodeCalls.Load() != 1 {
+		t.Fatalf("must not replay request with unsaved rotated token, got %d calls", nodeCalls.Load())
 	}
 }

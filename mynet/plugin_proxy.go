@@ -397,3 +397,17 @@ func proxyExitCount(c *domain.PluginProxyConfig) int {
 	}
 	return len(c.EffectiveExits())
 }
+
+// ApplyMobileProxyConfig projects the selected plugin without managing host routes.
+func ApplyMobileProxyConfig(confDir string) error {
+	pc, err := proxysync.LoadPluginProxyConfig()
+	if err != nil {
+		_, _, err = ApplyProxyToGnb(confDir, nil, false)
+		return err
+	}
+	written, warn, err := ApplyProxyToGnb(confDir, pc, false)
+	if err == nil && !written && warn != "" {
+		return fmt.Errorf("%s", warn)
+	}
+	return err
+}

@@ -235,7 +235,7 @@ func TestRC15ToRC16VersionContinuityAndLuciSemVer(t *testing.T) {
 	}
 }
 
-func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
+func TestP69LocalAPI150CompatibilityAndJointUpgrade(t *testing.T) {
 	target := PackageTargetV2{OS: "linux", Arch: "amd64", Libc: "glibc"}
 	guiTarget := PackageTargetV2{OS: "any", Arch: "all", PlatformIndependent: true}
 	agentReq := map[string]map[string]any{
@@ -246,14 +246,14 @@ func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
 		"mynet-agent": {"localapi": map[string]any{"range": ">=1.0.0,<2.0.0"}},
 	}
 	newGuiReq := map[string]map[string]any{
-		"mynet-agent": {"localapi": map[string]any{"range": ">=1.4.0,<2.0.0"}},
+		"mynet-agent": {"localapi": map[string]any{"range": ">=1.5.0,<2.0.0"}},
 	}
 	baseGNB := PackageManifestV2{Package: "gnb", Version: "1.6.9.2", Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.6.0", Features: []string{"p2_proxy"}}}}
 	baseUTC := PackageManifestV2{Package: "utc-client", Version: "1.3.0-rc.17", Provides: map[string]ProvidedInterfaceV2{"utc_proto": {Version: "2.0.0"}}}
 	newAgentCand := CandidateV2{
 		Version: "0.5.0-rc.17", BuildID: "agent-rc17", Target: target, Channel: "beta",
 		Install:  InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{"mynetd"}},
-		Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.4.0"}},
+		Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.5.0"}},
 		Requires: agentReq,
 	}
 	newGUICand := CandidateV2{
@@ -262,19 +262,19 @@ func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
 		Requires: newGuiReq,
 	}
 
-	// 1. Old GUI (>=1.0.0,<2.0.0) stays compatible with new Agent (localapi 1.4.0).
+	// 1. Old GUI (>=1.0.0,<2.0.0) stays compatible with new Agent (localapi 1.5.0).
 	if err := ValidateSetV2(map[string]PackageManifestV2{
 		"mynet-agent": projectedManifest("mynet-agent", newAgentCand),
 		"mynet-gui":   {Package: "mynet-gui", Version: "0.5.0-rc.16.25", Requires: oldGuiReq},
 		"gnb":         baseGNB,
 		"utc-client":  baseUTC,
 	}); err != nil {
-		t.Fatalf("old GUI must remain compatible with localapi 1.4.0 agent: %v", err)
+		t.Fatalf("old GUI must remain compatible with localapi 1.5.0 agent: %v", err)
 	}
 
-	// 2. New GUI (>=1.4.0,<2.0.0) must NOT be planned alone onto old Agent (localapi 1.3.0).
+	// 2. New GUI (>=1.5.0,<2.0.0) must NOT be planned alone onto old Agent (localapi 1.4.0).
 	oldInstalled := map[string]InstalledPackageV2{
-		"mynet-agent": {Version: "0.5.0-rc.16.24", Manifest: &PackageManifestV2{Package: "mynet-agent", Version: "0.5.0-rc.16.24", Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.3.0"}}, Requires: agentReq}},
+		"mynet-agent": {Version: "0.5.0-rc.16.24", Manifest: &PackageManifestV2{Package: "mynet-agent", Version: "0.5.0-rc.16.24", Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.4.0"}}, Requires: agentReq}},
 		"mynet-gui":   {Version: "0.5.0-rc.16.25", Manifest: &PackageManifestV2{Package: "mynet-gui", Version: "0.5.0-rc.16.25", Requires: oldGuiReq}},
 		"gnb":         {Version: baseGNB.Version, Manifest: &baseGNB},
 		"utc-client":  {Version: baseUTC.Version, Manifest: &baseUTC},
@@ -288,7 +288,7 @@ func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
 		Candidates:     map[string][]CandidateV2{"mynet-gui": {newGUICand}},
 	})
 	if guiOnly.Strategy != "blocked" || len(guiOnly.Changes) != 0 {
-		t.Fatalf("new GUI must be blocked without localapi 1.4.0 agent, got %+v", guiOnly)
+		t.Fatalf("new GUI must be blocked without localapi 1.5.0 agent, got %+v", guiOnly)
 	}
 
 	// 3. Joint upgrade selects compatible new Agent + new GUI in one transaction.
@@ -351,5 +351,51 @@ func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
 	})
 	if allPlan.Strategy != "components" || len(allPlan.Changes) != 1 || allPlan.Changes[0].Package != "mynet-updater" || allPlan.Changes[0].To != "1.1.4" {
 		t.Fatalf("expected standalone mynet-updater 1.1.4 first for all-request, got %+v", allPlan)
+	}
+
+	// 6. Incompatible standalone updater candidate must NOT bypass ValidateSetV2:
+	//    pick the next compatible updater candidate, or fall back to search(0).
+	incompatibleUpdater := CandidateV2{
+		Version: "2.0.0", BuildID: "upd-200", Target: target, Channel: "beta",
+		Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"},
+		Requires: map[string]map[string]any{
+			"mynet-agent": {"localapi": map[string]any{"range": ">=2.0.0,<3.0.0"}},
+		},
+	}
+	fallbackToCompatibleUpdater := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Channel: "beta"},
+		Installed:      oldInstalledWithUpdater,
+		Target:         target,
+		UpdaterVersion: "1.1.2",
+		IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{
+			"mynet-updater": {incompatibleUpdater, updaterCand},
+			"mynet-agent":   {newAgentCand},
+			"mynet-gui":     {newGUICand},
+		},
+	})
+	if fallbackToCompatibleUpdater.Strategy != "components" || len(fallbackToCompatibleUpdater.Changes) != 1 || fallbackToCompatibleUpdater.Changes[0].Package != "mynet-updater" || fallbackToCompatibleUpdater.Changes[0].To != "1.1.4" {
+		t.Fatalf("expected compatible updater 1.1.4 after rejecting incompatible 2.0.0, got %+v", fallbackToCompatibleUpdater)
+	}
+
+	fallbackToSearch := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Channel: "beta"},
+		Installed:      oldInstalledWithUpdater,
+		Target:         target,
+		UpdaterVersion: "1.1.2",
+		IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{
+			"mynet-updater": {incompatibleUpdater},
+			"mynet-agent":   {newAgentCand},
+			"mynet-gui":     {newGUICand},
+		},
+	})
+	if fallbackToSearch.Strategy != "components" || len(fallbackToSearch.Changes) != 2 {
+		t.Fatalf("expected fallback to compatible Agent+GUI plan when updater candidate is incompatible, got %+v", fallbackToSearch)
+	}
+	for _, ch := range fallbackToSearch.Changes {
+		if ch.Package == "mynet-updater" {
+			t.Fatalf("incompatible updater must not be selected: %+v", fallbackToSearch)
+		}
 	}
 }

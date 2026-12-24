@@ -38,11 +38,11 @@ func (m EmbeddedUTC) client() (*backClient, error) {
 	}
 	client := newBackClientFor(c)
 	client.ctx = m.ctx
-	client.onRefresh = func(next *Credential) error {
+	client.beforeRefreshSave = func() error {
 		if !m.Current() {
 			return provision.ErrAccount
 		}
-		return SaveCredential(next)
+		return nil
 	}
 	return client, nil
 }

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+
+	"github.com/mynet-club/mynet_agent/shared/creds"
 )
 
 func (s *Server) machineID() string {
@@ -90,6 +92,7 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 	var body struct {
 		NodeID       any    `json:"node_id"`
 		SeparateFrom string `json:"separate_from"`
+		PrivateHex   string `json:"private_hex"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
@@ -101,8 +104,8 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	connect := r.URL.Path == "/api/v1/wizard/bind-connect"
-	if connect && (body.SeparateFrom != "" || cred.TenantID == "") {
+	connect := r.URL.Path == "/api/v1/wizard/bind-connect" || r.URL.Path == "/api/v1/wizard/deploy-connect"
+	if connect && cred.TenantID == "" {
 		writeJSON(w, 400, map[string]any{"success": false, "message": "需要当前网络区和本机身份"})
 		return
 	}
@@ -124,8 +127,25 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if current, _, err := creds.LoadCredentialStatus(); err != nil || !creds.SameAccount(cred, current) {
+		writeJSON(w, 409, map[string]any{"success": false, "code": "account_changed", "message": "账号或网络区已切换，请重新检测"})
+		return
+	}
 	if connect && code >= 200 && code < 300 {
-		writeConnection(w, s.nodeOperations().Deploy(raw, cred.TenantID, nodeID, s.execMynetStd))
+		if !s.commitSeparateMachine(w, raw, mid, nodeID, commit) {
+			return
+		}
+		var importKey func() error
+		if priv := strings.TrimSpace(body.PrivateHex); priv != "" {
+			importKey = func() error {
+				_, kerr := s.opsJSONStdin(
+					[]string{"config", "keys", "set", "--json", "--private-stdin", "--node-id", nodeID},
+					priv+"\n",
+				)
+				return kerr
+			}
+		}
+		writeConnection(w, s.nodeOperations().DeployWithOptions(raw, cred.TenantID, nodeID, s.execMynetStd, importKey))
 		return
 	}
 	s.finishDeployment(w, code, raw, cred.TenantID, mid, nodeID, commit)
@@ -133,7 +153,7 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 
 // handleWizardAutoCreate 零干预为本机自动创建节点并绑定机器码（自动分配连续 IP / 自动建连续池）。
 //
-// POST {"node_name":"Arthur-MacBook-Pro","vpn_type":"gnb"}
+// POST {"node_name":"Arthur-MacBook-Pro","vpn_type":"gnb","connect":true}
 func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
@@ -155,12 +175,18 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 		NodeName     string `json:"node_name"`
 		VpnType      string `json:"vpn_type"`
 		Description  string `json:"description"`
+		Connect      bool   `json:"connect"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
 		return
 	}
 
+	body.Connect = body.Connect || r.URL.Path == "/api/v1/wizard/create-connect"
+	if body.Connect && strings.TrimSpace(cred.TenantID) == "" {
+		writeJSON(w, 400, map[string]any{"success": false, "message": "缺少网络区，请重新登录"})
+		return
+	}
 	nodeName := strings.TrimSpace(body.NodeName)
 	if nodeName == "" {
 		nodeName = machineName()
@@ -193,6 +219,49 @@ func (s *Server) handleWizardAutoCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if current, _, err := creds.LoadCredentialStatus(); err != nil || !creds.SameAccount(cred, current) {
+		writeJSON(w, 409, map[string]any{"success": false, "code": "account_changed", "message": "账号或网络区已切换，请重新检测"})
+		return
+	}
+	if body.Connect && code >= 200 && code < 300 {
+		var createdResp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Created *bool `json:"created"`
+				Node    struct {
+					ID     json.RawMessage `json:"node_id"`
+					NodeIP string          `json:"node_ip"`
+				} `json:"node"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(raw, &createdResp) == nil && createdResp.Success {
+			if createdResp.Data.Created != nil && !*createdResp.Data.Created {
+				s.finishDeployment(w, code, raw, cred.TenantID, mid, "", commit)
+				return
+			}
+			nodeID := strings.Trim(string(createdResp.Data.Node.ID), `"`)
+			if reNodeIDDigits.MatchString(nodeID) && cred.TenantID != "" {
+				if !s.commitSeparateMachine(w, raw, mid, nodeID, commit) {
+					return
+				}
+				out := s.nodeOperations().DeployWithOptions(raw, cred.TenantID, nodeID, s.execMynetStd, nil)
+				out.Data = map[string]any{
+					"created":    true,
+					"tenant_id":  cred.TenantID,
+					"machine_id": mid,
+					"node": map[string]any{
+						"node_id": nodeID,
+						"node_ip": createdResp.Data.Node.NodeIP,
+					},
+				}
+				writeConnection(w, out)
+				return
+			}
+		}
+		writeJSON(w, 502, map[string]any{"success": false, "retryable": false, "message": "云端未确认新建节点，已停止接入"})
+		return
+	}
+
 	s.finishDeployment(w, code, raw, cred.TenantID, mid, "", commit)
 }
 
@@ -214,23 +283,33 @@ func (s *Server) prepareDeployment(w http.ResponseWriter, separateFrom string) (
 	return mid, commit, true
 }
 
-func (s *Server) finishDeployment(w http.ResponseWriter, code int, raw []byte, tenantID, mid, expectedID string, commit func() error) {
-	if commit != nil && code >= 200 && code < 300 {
-		var result struct {
-			Success bool
-			Data    struct {
-				Node struct {
-					ID      json.RawMessage `json:"node_id"`
-					Machine string          `json:"machine_id"`
-				}
+func (s *Server) commitSeparateMachine(w http.ResponseWriter, raw []byte, mid, expectedID string, commit func() error) bool {
+	if commit == nil {
+		return true
+	}
+	var result struct {
+		Success bool
+		Data    struct {
+			Node struct {
+				ID      json.RawMessage `json:"node_id"`
+				Machine string          `json:"machine_id"`
 			}
 		}
-		if json.Unmarshal(raw, &result) != nil || (expectedID != "" && strings.Trim(string(result.Data.Node.ID), `"`) != expectedID) || !result.Success || result.Data.Node.Machine != mid || !reNodeIDDigits.MatchString(strings.Trim(string(result.Data.Node.ID), `"`)) {
-			writeJSON(w, 502, map[string]any{"success": false, "message": "云端未确认独立设备身份，请重试"})
-			return
-		}
-		if commit() != nil {
-			writeJSON(w, 500, map[string]any{"success": false, "message": "本机保存身份失败，请重试"})
+	}
+	if json.Unmarshal(raw, &result) != nil || (expectedID != "" && strings.Trim(string(result.Data.Node.ID), `"`) != expectedID) || !result.Success || result.Data.Node.Machine != mid || !reNodeIDDigits.MatchString(strings.Trim(string(result.Data.Node.ID), `"`)) {
+		writeJSON(w, 502, map[string]any{"success": false, "message": "云端未确认独立设备身份，请重试"})
+		return false
+	}
+	if commit() != nil {
+		writeJSON(w, 500, map[string]any{"success": false, "message": "本机保存身份失败，请重试"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) finishDeployment(w http.ResponseWriter, code int, raw []byte, tenantID, mid, expectedID string, commit func() error) {
+	if commit != nil && code >= 200 && code < 300 {
+		if !s.commitSeparateMachine(w, raw, mid, expectedID, commit) {
 			return
 		}
 	}

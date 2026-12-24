@@ -18,6 +18,7 @@ import (
 	"github.com/mynet-club/mynet_agent/mynetd/bundle"
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
 	"github.com/mynet-club/mynet_agent/mynetd/lifecycle"
+	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
 	"github.com/mynet-club/mynet_agent/mynetd/transport"
 	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -45,6 +46,7 @@ type Status struct {
 	Connected, HeartbeatOK         bool
 	LastHeartbeatAt                int64
 	ObservedIP, LastError          string
+	GatewayError, ConfigError      string
 	BundleRevision                 int64
 	VPN                            VPNStats
 }
@@ -108,6 +110,7 @@ type Runtime struct {
 	next    uint64
 	cancel  context.CancelFunc
 	watched chan struct{}
+	wake    chan struct{}
 }
 
 func (r *Runtime) Start(cfg Config) error {
@@ -126,9 +129,21 @@ func (r *Runtime) Start(cfg Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.watched = make(chan struct{})
+	r.wake = make(chan struct{}, 1)
 	r.reconcile()
 	go r.watch(ctx, r.watched)
 	return nil
+}
+
+// triggerReconcile wakes watch without acquiring r.life, keeping session workers lock-free.
+func (r *Runtime) triggerReconcile() {
+	if r.wake == nil {
+		return
+	}
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (r *Runtime) watch(ctx context.Context, done chan struct{}) {
@@ -143,6 +158,12 @@ func (r *Runtime) watch(ctx context.Context, done chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.wake:
+			r.life.Lock()
+			if ctx.Err() == nil {
+				r.reconcile()
+			}
+			r.life.Unlock()
 		case <-t.C:
 			if r.life.TryLock() {
 				if ctx.Err() == nil {
@@ -226,20 +247,22 @@ func (cfg Config) resolve() (scope, error) {
 
 func (r *Runtime) reconcile() {
 	v, err := r.cfg.resolve()
+	var id *nodeIdentity
+	var idErr error
+	if err == nil {
+		id, idErr = loadNodeIdentity(v.dir, v.node)
+	}
 	old := r.active.Load()
-	if err == nil && old != nil && old.ctx.Err() == nil && old.scope.equal(v) {
+	if err == nil && idErr == nil && old != nil && old.ctx.Err() == nil && old.scope.equal(v) &&
+		old.id != nil && nodehttp.SameSigner(old.id.nodeID, old.id.signer.Shared(), id.nodeID, id.signer.Shared()) {
 		return
 	}
 	r.retire()
-	if err != nil || r.next == ^uint64(0) {
-		return
-	}
-	id, err := loadNodeIdentity(v.dir, v.node)
-	if err != nil {
+	if err != nil || idErr != nil || r.next == ^uint64(0) {
 		return
 	}
 	r.next++
-	s := newSession(v, id, r.cfg, r.next)
+	s := newSession(v, id, r.cfg, r.next, r.triggerReconcile)
 	if !s.current() {
 		s.jobs.Cancel()
 		return
@@ -290,13 +313,13 @@ type session struct {
 	state                 Status
 }
 
-func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64) *session {
+func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64, onAuthReload func()) *session {
 	jobs := lifecycle.NewSession(context.Background(), func() bool {
 		resolved, err := cfg.resolve()
 		return err == nil && resolved.equal(v)
 	})
 	return &session{scope: v, cfg: cfg, id: id, ctx: jobs.Context(), jobs: jobs,
-		client:   &nodeHTTPClient{current: jobs.Current, hc: &http.Client{Timeout: 15 * time.Second}},
+		client:   &nodeHTTPClient{current: jobs.Current, hc: &http.Client{Timeout: 15 * time.Second}, onAuthReload: onAuthReload},
 		requests: make(chan request), refresh: make(chan struct{}, 1), beat: make(chan struct{}, 1), report: make(chan struct{}, 1),
 		state: Status{Generation: generation, Account: v.account, Tenant: v.tenant, Node: v.node, Gateway: v.gateways[0]}}
 }
@@ -337,14 +360,22 @@ func (r *Runtime) Status() Status {
 	}
 	s.mu.RLock()
 	st := s.state
-	if s.bundleError != "" {
-		st.LastError = s.bundleError
+	cfgErr := s.bundleError
+	if cfgErr == "" {
+		cfgErr = s.projection.LastError()
+	}
+	st.ConfigError = cfgErr
+	if cfgErr != "" {
+		st.LastError = cfgErr
 	}
 	s.mu.RUnlock()
 	ws := s.ws.Status()
 	st.Connected = ws.Connected
-	if !ws.Connected && st.LastError == "" {
-		st.LastError = ws.LastError
+	if !ws.Connected {
+		st.GatewayError = ws.LastError
+		if st.LastError == "" {
+			st.LastError = ws.LastError
+		}
 	}
 	if r.active.Load() != s {
 		return Status{}

@@ -26,6 +26,7 @@ func (s *Server) registerConfigRoutes() {
 	s.mux.HandleFunc("/api/v1/config/mode", s.withConfigMutation(s.handleConfigMode))
 	s.mux.HandleFunc("/api/v1/config/tenants", getOnly(s.handleConfigTenants))
 	s.mux.HandleFunc("/api/v1/config/active", s.withConfigMutation(s.handleConfigActive))
+	s.mux.HandleFunc("/api/v1/config/activate-connect", s.withConfigMutation(s.handleConfigActive))
 	s.mux.HandleFunc("/api/v1/config/keys", s.withConfigMutation(s.handleConfigKeys))
 	s.mux.HandleFunc("/api/v1/config/identity", getOnly(s.handleConfigIdentity))
 	s.mux.HandleFunc("/api/v1/config/runtime", getOnly(s.handleConfigRuntime))
@@ -302,6 +303,7 @@ func (s *Server) handleConfigActive(w http.ResponseWriter, r *http.Request) {
 		Tenant    string `json:"tenant"`
 		Node      string `json:"node"`
 		SetupOnly bool   `json:"setup_only"`
+		Connect   bool   `json:"connect"`
 		VPNType   string `json:"vpn_type"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -312,6 +314,18 @@ func (s *Server) handleConfigActive(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"success": false, "message": "需要 tenant"})
 		return
 	}
+	if body.VPNType != "" && body.VPNType != "gnb" && body.VPNType != "wireguard" {
+		writeJSON(w, 400, map[string]any{"success": false, "message": "不支持的 VPN 类型"})
+		return
+	}
+	if body.Connect || r.URL.Path == "/api/v1/config/activate-connect" {
+		if body.Node == "" {
+			writeJSON(w, 400, map[string]any{"success": false, "message": "connect 需要 node"})
+			return
+		}
+		writeConnection(w, s.nodeOperations().SetupAndConnect(body.Tenant, body.Node, body.VPNType, s.execMynetStd))
+		return
+	}
 	if body.SetupOnly {
 		if body.Node == "" {
 			writeJSON(w, 400, map[string]any{"success": false, "message": "setup_only 需要 node"})
@@ -319,10 +333,6 @@ func (s *Server) handleConfigActive(w http.ResponseWriter, r *http.Request) {
 		}
 		argv := []string{"setup", "--online", "--tenant", body.Tenant, "--node-id", body.Node}
 		if body.VPNType != "" {
-			if body.VPNType != "gnb" && body.VPNType != "wireguard" {
-				writeJSON(w, 400, map[string]any{"success": false, "message": "不支持的 VPN 类型"})
-				return
-			}
 			argv = append(argv, "--vpn-type", body.VPNType)
 		}
 		out, err := s.execMynetStd(argv)
@@ -368,6 +378,10 @@ func (s *Server) switchConfig(w http.ResponseWriter, useArgv []string) {
 			status = 400
 		}
 		res["message"] = redactSecrets(out.Message)
+		res["recovered"] = out.Recovered
+		if out.RecoveryError != "" {
+			res["recovery_error"] = redactSecrets(out.RecoveryError)
+		}
 	}
 	writeJSON(w, status, res)
 }

@@ -141,6 +141,8 @@ func (r *Runtime) State(started bool) map[string]any {
 		"bundle_revision":   st.BundleRevision,
 		"generation":        st.Generation,
 		"last_error":        st.LastError,
+		"gateway_error":     st.GatewayError,
+		"config_error":      st.ConfigError,
 	}
 }
 

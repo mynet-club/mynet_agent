@@ -82,9 +82,11 @@ func loadNodeIdentity(dir, nodeID string) (*nodeIdentity, error) {
 }
 
 type nodeHTTPClient struct {
-	hc      *http.Client
-	relay   nodehttp.Client
-	current func() bool
+	hc           *http.Client
+	relay        nodehttp.Client
+	current      func() bool
+	authTracker  nodehttp.AuthTracker
+	onAuthReload func()
 }
 
 func (c *nodeHTTPClient) doSigned(
@@ -99,10 +101,14 @@ func (c *nodeHTTPClient) doSigned(
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	code, hdr, raw, _, err := c.relay.Do(ctx, c.hc, bases, nodehttp.Request{
+	code, hdr, raw, retried, err := c.relay.Do(ctx, c.hc, bases, nodehttp.Request{
 		Node: id.nodeID, Sign: id.signer.Sign, Current: c.current,
 		Method: method, Path: backPath, Body: sendBody, SignedBody: signBody, Headers: extra,
 	}, true)
+	if err == nil && c.authTracker.Record(code, retried) && c.onAuthReload != nil {
+		c.authTracker.Reset()
+		c.onAuthReload()
+	}
 	return code, hdr, raw, err
 }
 

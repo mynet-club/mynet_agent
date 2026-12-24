@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc/provision"
+	"github.com/mynet-club/mynet_agent/mynetd/nodes"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 )
@@ -47,7 +49,7 @@ type Server struct {
 	cfg                   Config
 	mu                    sync.Mutex
 	configMutation        sync.Mutex
-	credRefreshMu         sync.Mutex
+	saveRotation          func(*creds.Credential) error
 	tok                   string
 	mux                   *http.ServeMux
 	ln                    net.Listener
@@ -212,6 +214,9 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNodesSwitch D-10/R5-1：切换 UI **焦点**；并行会话不互踢。
+//
+// Deprecated: 仅切换会话展示焦点，不执行真实节点切换。真实节点切换请调用
+// POST /api/v1/config/active。
 func (s *Server) handleNodesSwitch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]any{"success": false, "message": "POST only"})
@@ -229,12 +234,16 @@ func (s *Server) handleNodesSwitch(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions.Attach(body.NodeID, "")
 	ok := s.sessions.Focus(body.NodeID)
+	w.Header().Set("Deprecation", "true")
 	writeJSON(w, 200, map[string]any{
 		"success": ok,
 		"data": map[string]any{
-			"focus":    s.sessions.Focused(),
-			"parallel": s.sessions.ParallelCount(),
-			"switched": body.NodeID,
+			"focus":       s.sessions.Focused(),
+			"parallel":    s.sessions.ParallelCount(),
+			"switched":    body.NodeID,
+			"deprecated":  true,
+			"scope":       "ui_focus_only",
+			"replacement": "/api/v1/config/active",
 		},
 	})
 }
@@ -498,10 +507,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.GatewayStatus != nil {
 		data["gateway"] = s.GatewayStatus()
 	} else {
-		data["gateway"] = map[string]any{
-			"connected": false,
-			"gateway":   firstGateway(),
-		}
+		data["gateway"] = nodes.BuildGatewayStatus(nodes.GatewayStatusSnapshot{
+			Connected: false,
+			Gateway:   firstGateway(),
+		})
 	}
 	writeJSON(w, 200, map[string]any{
 		"success": true,

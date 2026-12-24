@@ -85,3 +85,12 @@ func SyncPluginProxyFromPolicy(p *domain.ProxyPolicy) error {
 	pc.Config = body
 	return store.SavePlugin(base, pc)
 }
+
+// PluginExits reads the effective exits, which can differ from the saved intent.
+func PluginExits() ([]domain.ProxyExit, int, error) {
+	pc, err := LoadPluginProxyConfig()
+	if err != nil {
+		return nil, 0, err
+	}
+	return pc.Exits, pc.MaxExits, nil
+}

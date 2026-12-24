@@ -47,15 +47,7 @@ func credentialPath() string {
 
 // SaveCredential 0600：含**用户 token**，与 mynet.conf 同级敏感。
 func SaveCredential(c *Credential) error {
-	if err := os.MkdirAll(confDir(), 0o700); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(credentialPath(), append(b, '\n'), 0o600)
+	return creds.SaveCredential(c)
 }
 
 // LoadCredential 读不到/解析失败都返回 nil —— 调用方按「未登录」处理并给出提示。
@@ -93,12 +85,7 @@ func LoadCredential() *Credential {
 func CredentialErr() string { return lastCredentialErr }
 
 func RemoveCredential() error {
-	err := os.Remove(credentialPath())
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-
-	return nil
+	return creds.RemoveCredential()
 }
 
 // ── 后端 HTTP 客户端 ──────────────────────────────────────────
@@ -131,9 +118,9 @@ type backClient struct {
 	// tenant 显式租户上下文（S2 合同）：登录与后续请求都随 X-Tenant-ID 上行。
 	// 框架 3.10 的 EnforcesLoginPolicy 缺租户即 403「无法识别租户上下文」。
 	tenant string
-	// cred 非 nil 时启用 401 自动续期；续期后会回调 onRefresh 让调用方落盘
-	cred      *Credential
-	onRefresh func(*Credential) error
+	cred   *Credential
+	// 续期落盘前确认运行上下文仍然有效。
+	beforeRefreshSave func() error
 }
 
 // newBackClientQuick 3s 短超时客户端（UI 首屏身份查询；补显示名不阻塞）。
@@ -150,7 +137,6 @@ func newBackClientFor(cred *Credential) *backClient {
 	c := newBackClient(cred.Token)
 	c.cred = cred
 	c.tenant = cred.TenantID
-	c.onRefresh = SaveCredential // 续期后立即落盘新 refresh token
 
 	return c
 }
@@ -165,40 +151,30 @@ func newBackClient(token string) *backClient {
 	}
 }
 
-// refreshSession 换一对新 token 并更新 c.cred。失败返回 error（调用方按未续期处理）。
+// refreshSession 通过共享 SessionManager 单飞换取一对新 token 并强制落盘。
 func (c *backClient) refreshSession() error {
-	body, _, err := c.raw("POST", "/api/v1/auth/refresh-token", map[string]string{
-		"refresh_token": c.cred.RefreshToken,
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	updated, err := creds.DefaultSessionManager().Refresh(ctx, creds.RefreshOptions{
+		FailedToken:    c.cred.Token,
+		ExpectedUser:   c.cred.UserID,
+		ExpectedTenant: c.cred.TenantID,
+		CheckIdentity:  true, BeforeSave: c.beforeRefreshSave,
+		MachineID:   machineID,
+		Fingerprint: DeviceFingerprint,
+		Exchange: func(_ context.Context, cur *Credential) ([]byte, int, error) {
+			return c.raw("POST", "/api/v1/auth/refresh-token", map[string]string{
+				"refresh_token": cur.RefreshToken,
+			})
+		},
 	})
 	if err != nil {
 		return err
 	}
-	var env struct {
-		Success bool `json:"success"`
-		Data    struct {
-			AuthToken        string `json:"auth_token"`
-			RefreshToken     string `json:"refresh_token"`
-			AuthExpiresIn    int    `json:"auth_token_expires_in"`
-			RefreshExpiresIn int    `json:"refresh_token_expires_in"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &env); err != nil || !env.Success || env.Data.AuthToken == "" {
-		return fmt.Errorf("续期响应异常")
-	}
-
-	c.cred.Token = env.Data.AuthToken
-	c.cred.RefreshToken = env.Data.RefreshToken
-	c.token = env.Data.AuthToken
-	c.cred.AuthExpiresAt = time.Now().Add(time.Duration(env.Data.AuthExpiresIn) * time.Second).Format(time.RFC3339)
-	c.cred.RefreshExpiresAt = time.Now().Add(time.Duration(env.Data.RefreshExpiresIn) * time.Second).Format(time.RFC3339)
-
-	// 轮转后必须落盘，理由见 doJSON 的注释
-	if c.onRefresh != nil {
-		if err := c.onRefresh(c.cred); err != nil {
-			return fmt.Errorf("续期成功但落盘失败（下次会撞重用检测）: %w", err)
-		}
-	}
-
+	*c.cred = *updated
+	c.token = updated.Token
 	return nil
 }
 

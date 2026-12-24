@@ -324,11 +324,23 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 	}
 	// An eligible mynet-updater self-upgrade must run in its own standalone
 	// transaction before other component upgrades (e.g., to ensure the latest
-	// transaction guards and compatibility rules take effect).
+	// transaction guards and compatibility rules take effect), while still
+	// enforcing full ValidateSetV2 compatibility with installed components.
 	if in.Request.Package == "" && len(options["mynet-updater"]) > 0 && p.Health == "healthy" {
-		winner = map[string]CandidateV2{"mynet-updater": options["mynet-updater"][0]}
-		p.Warnings = append(p.Warnings, "请先升级 mynet-updater 引导执行器，完成后再更新其余组件")
-	} else {
+		for _, cand := range options["mynet-updater"] {
+			set := make(map[string]PackageManifestV2, len(current))
+			for k, v := range current {
+				set[k] = v
+			}
+			set["mynet-updater"] = projectedManifest("mynet-updater", cand)
+			if ValidateSetV2(set) == nil {
+				winner = map[string]CandidateV2{"mynet-updater": cand}
+				p.Warnings = append(p.Warnings, "请先升级 mynet-updater 引导执行器，完成后再更新其余组件")
+				break
+			}
+		}
+	}
+	if len(winner) == 0 {
 		search(0)
 	}
 	if len(winner) == 0 {
