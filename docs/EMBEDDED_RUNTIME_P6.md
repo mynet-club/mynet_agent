@@ -73,3 +73,12 @@ root="$PWD"
 新增 7 个用例通过，覆盖停止取消下载、等待已进入的 Apply、同租户换账号、节点切换后回到原节点、旧代手动请求和统计、迟到的 WS 事件和心跳、通知合并、错误节点拒写、应用失败后重新下载、ETag 304 以及任务组停止后拒绝新工作。WS 事件通过 HandleFrame 注入，HTTP 使用本地夹具。没有对生产服务执行登录或认领。
 
 编译机对 mynetd/embedded 和 mynetd/bundle 完成 android/arm64、ios/arm64、darwin/arm64、windows/amd64、linux/amd64、linux/mipsle 包级编译。Android APK 验证见宿主仓库。尚未实测六端运行、生产网关重连及真机业务。
+
+### 2026-12-24 P6.2 下载期间的生命周期屏障
+
+以 98f79b3 为基线，新增 `TestRetireDuringDownload`。在独立临时目录使用测试身份和回环 HTTP 服务，运行公共 Agent 的签名请求、响应读取、配置校验、原子缓存和任务管理。Apply 以调用计数器观测。覆盖同租户同节点换账号 a/42 → b/42、同账号换节点 a/42 → a/43、Stop 后重启 a/42。未在生产服务创建账号或变更授权。
+
+每项先下载并核对完整配置，再由服务端发送第二份有效配置的前 32 字节并刷新，保留响应尾部。Change 或 Stop 返回且旧请求报错后释放尾部，确认旧代 SyncGeneration 被拒绝、磁盘文件身份和修改时间及内容不变、Apply 仍为 1 次。停止时可见代次为 0。新代次为 2，初始 BundleRevision 为 0，第三次请求写入新内容，累计 Apply 为 2。测试验证旧任务不能覆盖缓存，切换本身不会清除先前已经写完的缓存。
+
+- Mac 执行 `go test -count=1 -race -v ./mynetd/embedded`。Android arm64 由编译机使用 NDK 27.2 和 go test -c 构建，同批将 testdata 与测试二进制放入手机临时目录，按仓库相对路径从 mynetd/embedded 运行 `../../proof -test.v -test.timeout=90s`，结束移除。手机二进制 SHA256 为 `c02c7ffa8765f9c547a8877693a2582e925e3901b7501c54887d2f3ca592c9db`。
+- 两端各通过 8 个顶层用例，含上述 3 个子用例，0 失败、0 跳过。TestSwitchJoinsApplyAndQuarantinesOldEvents、TestLateHeartbeatCannotPublishAfterStop、TestStopWaitsForEnteredApply 两端均 PASS。Android 真机执行未启用 race。生产手动下载与业务联测另见 Android 仓库 ANDROID_P4_P5.md。
