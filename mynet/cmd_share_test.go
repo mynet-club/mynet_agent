@@ -365,3 +365,61 @@ func TestShareMountFailureGuidance(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestParseWindowsMountError(t *testing.T) {
+	cases := []struct {
+		name     string
+		output   string
+		hadCreds bool
+		wantCode string
+	}{
+		{"auth required without creds", "MYNET_WIN32:1326\nLogon failure", false, "SHARE_AUTH_REQUIRED"},
+		{"auth denied with creds", "MYNET_WIN32:1326\nLogon failure", true, "SHARE_AUTH_DENIED"},
+		{"access denied without creds", "MYNET_WIN32:5\nAccess is denied", false, "SHARE_AUTH_REQUIRED"},
+		{"not found 53", "MYNET_WIN32:53\nNetwork path was not found", false, "SHARE_NOT_FOUND"},
+		{"not found 67", "MYNET_WIN32:67\nNetwork name cannot be found", false, "SHARE_NOT_FOUND"},
+		{"session conflict 1219", "MYNET_WIN32:1219\nMultiple connections to a server", true, "SHARE_SESSION_CONFLICT"},
+		{"unavailable marker", "MYNET_ERR:UNAVAILABLE", false, "SHARE_NOT_FOUND"},
+		{"connection lost", "MYNET_WIN32:1231\nNetwork location cannot be reached", false, "SHARE_CONNECTION_LOST"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := describeMountFailure(parseWindowsMountError(tc.output, tc.hadCreds))
+			if got.code != tc.wantCode {
+				t.Fatalf("parseWindowsMountError(%q, %v) = %s, want %s", tc.output, tc.hadCreds, got.code, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestParsePOSIXAndWindowsMounts(t *testing.T) {
+	root := "/Users/alice/Documents/MyNet"
+	list := strings.Join([]string{
+		"//alice@10.244.0.8/MyNetShare on /Users/alice/Documents/MyNet/10.244.0.8/MyNetShare (smbfs, nodev, nosuid)",
+		"//10.244.0.9/Docs on /Users/alice/Documents/MyNet/10.244.0.9 type cifs (rw,nosuid)",
+		"//10.244.0.10/Other on /Volumes/Other (smbfs, nodev)",
+	}, "\n")
+	entries := parsePOSIXMounts(list, root, "macos_netfs")
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries under root, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].VIP != "10.244.0.8" || entries[0].ShareName != "MyNetShare" || entries[0].Backend != "macos_netfs" {
+		t.Fatalf("unexpected entry[0]: %+v", entries[0])
+	}
+	if entries[1].VIP != "10.244.0.9" || entries[1].ShareName != "Docs" {
+		t.Fatalf("unexpected entry[1]: %+v", entries[1])
+	}
+
+	// Single object JSON (PowerShell ConvertTo-Json behavior for 1 item)
+	winSingle := []byte(`{"RemotePath":"\\\\10.244.0.8\\MyNetShare","Status":"OK"}`)
+	w1 := parseWindowsSmbMappings(winSingle)
+	if len(w1) != 1 || w1[0].VIP != "10.244.0.8" || w1[0].ShareName != "MyNetShare" || w1[0].Path != `\\10.244.0.8\MyNetShare` {
+		t.Fatalf("unexpected winSingle: %+v", w1)
+	}
+	// Array JSON with non-IP entry filtered out
+	winArr := []byte(`[{"RemotePath":"\\\\10.244.0.8\\ShareA","Status":"OK"},{"RemotePath":"\\\\fileserver\\Public","Status":"OK"}]`)
+	w2 := parseWindowsSmbMappings(winArr)
+	if len(w2) != 1 || w2[0].ShareName != "ShareA" {
+		t.Fatalf("unexpected winArr: %+v", w2)
+	}
+}

@@ -17,6 +17,9 @@ func ExecTimeoutFor(argv []string) time.Duration {
 	if len(argv) > 0 && argv[0] == "update" {
 		return 15 * time.Minute
 	}
+	if len(argv) >= 2 && argv[0] == "share" && argv[1] == "mount" {
+		return 110 * time.Second
+	}
 	if len(argv) >= 2 && argv[0] == "service" {
 		switch argv[1] {
 		case "start", "stop", "reload", "restart":

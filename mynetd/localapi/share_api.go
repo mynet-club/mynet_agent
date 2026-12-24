@@ -30,6 +30,8 @@ func (s *Server) registerShareRoutes() {
 	s.mux.HandleFunc("/api/v1/share/config", s.handleShareConfig)
 	s.mux.HandleFunc("/api/v1/share/serve", s.withConfigMutation(s.handleShareServe))
 	s.mux.HandleFunc("/api/v1/share/mount", s.handleShareMount)
+	s.mux.HandleFunc("/api/v1/share/mounts", s.handleShareMounts)
+	s.mux.HandleFunc("/api/v1/share/unmount", s.handleShareUnmount)
 	s.mux.HandleFunc("/api/v1/share/open", s.handleShareOpen)
 }
 
@@ -99,7 +101,48 @@ func validateShareDTO(kind string, m map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("missing mounted flag")
 		}
 		out := map[string]any{"mounted": boolField(m, "mounted")}
-		for _, opt := range []string{"path", "vip", "share_name", "url", "error_code", "guidance"} {
+		for _, opt := range []string{"path", "vip", "share_name", "url", "backend", "error_code", "guidance"} {
+			if s := strField(m, opt); s != "" {
+				out[opt] = s
+			}
+		}
+		return out, nil
+
+	case "mounts":
+		rawItems, exists := m["items"]
+		items := make([]map[string]any, 0)
+		if exists && rawItems != nil {
+			slice, ok := rawItems.([]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid mounts items")
+			}
+			for _, entry := range slice {
+				em, ok := entry.(map[string]any)
+				if !ok {
+					continue
+				}
+				item := map[string]any{
+					"vip":        strField(em, "vip"),
+					"share_name": strField(em, "share_name"),
+					"path":       strField(em, "path"),
+					"url":        strField(em, "url"),
+					"backend":    strField(em, "backend"),
+					"mounted":    boolFieldDefault(em, "mounted", true),
+				}
+				items = append(items, item)
+			}
+		}
+		return map[string]any{"items": items}, nil
+
+	case "unmount":
+		if _, ok := m["unmounted"].(bool); !ok {
+			return nil, fmt.Errorf("missing unmounted flag")
+		}
+		out := map[string]any{"unmounted": boolField(m, "unmounted")}
+		if cleaned, ok := m["cleaned"].(bool); ok {
+			out["cleaned"] = cleaned
+		}
+		for _, opt := range []string{"vip", "share_name", "path", "error_code", "guidance"} {
 			if s := strField(m, opt); s != "" {
 				out[opt] = s
 			}
@@ -439,7 +482,7 @@ func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "invalid overlay vip"})
 		return
 	}
-	if s.Ops == nil {
+	if s.Ops == nil && s.ExecStdin == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "message": "executor unavailable"})
 		return
 	}
@@ -447,13 +490,35 @@ func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.ShareName) != "" {
 		argv = append(argv, "--share", strings.TrimSpace(body.ShareName))
 	}
-	if strings.TrimSpace(body.Username) != "" {
-		argv = append(argv, "--user", strings.TrimSpace(body.Username))
+	username := strings.TrimSpace(body.Username)
+	if strings.EqualFold(username, "mynetshare") && body.Password == "" {
+		username = ""
 	}
+	var (
+		out any
+		err error
+	)
 	if body.Password != "" {
-		argv = append(argv, "--pass", body.Password)
+		if s.ExecStdin == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "message": "stdin executor unavailable"})
+			return
+		}
+		credsRaw, _ := json.Marshal(map[string]string{
+			"username": username,
+			"password": body.Password,
+		})
+		argv = append(argv, "--creds-stdin")
+		out, err = s.ExecStdin(argv, string(credsRaw))
+	} else {
+		if s.Ops == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "message": "executor unavailable"})
+			return
+		}
+		if username != "" {
+			argv = append(argv, "--user", username)
+		}
+		out, err = s.Ops(argv)
 	}
-	out, err := s.Ops(argv)
 	if err != nil {
 		writeShareOpsError(w, "mount", out, "SHARE_MOUNT_FAILED", "挂载共享目录失败")
 		return
@@ -466,6 +531,90 @@ func (s *Server) handleShareMount(w http.ResponseWriter, r *http.Request) {
 	validated, verr := validateShareDTO("mount", parsed)
 	if verr != nil {
 		writeShareOpsError(w, "mount", nil, "SHARE_INVALID_OUTPUT", "挂载结果缺少必要字段")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
+}
+
+func (s *Server) handleShareMounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "GET only"})
+		return
+	}
+	if s.Ops == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "message": "executor unavailable"})
+		return
+	}
+	out, err := s.Ops([]string{"share", "mounts"})
+	if err != nil {
+		writeShareOpsError(w, "mounts", out, "SHARE_MOUNTS_FAILED", "获取已挂载共享列表失败")
+		return
+	}
+	parsed, perr := unwrapShareOpsOutput(out)
+	if perr != nil {
+		writeShareOpsError(w, "mounts", nil, "SHARE_INVALID_OUTPUT", "已挂载共享列表返回格式异常")
+		return
+	}
+	validated, verr := validateShareDTO("mounts", parsed)
+	if verr != nil {
+		writeShareOpsError(w, "mounts", nil, "SHARE_INVALID_OUTPUT", "已挂载共享列表缺少必要字段")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
+}
+
+func (s *Server) handleShareUnmount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
+		return
+	}
+	var body struct {
+		VIP       string `json:"vip"`
+		ShareName string `json:"share_name"`
+		Path      string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "invalid json"})
+		return
+	}
+	vip := strings.TrimSpace(body.VIP)
+	shareName := strings.TrimSpace(body.ShareName)
+	mountPath := strings.TrimSpace(body.Path)
+	if vip == "" && mountPath == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "vip or path is required"})
+		return
+	}
+	if vip != "" && net.ParseIP(vip) == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "invalid overlay vip"})
+		return
+	}
+	if s.Ops == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "message": "executor unavailable"})
+		return
+	}
+	argv := []string{"share", "unmount"}
+	if vip != "" {
+		argv = append(argv, "--vip", vip)
+	}
+	if shareName != "" {
+		argv = append(argv, "--share", shareName)
+	}
+	if mountPath != "" {
+		argv = append(argv, "--path", mountPath)
+	}
+	out, err := s.Ops(argv)
+	if err != nil {
+		writeShareOpsError(w, "unmount", out, "SHARE_UNMOUNT_FAILED", "推出共享目录失败")
+		return
+	}
+	parsed, perr := unwrapShareOpsOutput(out)
+	if perr != nil {
+		writeShareOpsError(w, "unmount", nil, "SHARE_INVALID_OUTPUT", "推出结果返回格式异常")
+		return
+	}
+	validated, verr := validateShareDTO("unmount", parsed)
+	if verr != nil {
+		writeShareOpsError(w, "unmount", nil, "SHARE_INVALID_OUTPUT", "推出结果缺少必要字段")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})

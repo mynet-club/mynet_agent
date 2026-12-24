@@ -188,13 +188,21 @@ func TestShareAllEndpointsRedactionAndGuidance(t *testing.T) {
 		t.Fatalf("serve POST lost error_code/guidance: %s", rec.Body.String())
 	}
 
-	// 3. POST /api/v1/share/mount failure strips password/argv/stderr
-	s.Ops = func([]string) (any, error) {
+	// 3. POST /api/v1/share/mount passes password via stdin (--creds-stdin), never argv, and strips internal markers
+	s.ExecStdin = func(argv []string, stdin string) (map[string]any, error) {
+		for _, a := range argv {
+			if a == "--pass" || strings.Contains(a, "SENTINEL_PASS") {
+				t.Fatalf("password leaked into argv: %v", argv)
+			}
+		}
+		if !strings.Contains(stdin, "SENTINEL_PASS") {
+			t.Fatalf("expected password in stdin payload")
+		}
 		return map[string]any{
-			"argv":   []string{"share", "mount", "--pass", "SENTINEL_PASS"},
+			"argv":   []string{"share", "mount", "--creds-stdin"},
 			"bin":    "/SENTINEL_BIN",
 			"stderr": "SENTINEL_STDERR",
-			"stdout": `{"mounted":false,"error_code":"SHARE_MOUNT_FAILED","guidance":"挂载失败"}`,
+			"stdout": `{"mounted":false,"error_code":"SHARE_AUTH_DENIED","guidance":"凭据被拒绝"}`,
 		}, errors.New("exit status 1")
 	}
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/share/mount", bytes.NewBufferString(`{"vip":"10.244.0.22","share_name":"MyNetShare","username":"u","password":"SENTINEL_PASS"}`))
@@ -363,9 +371,62 @@ func TestSharePolicyAndMountPath(t *testing.T) {
 	if calls != 1 {
 		t.Fatal(calls)
 	}
-	path := "/Documents/MyNet/10.0.0.2"
-	dto, err := validateShareDTO("mount", map[string]any{"mounted": true, "path": path})
-	if err != nil || dto["path"] != path {
+	path := "/Documents/MyNet/10.0.0.2/MyNetShare"
+	dto, err := validateShareDTO("mount", map[string]any{"mounted": true, "path": path, "backend": "macos_netfs"})
+	if err != nil || dto["path"] != path || dto["backend"] != "macos_netfs" {
 		t.Fatal(dto, err)
+	}
+}
+
+func TestShareMountsUnmountAndPlaceholderStrip(t *testing.T) {
+	s := NewServer(Config{})
+
+	// 1. Placeholder username "mynetshare" with empty password is stripped before calling Ops
+	var gotMountArgv []string
+	s.Ops = func(argv []string) (any, error) {
+		gotMountArgv = argv
+		return map[string]any{
+			"stdout": `{"mounted":true,"path":"/Users/alice/Documents/MyNet/10.244.0.8/MyNetShare","vip":"10.244.0.8","share_name":"MyNetShare","backend":"macos_netfs"}`,
+		}, nil
+	}
+	rec := httptest.NewRecorder()
+	s.handleShareMount(rec, httptest.NewRequest(http.MethodPost, "/api/v1/share/mount", strings.NewReader(`{"vip":"10.244.0.8","share_name":"MyNetShare","username":"mynetshare"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, a := range gotMountArgv {
+		if a == "--user" || a == "mynetshare" {
+			t.Fatalf("placeholder username not stripped: %v", gotMountArgv)
+		}
+	}
+
+	// 2. GET /api/v1/share/mounts
+	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") != "share mounts" {
+			t.Fatalf("unexpected argv: %v", argv)
+		}
+		return map[string]any{
+			"stdout": `{"items":[{"vip":"10.244.0.8","share_name":"MyNetShare","path":"/Users/alice/Documents/MyNet/10.244.0.8/MyNetShare","url":"smb://10.244.0.8/MyNetShare","backend":"macos_netfs","mounted":true}]}`,
+		}, nil
+	}
+	rec = httptest.NewRecorder()
+	s.handleShareMounts(rec, httptest.NewRequest(http.MethodGet, "/api/v1/share/mounts", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"macos_netfs"`) {
+		t.Fatalf("mounts failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. POST /api/v1/share/unmount
+	s.Ops = func(argv []string) (any, error) {
+		if strings.Join(argv, " ") != "share unmount --vip 10.244.0.8 --share MyNetShare" {
+			t.Fatalf("unexpected unmount argv: %v", argv)
+		}
+		return map[string]any{
+			"stdout": `{"unmounted":true,"cleaned":true,"vip":"10.244.0.8","share_name":"MyNetShare"}`,
+		}, nil
+	}
+	rec = httptest.NewRecorder()
+	s.handleShareUnmount(rec, httptest.NewRequest(http.MethodPost, "/api/v1/share/unmount", strings.NewReader(`{"vip":"10.244.0.8","share_name":"MyNetShare"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unmounted":true`) {
+		t.Fatalf("unmount failed: %d %s", rec.Code, rec.Body.String())
 	}
 }

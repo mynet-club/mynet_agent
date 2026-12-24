@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/mynetd/commands"
 )
 
 // relayToBack 经 gateway /v1/relay 打后端路径（本机 WebUI 的唯一出网方式）。
@@ -421,7 +423,7 @@ func (s *Server) execWithStdin(argv []string, stdinText string) (map[string]any,
 	if bin == "" {
 		bin = "mynet"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), commands.ExecTimeoutFor(argv))
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, bin, argv...)

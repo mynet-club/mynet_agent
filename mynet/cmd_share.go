@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -83,16 +86,18 @@ func printShareJSON(v any) {
 	_ = enc.Encode(v)
 }
 
-// cmdShare 实现 M3 共享文件夹执行器：
+// cmdShare 实现共享文件夹执行器：
 //
 //	mynet share status [--json]
 //	mynet share config [--path DIR] [--writable true|false] [--allowed-ips IP,IP] [--enabled true|false] [--allow-friends true|false] [--share-name NAME]
 //	mynet share serve start|stop [--vip VIP]
-//	mynet share mount --vip VIP [--share NAME] [--user USER] [--pass PASS]
+//	mynet share mount --vip VIP [--share NAME] [--user USER] [--pass PASS | --creds-stdin]
+//	mynet share mounts
+//	mynet share unmount [--vip VIP] [--share NAME] [--path PATH]
 //	mynet share open
 func cmdShare(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: mynet share status|config|serve|mount|open ...")
+		fmt.Fprintln(os.Stderr, "用法: mynet share status|config|serve|mount|mounts|unmount|open ...")
 		return 2
 	}
 	switch args[0] {
@@ -110,6 +115,12 @@ func cmdShare(args []string) int {
 
 	case "mount":
 		return cmdShareMount(args[1:])
+
+	case "mounts":
+		return cmdShareMounts()
+
+	case "unmount":
+		return cmdShareUnmount(args[1:])
 
 	case "open":
 		return cmdShareOpen()
@@ -288,7 +299,8 @@ func cmdShareServe(args []string) int {
 }
 
 func cmdShareMount(args []string) int {
-	var vip, shareName, user, pass string
+	var vip, shareName, username, pass string
+	credsStdin := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--vip":
@@ -303,7 +315,7 @@ func cmdShareMount(args []string) int {
 			}
 		case "--user":
 			if i+1 < len(args) {
-				user = strings.TrimSpace(args[i+1])
+				username = strings.TrimSpace(args[i+1])
 				i++
 			}
 		case "--pass":
@@ -311,7 +323,33 @@ func cmdShareMount(args []string) int {
 				pass = args[i+1]
 				i++
 			}
+		case "--creds-stdin":
+			credsStdin = true
 		}
+	}
+	if credsStdin {
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 16*1024))
+		if err != nil {
+			printShareJSON(map[string]any{"mounted": false, "error_code": "SHARE_INVALID_CREDS", "guidance": "无法读取凭据输入。"})
+			return 1
+		}
+		var creds struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := json.Unmarshal(raw, &creds); err != nil {
+			printShareJSON(map[string]any{"mounted": false, "error_code": "SHARE_INVALID_CREDS", "guidance": "凭据格式无效。"})
+			return 1
+		}
+		if strings.TrimSpace(creds.Username) != "" {
+			username = strings.TrimSpace(creds.Username)
+		}
+		if creds.Password != "" {
+			pass = creds.Password
+		}
+	}
+	if strings.EqualFold(username, "mynetshare") && pass == "" {
+		username = ""
 	}
 	if !validPeer(vip) {
 		fmt.Fprintln(os.Stderr, "无效的组网虚拟 IP")
@@ -322,9 +360,9 @@ func cmdShareMount(args []string) int {
 	}
 
 	desktop, err := shareDesktopUserFn()
-	var dir string
+	var res ShareMountResult
 	if err == nil {
-		dir, err = mountPeerDirectory(desktop, vip, shareName, user, pass)
+		res, err = mountPeerDirectory(desktop, vip, shareName, username, pass)
 	}
 	if err != nil {
 		failure := describeMountFailure(err)
@@ -333,17 +371,83 @@ func cmdShareMount(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shareOpenTimeout)
 	defer cancel()
-	_, _, openErr := runShareOpenCommand(ctx, desktop, dir)
+	_, _, openErr := runShareOpenCommand(ctx, desktop, res.Path)
 	guidance := ""
 	if openErr != nil {
-		guidance = "已挂载，请手动打开 " + dir
+		guidance = "已挂载，请手动打开 " + res.Path
 	}
 	printShareJSON(map[string]any{
-		"mounted": true, "path": dir, "guidance": guidance,
+		"mounted":    true,
+		"path":       res.Path,
+		"backend":    res.Backend,
+		"guidance":   guidance,
 		"vip":        vip,
 		"share_name": shareName,
 		"url":        fmt.Sprintf("smb://%s/%s", vip, shareName),
 	})
+	return 0
+}
+
+func cmdShareMounts() int {
+	desktop, err := shareDesktopUserFn()
+	if err != nil {
+		printShareJSON(map[string]any{"items": []ShareMountEntry{}, "error_code": "SHARE_NO_DESKTOP_SESSION", "guidance": "未检测到可用的桌面会话"})
+		return 1
+	}
+	items, err := listMountedShares(desktop)
+	if err != nil {
+		failure := describeMountFailure(err)
+		printShareJSON(map[string]any{"items": []ShareMountEntry{}, "error_code": failure.code, "guidance": failure.guidance})
+		return 1
+	}
+	if items == nil {
+		items = []ShareMountEntry{}
+	}
+	printShareJSON(map[string]any{"items": items})
+	return 0
+}
+
+func cmdShareUnmount(args []string) int {
+	var vip, shareName, targetPath string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--vip":
+			if i+1 < len(args) {
+				vip = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--share":
+			if i+1 < len(args) {
+				shareName = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--path":
+			if i+1 < len(args) {
+				targetPath = strings.TrimSpace(args[i+1])
+				i++
+			}
+		}
+	}
+	if vip == "" && targetPath == "" {
+		fmt.Fprintln(os.Stderr, "用法: mynet share unmount [--vip VIP] [--share NAME] [--path PATH]")
+		return 2
+	}
+	if vip != "" && !validPeer(vip) {
+		fmt.Fprintln(os.Stderr, "无效的组网虚拟 IP")
+		return 2
+	}
+	desktop, err := shareDesktopUserFn()
+	if err != nil {
+		printShareJSON(ShareUnmountResult{Unmounted: false, ErrorCode: "SHARE_NO_DESKTOP_SESSION", Guidance: "未检测到可用的桌面会话"})
+		return 1
+	}
+	res, err := unmountPeerDirectory(desktop, vip, shareName, targetPath)
+	if err != nil {
+		failure := describeMountFailure(err)
+		printShareJSON(ShareUnmountResult{Unmounted: false, VIP: vip, ShareName: shareName, Path: targetPath, ErrorCode: failure.code, Guidance: failure.guidance})
+		return 1
+	}
+	printShareJSON(res)
 	return 0
 }
 
@@ -457,6 +561,10 @@ func startPlatformSMB(cfg ShareConfig, vip string) (string, string, bool, error)
 		// 严格只绑定组网虚拟 IP（bind interfaces only = yes）
 		confDir := filepath.Dir(shareConfigFilePath())
 		smbConf := filepath.Join(confDir, "smb-mynet.conf")
+		forceUserLine := ""
+		if desktop, derr := shareDesktopUserFn(); derr == nil && desktop.Username != "" && desktop.Username != "root" {
+			forceUserLine = "force user = " + desktop.Username + "\n"
+		}
 		confContent := fmt.Sprintf(`[global]
 workgroup = WORKGROUP
 server string = MyNet Share
@@ -470,11 +578,11 @@ log file = /tmp/mynet-smbd.log
 path = %s
 browseable = yes
 read only = %s
-hosts allow = %s
+guest ok = yes
+%shosts allow = %s
 hosts deny = ALL
 follow symlinks = no
-valid users = %s
-`, vip, cfg.ShareName, cfg.Path, linux, strings.Join(cfg.AllowedIPs, " "), cfg.Username)
+`, vip, cfg.ShareName, cfg.Path, linux, forceUserLine, strings.Join(cfg.AllowedIPs, " "))
 		if err := os.WriteFile(smbConf, []byte(confContent), 0o600); err != nil {
 			return "LINUX_SMB_CONF_FAILED", err.Error(), false, err
 		}
@@ -544,9 +652,14 @@ func stopPlatformSMB(cfg ShareConfig) error {
 }
 
 type shareDesktopUser struct {
-	Documents string
-	Username  string
-	HomeDir   string
+	Documents      string
+	Username       string
+	HomeDir        string
+	UID            string
+	GID            string
+	Display        string
+	WaylandDisplay string
+	DBusAddress    string
 }
 
 type shareOpenResult struct {
@@ -580,6 +693,69 @@ func parseDSCLHomeDir(output string) string {
 	return ""
 }
 
+func resolveLinuxDesktopUserAsRoot() (shareDesktopUser, error) {
+	var username string
+	// 1. 优先从 loginctl 查找活跃图形桌面会话
+	if out, err := exec.Command("loginctl", "list-sessions", "--no-legend").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && fields[2] != "root" && fields[2] != "gdm" && fields[2] != "sddm" && fields[2] != "lightdm" {
+				username = fields[2]
+				break
+			}
+		}
+	}
+	// 2. 回退到 SUDO_USER
+	if username == "" {
+		if su := strings.TrimSpace(os.Getenv("SUDO_USER")); su != "" && su != "root" {
+			username = su
+		}
+	}
+	// 3. 回退到扫描 /run/user/<uid>
+	if username == "" {
+		if entries, err := os.ReadDir("/run/user"); err == nil {
+			for _, e := range entries {
+				uidNum, err := strconv.Atoi(e.Name())
+				if err != nil || uidNum < 1000 {
+					continue
+				}
+				if uObj, err := user.LookupId(e.Name()); err == nil && uObj.Username != "root" {
+					username = uObj.Username
+					break
+				}
+			}
+		}
+	}
+	if username == "" {
+		return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
+	}
+	uObj, err := user.Lookup(username)
+	if err != nil || !filepath.IsAbs(uObj.HomeDir) || filepath.Clean(uObj.HomeDir) == "/" {
+		return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
+	}
+	desktop := shareDesktopUser{
+		Username: uObj.Username,
+		HomeDir:  uObj.HomeDir,
+		UID:      uObj.Uid,
+		GID:      uObj.Gid,
+	}
+	busPath := filepath.Join("/run/user", uObj.Uid, "bus")
+	if _, err := os.Stat(busPath); err == nil {
+		desktop.DBusAddress = "unix:path=" + busPath
+	}
+	if d := os.Getenv("DISPLAY"); d != "" {
+		desktop.Display = d
+	} else if _, err := os.Stat("/tmp/.X11-unix/X0"); err == nil {
+		desktop.Display = ":0"
+	}
+	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" {
+		desktop.WaylandDisplay = wd
+	} else if _, err := os.Stat(filepath.Join("/run/user", uObj.Uid, "wayland-0")); err == nil {
+		desktop.WaylandDisplay = "wayland-0"
+	}
+	return desktop, nil
+}
+
 func resolveShareDesktopUser() (shareDesktopUser, error) {
 	if runtime.GOOS == "windows" {
 		return windowsDesktop()
@@ -602,11 +778,31 @@ func resolveShareDesktopUser() (shareDesktopUser, error) {
 		}
 		return shareDesktopUser{Username: cu, HomeDir: home}, nil
 	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return resolveLinuxDesktopUserAsRoot()
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return shareDesktopUser{}, errors.New("SHARE_NO_DESKTOP_SESSION")
 	}
-	return shareDesktopUser{Username: os.Getenv("USER"), HomeDir: home}, nil
+	uid := strconv.Itoa(os.Getuid())
+	gid := strconv.Itoa(os.Getgid())
+	desktop := shareDesktopUser{
+		Username:       os.Getenv("USER"),
+		HomeDir:        home,
+		UID:            uid,
+		GID:            gid,
+		Display:        os.Getenv("DISPLAY"),
+		WaylandDisplay: os.Getenv("WAYLAND_DISPLAY"),
+		DBusAddress:    os.Getenv("DBUS_SESSION_BUS_ADDRESS"),
+	}
+	if runtime.GOOS == "linux" && desktop.DBusAddress == "" {
+		busPath := filepath.Join("/run/user", uid, "bus")
+		if _, err := os.Stat(busPath); err == nil {
+			desktop.DBusAddress = "unix:path=" + busPath
+		}
+	}
+	return desktop, nil
 }
 
 // Existing directories must retain their owner and mode. Never create as root
@@ -703,10 +899,13 @@ func runShareOpenCommand(ctx context.Context, user shareDesktopUser, dir string)
 		defer done()
 		return observeShareLauncher(ctx, cmd)
 	default:
-		if os.Geteuid() == 0 || (os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") {
+		if !linuxHasDesktopSession(user) {
 			return false, false, errors.New("SHARE_NO_DESKTOP_SESSION")
 		}
-		return observeShareLauncher(ctx, exec.Command("xdg-open", dir))
+		if os.Geteuid() == 0 && (strings.TrimSpace(user.Username) == "" || user.Username == "root") {
+			return false, false, errors.New("SHARE_NO_DESKTOP_SESSION")
+		}
+		return observeShareLauncher(ctx, linuxRunAsDesktop(ctx, user, "xdg-open", dir))
 	}
 }
 

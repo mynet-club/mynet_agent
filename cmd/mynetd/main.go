@@ -205,6 +205,7 @@ func runAgent(ctx context.Context) {
 	// 全平台（含 OpenWrt 23.05/24.10/25.12）统一走 Go 执行器 exec mynet，已全面弃用 Lua 执行器。
 	execStd := execMynetStd
 	api.Ops = execMynet
+	api.ExecStdin = execMynetWithStdin
 	// B2：proxy 状态读写经注入，localapi 不 import shared/config / mynet
 	api.ProxyLoad = config.LoadProxyIntent
 	api.ProxySave = config.SaveProxyIntent
@@ -792,6 +793,15 @@ func runAgent(ctx context.Context) {
 
 // execMynet 命令分派：全平台统一 exec mynet <子命令>。
 func execMynet(argv []string) (any, error) {
+	return execMynetInternal(argv, "", false)
+}
+
+// execMynetWithStdin 携带 stdin 执行 mynet <子命令>，避免敏感凭据进入 argv。
+func execMynetWithStdin(argv []string, stdinText string) (map[string]any, error) {
+	return execMynetInternal(argv, stdinText, true)
+}
+
+func execMynetInternal(argv []string, stdinText string, withStdin bool) (map[string]any, error) {
 	bin := mynetBin()
 	// service 生命周期命令要等驱动 flock（lifecycleLockTimeout=60s）再执行，
 	// 60s 总预算会在「刚拿到锁」时被掐死在 Stop 之后 —— 隧道停在「已断开」。
@@ -799,6 +809,9 @@ func execMynet(argv []string) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), commands.ExecTimeoutFor(argv))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, argv...)
+	if withStdin {
+		cmd.Stdin = strings.NewReader(stdinText)
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
