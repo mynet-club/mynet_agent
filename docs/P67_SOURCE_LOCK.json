@@ -1,0 +1,16 @@
+{
+  "baseline": "P6.7",
+  "scope": "Committed source only. Excludes worktree changes, binaries, release tags and deployment state.",
+  "commits": {
+    "mynet_agent": "d5f7c70c4d78d638a7d32c9b3ce2cc5551fdc60c",
+    "mynet_android": "15ca5be40894541fa7b8aeedf1661a51bcdb9a9b",
+    "mynet_ios": "d8008f1b302412f47801127eff004a4f4589aba1",
+    "mynet_desktop": "9dfa2facf49ce0a7d889d3348adc888bc144bf42",
+    "mynet_openwrt": "88372c269ab719e97d132d4d9d85160413c3098a",
+    "mynet_gui": "634155a17aea2378902d4601f68df2e191ece25c",
+    "mynet_gnb": "80c00fa6cf3a8a83ccdb7d5ca54078a3d90242f0",
+    "mynet_utc": "a9d1be42385159b4ca3988a07576b555e690a81b",
+    "mynet_api": "270958f544d889948d98426251fa934fb658ae62",
+    "mynet_ctl": "8c23899c05cdc7181735d68b68ee9f8ca8cfb75f"
+  }
+}
