@@ -22,3 +22,12 @@
 3. 受管端用 ExecutorV2.Rollback 恢复已验证前代并复核服务与连接。首装按备份恢复。渠道修正使用更高序列的签名索引。OpenWrt 原生安装通过备用管理通道恢复配套包和配置。移动端按原签名以更高构建号重出前版代码，禁止卸载清身份。保留受管历史。
 
 本机证据见 /private/tmp/p67-prep.SXrGv0vV/INDEX.md。UTC 真机遗留独立跟踪。
+
+## 候选实测增量（2026-12-24，优先于上方准备计划）
+
+P67_UPDATE_PLAN.json 保留首轮输入。最终 Agent 和 Updater 使用 910ad833e16827d4ac16af698cdc95620b65667a，OpenWrt 原生 Agent、元包使用 d11f4bef789be646f35637d93afae5c306e237ad。其他组件及移动桥仍按原冻结清单。候选 SHA256 见 P67_CANDIDATE_SHA256SUMS。组件用隔离签名，禁止投放。编译机批次 /opt/mynet-club/p67build.ZZtPyARW，以摘要清单选包，首轮矩阵的 Agent、Updater、原生 Agent、元包及汇总文件作废。
+
+- 修复事务执行器跳过历史 GNB 构建白名单的问题。Updater 升至 1.1.4。受影响旧端须先按原信任链升级执行器并确认新进程接管，再迁移 GNB。旧执行器首次自升级尚待验证。回滚参数为当前代 ID，目标为 previous。
+- 5 个桌面和 Linux 目标、6 个 OpenWrt 目标均以真实旧 Beta 包及候选包运行离线 Apply 和 Rollback，恢复后代号和所有组件摘要一致。Linux 编译机执行 10 个目标，Mac arm64 另在本机执行，Windows amd64 在 192.168.0.5 执行。服务生命周期由测试替身提供。未覆盖在线规划、系统服务切换、原生包管理器和桌面壳安装。OpenWrt 原生 Agent 和元包 r261224135，GNB 和 LuCI 沿用本批首轮。
+- Android 签名 arm64 APK 暂用 1.6.10-rc.17 (10610)，与 GNB 版本独立。ADB 无设备，尚需核对签名与实际版本码。iOS 仅在临时检出将 App 和扩展从 0.1.0 (1) 提到 (2)，本机签名验证通过。两端仍需可恢复旧包和覆盖验证。
+- 本机证据 /private/tmp/p67build.ZZtPyARW/INDEX.md。未切换在用服务，未发布。四层架构仍需独立复核六端宿主边界。
