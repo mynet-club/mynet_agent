@@ -199,3 +199,20 @@ iOS 宿主将 8096 监听与 tunnel.control、App 前后台事件关联，扩展
 ### P6.5 监听套接字交接
 
 localapi.Server 提供通用的 ServeListener、ListenerFile 和 Drain，复用原有鉴权及 HTTP 中间件。默认 Start 仍由当前宿主监听。只有 iOS 宿主决定 App Group 通道、扩展优先级和前后台时机，不要求其他平台开启多进程服务。iPhone 同一 App 进程四轮启停，8 次归属变化，1,718 次 TCP 探测无拒绝，39 次独立状态请求全部通过。采样不能证明任意时刻零中断，详见 mynet_ios README。
+
+### P6.5 冻结回归（2026-12-24）
+
+本轮冻结运行代码为 Agent ead5ec9、iOS ca5be4f、Android 2d3c7f5、GNB 80c00fa6、OpenWrt 宿主 88372c2。仅主机测试补丁 c8deda2 将缺文件用例放入独立 MYNET_HOME，避免读取工作机 /opt/mynet；不改变生产代码。冻结后出现的工作区改动不在本次验收内。
+
+本机证据根目录为 /private/tmp/p65-final.7cM8uN。source-state.txt、archive-sha256.txt 记录输入。agent-gates.log 保留首轮失败，agent-test-rerun.log 中 31 个包通过，无 cached。iOS 桥接层 ios-race.log 有 11 个顶层用例通过。该批复核不累加此前的测试数量。
+
+| 平台 | 本轮可核实范围 | 证据与限制 |
+|---|---|---|
+| Android | arm64 真机临时目录中 embedded 测试 10/10，补全 testdata 后通过 | android-device-test-rerun.log、android-verify.log。新 APK 符合 16 KB 对齐要求，因签名不同未覆盖原包 |
+| iOS | 真实签名包安装和启动，恢复 0.1.0(1)，无 PacketTunnel 残留 | ios-launch.log、ios-restored-version.log、ios-processes-after-restore.log。本次未启动 VPN，四轮交接为前批独立证据 |
+| OpenWrt | 24.10.1 arm64 QEMU overlay 运行冻结 daemon，5 项隔离用例通过，procd 启停、重启、离线恢复后原程序校验一致 | openwrt/isolated.log、exercise.log、close.log、base-after-check.log。宿主路由记录一致、转发端口释放。无默认路由，gateway connected=false，未验 WAN 和物理路由器 |
+| macOS | daemon 5/5 race；隔离 console 进程在 62357 响应 status 200，退出后端口释放 | mac-desktop-daemon.log、mac-daemon-isolated.log。排除 8096 上的既有进程，无在线切换结论 |
+| Linux | 编译机隔离运行 daemon 5/5、embedded 10/10 | linux-windows-daemon-tests-build.log、linux-platform-test.log。未替换系统服务 |
+| Windows | 测试机独立 daemon 用例有 4 个原始 PASS，现有服务仍 RUNNING | windows-Test*.log、windows-service-after.txt。TestBundleIdentityReloadDuringFetch 缺落盘记录，补证时 SSH 认证失败，不计通过 |
+
+五项 daemon 断言为 TestSignerTransition、TestBundleSyncUpdatedThenUnchanged、TestBundleIdentityReloadDuringFetch、TestBundleRetryNeverForwardsValidatorToReplacement、TestProjectionRetryAfter304。隔离夹具不代表真实账号或节点切换。未确认同一租户第二个可安全切换的授权身份或节点；隔离 OpenWrt VM 没有已批准的在线通路。保留这两项及 Windows 缺证项，P6 未完全收口。后续仅补缺项；不操作跨租户连接，不覆盖签名不一致的 Android 包。
