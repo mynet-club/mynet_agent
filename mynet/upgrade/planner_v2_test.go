@@ -321,4 +321,35 @@ func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
 	if agentFirst.Strategy != "components" || len(agentFirst.Changes) != 1 || agentFirst.Changes[0].Package != "mynet-agent" {
 		t.Fatalf("expected Agent-first upgrade (1 change), got %+v", agentFirst)
 	}
+
+	// 5. When Request.Package=="" and mynet-updater also has an upgrade,
+	//    PlanUpgradeV2 must surface standalone mynet-updater first so larger
+	//    multi-component sets cannot hide the required updater bootstrap.
+	oldInstalledWithUpdater := map[string]InstalledPackageV2{}
+	for k, v := range oldInstalled {
+		oldInstalledWithUpdater[k] = v
+	}
+	oldInstalledWithUpdater["mynet-updater"] = InstalledPackageV2{
+		Version:  "1.1.2",
+		Manifest: &PackageManifestV2{Package: "mynet-updater", Version: "1.1.2"},
+	}
+	updaterCand := CandidateV2{
+		Version: "1.1.4", BuildID: "upd-114", Target: target, Channel: "beta",
+		Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"},
+	}
+	allPlan := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Channel: "beta"},
+		Installed:      oldInstalledWithUpdater,
+		Target:         target,
+		UpdaterVersion: "1.1.2",
+		IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{
+			"mynet-updater": {updaterCand},
+			"mynet-agent":   {newAgentCand},
+			"mynet-gui":     {newGUICand},
+		},
+	})
+	if allPlan.Strategy != "components" || len(allPlan.Changes) != 1 || allPlan.Changes[0].Package != "mynet-updater" || allPlan.Changes[0].To != "1.1.4" {
+		t.Fatalf("expected standalone mynet-updater 1.1.4 first for all-request, got %+v", allPlan)
+	}
 }

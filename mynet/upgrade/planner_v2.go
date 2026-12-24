@@ -322,7 +322,15 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 			search(i + 1)
 		}
 	}
-	search(0)
+	// An eligible mynet-updater self-upgrade must run in its own standalone
+	// transaction before other component upgrades (e.g., to ensure the latest
+	// transaction guards and compatibility rules take effect).
+	if in.Request.Package == "" && len(options["mynet-updater"]) > 0 && p.Health == "healthy" {
+		winner = map[string]CandidateV2{"mynet-updater": options["mynet-updater"][0]}
+		p.Warnings = append(p.Warnings, "请先升级 mynet-updater 引导执行器，完成后再更新其余组件")
+	} else {
+		search(0)
+	}
 	if len(winner) == 0 {
 		p.Strategy = "blocked"
 		if in.Bundle != nil && in.Bundle.usable(in) {
