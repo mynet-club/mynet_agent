@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynet/utc/endpoint"
 	"github.com/mynet-club/mynet_agent/mynetd/localapi"
 )
 
@@ -228,5 +229,54 @@ func TestUTCEnrollGenerateCSRAndInstallBundle(t *testing.T) {
 	st, err = mgr.Sync(localapi.UTCSyncRequest{EdgeCandidates: []string{"47.96.120.251:19447"}, Peers: []localapi.UTCSyncPeer{{Name: "peer_1", TransportID: 1234567890}}})
 	if err != nil || !st.Configured || !st.RefsReady {
 		t.Fatalf("recovery failed: %+v %v", st, err)
+	}
+}
+
+func TestUTCManagerFailedSpawnIsNotRunning(t *testing.T) {
+	m, _ := setupUTCActionFixture(t, []endpoint.PeerSummary{{Name: "peer_102", TransportID: 102}})
+	home := os.Getenv("MYNET_HOME")
+	t.Setenv("MYNET_PREFIX", home)
+	m.statePath = filepath.Join(home, "toggle.json")
+	if err := os.MkdirAll(filepath.Dir(utcBinaryPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A regular but non-executable file passes the installation check.
+	if err := os.WriteFile(utcBinaryPath(), []byte("invalid executable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := m.Status().StateDir
+	if stateDir != filepath.Join(home, "state", "utc") {
+		t.Fatal("expected isolated state directory")
+	}
+	if err := os.Remove(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+	for attempt := 0; attempt < 2; attempt++ {
+		status, err := m.SetEnabled(true)
+		if err != nil || !status.Enabled || status.Running {
+			t.Fatalf("attempt %d: enabled=%t running=%t err=%v", attempt, status.Enabled, status.Running, err)
+		}
+		// ensureStateDir runs inside the supervisor immediately before Start.
+		// Require the supervisor to have actually entered the launch loop.
+		deadline := time.Now().Add(time.Second)
+		for {
+			if _, err := os.Stat(stateDir); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("supervisor did not enter launch loop")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	m.mu.Lock()
+	supervising, pid := m.endpointStop != nil, m.childPID
+	m.mu.Unlock()
+	if !supervising || pid != 0 || m.Status().Running {
+		t.Fatal("failed start reported a live child or lost the retry loop")
+	}
+	if status, err := m.SetEnabled(false); err != nil || status.Enabled || status.Running {
+		t.Fatalf("disable during retry: enabled=%t running=%t err=%v", status.Enabled, status.Running, err)
 	}
 }

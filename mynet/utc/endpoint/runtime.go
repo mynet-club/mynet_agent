@@ -13,6 +13,13 @@ import (
 
 // Run supervises only the utcd child it starts, leaving configuration and materials to utcd.
 func Run(ctx context.Context, binary, config string, logf func(string, ...any)) error {
+	return RunWithProcess(ctx, binary, config, logf, nil)
+}
+
+// RunWithProcess reports each child PID after Start and zero after Wait.
+// The observer runs synchronously on the supervisor goroutine. A live child
+// does not imply that a lease has been installed or the path is usable.
+func RunWithProcess(ctx context.Context, binary, config string, logf func(string, ...any), observe func(int)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -59,8 +66,14 @@ func Run(ctx context.Context, binary, config string, logf func(string, ...any)) 
 		if err := cmd.Start(); err != nil {
 			logf("utcd start error: %v", err)
 		} else {
+			if observe != nil {
+				observe(cmd.Process.Pid)
+			}
 			logf("utcd started pid=%d", cmd.Process.Pid)
 			err := cmd.Wait()
+			if observe != nil {
+				observe(0)
+			}
 			logf("utcd exited pid=%d err=%v", cmd.Process.Pid, err)
 		}
 		if err := ctx.Err(); err != nil {

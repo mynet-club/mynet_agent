@@ -71,11 +71,11 @@ P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔
 | 启用 | 已有可用配置也先绑定账号、租户和节点，再由 Execute 选择直接 Enable 或先注册、下载并应用。配置含本地关闭的对端时不得直接重启旧文件。SetEnabled 保存开关并启动或停止宿主管理的执行循环。 |
 | 新增与批准 | onPairIntent → pair → 记录本地意图 → enableAndPair 只设置本机云开关 → PairRequestController::store 复用或新建批准配对 → PairProvisioning::ensure → client-config。未配置时也能选择首个对端。对端开关归对端。 |
 | 同步与删除 | ClientConfigController::show 生成 approved 拓扑。Execute 校验节点和对端，utcActionHost.Apply 排除本地关闭项并保留既有 UDP 映射，syncLocked 原子写入，按本地意图重启。revoke 未命中不停止。确认撤销后在意图文件中按本机节点标注待投影，sync 不重放撤销。空列表还要复查本机无 approved 行才停机，成功后清除标记。普通空同步或缺失 peers 不允许停机。 |
-| 回读 | getUtcStatus 读取开关、配置和管理循环。getUtcPairs → BuildPairViews → classifyPairView 汇合意图、AD 投影、桥与租约。页面按 state=tcp 计数；pending、degraded、revoking 均不计入。确认数据面还需独立的受管路径流量观测。 |
+| 回读 | getUtcStatus 读取开关、配置及受管子进程状态。getUtcPairs → BuildPairViews → classifyPairView 汇合意图、AD 投影、桥与租约。页面按 state=tcp 计数；pending、degraded、revoking 均不计入。确认数据面还需独立的受管路径流量观测。 |
 
 额度属于 API 策略。新配对默认 100 Mbps、10^15 字节，显式额度优先，既有策略不因重试充值。client-config 下发拓扑，不携带额度。策略写入、Core 签发租约、Relay 限速与计量须分段取证，utcd --check 只证明配置可解析。
 
-尚未统一的部分包括 Android Open 的单对端投影、桌面 Apply 的意图过滤与 UDP 映射、后台只增不删策略、旧本地接口。节点标记只约束撤销恢复，不迁移历史意图。云端确认与本地标记写入之间仍有崩溃窗口，同一节点的重复撤销会提示先同步。失败后应先同步。client-config 的 config_version 是格式版本，缺少可校验的拓扑代次与有效期，不能排除所有旧快照。utcManager.running 在启动执行循环后置位，不能证明子进程存活。
+尚未统一的部分包括 Android Open 的单对端投影、桌面 Apply 的意图过滤与 UDP 映射、后台只增不删策略、旧本地接口。节点标记只约束撤销恢复，不迁移历史意图。云端确认与本地标记写入之间仍有崩溃窗口，同一节点的重复撤销会提示先同步。失败后应先同步。client-config 的 config_version 是格式版本，缺少可校验的拓扑代次与有效期，不能排除所有旧快照。running 的子进程口径见下文真实运行验收。
 
 ### 首批验收矩阵（同库补验前）
 
@@ -110,4 +110,28 @@ P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔
 
 **原始证据**。沿用上节证据根目录。p66actions.lZ1EMWWR 记录停用后仍有一个对端的失败。p66actions.DChe5Lo9 中受影响的旧撤销用例通过，模拟引用无法通过真实执行器检查。改用同库签发后 p66actions.675TAKrZ 验证同库操作，最终 p66actions.e48s8gA1/same-db-pair-chain.log 验证新增执行器观测。最终 Go 1 PASS、0 FAIL、0 SKIP，内嵌 Vitest 1 项、PHPUnit 1 项 37 个断言。输入、制品及恢复见同目录 inputs.json、artifact-sha256.json、after.json。两处临时 HOME 已删除。复核后仅收紧 runner 汇总判据，要求实际连接、八次状态及清理记录齐全，未重跑已通过的业务用例。
 
-**P6.6 尚未收口**。数据库策略持久化与执行器发起 TCP 连接均有证据。没有真实 Core 签发、有效租约、Relay 限速与用量、GNB 受管路径或双端数据面证据。下一步需同租户两端、受控 Core / Relay、可信服务端身份与可恢复的运行环境，验证 GUI enable 经管理器实际启动、租约安装与撤销、双向载荷及计量变化。P6.5 三项继续独立跟踪。
+### 真实管理器、Core 和 Relay 隔离验收
+
+本节更新上轮执行器结论。冻结输入为 Agent d401959、GUI b72e6ff、API c3784f6、UTC c7551ce 加索引中记录的工作区差异。GUI 夹具提交 ffb332f。未修改 API、UTC 业务代码或线上环境。
+
+**进程状态修复**。原先创建监督循环即置 running=true，启动失败和重试间隙会误报。现在 endpoint.RunWithProcess 在 Start 成功后报告 PID，Wait 回收后清零。utcManager 用 endpointStop 判断是否已有监督循环，按 childPID 回读 running。重复 enable 不并发创建第二个监督循环。enabled 仍为持久意图。running 只证明进程已经创建且尚未回收，不能替代租约、桥或载荷证据。
+
+**实际连接**。Vitest Node 通过两个独立回环会话调用真实 localApi.utcAction(enable) → ServeListener → UTCActionClient → provision.Execute → utcActionHost → utcManager → utcd。已配置启用不重新请求云端。独立控制路径为隔离 Laravel SQLite → CoreSyncController → mTLS → managed Core → 两个 Ctrl 和两个数据 Relay。两条路径在实际运行的 utcd 汇合。两个 Agent 分别使用独立 HOME、程序前缀、测试身份和 v3 配置。启动时就由管理器持有客户端，另一个辅助端由 UTC 测试框架启动。关闭使用 GUI putUtcAcceleration(false)，不改变云端配对。
+
+| 隔离场景 | 原始断言与结果 |
+|---|---|
+| 同库业务及管理器 | 同一 Laravel 会话下的配对链新增两次 GUI enable 和本地关闭。同一 PID 联系临时回环监听器，关闭后退出。不可执行文件触发启动失败，监督重试时 running=false，允许停用。Go 2 PASS、0 FAIL、0 SKIP，内嵌 Vitest 1 项、PHPUnit 1 项 37 个断言。此组 Core 管理传输仍为模拟。 |
+| GUI 冷启动双端 | 隔离租户 1，Core 发布 1001 和 1002。两个管理器的子进程 77408、77409 分别安装 1001 的 gen=1、window=1、side=0/1 材料。两端实际收取并比对各自唯一 UDP 载荷。两个 Ctrl 的数据帧为 0。 |
+| 运行中撤销 | 隔离 Laravel withdraw 将四条审批行更新为 revoked、revision=2。两个 Relay 的 revoked 计数均从 0 到 2。原 PID 均存活，双向各发送 8 个新探针，1 秒内均收到 0 个。之后 GUI 关闭两端，PID 清零，两进程已回收。该断言覆盖撤销后的拒绝转发，不推断终端历史文件已被删除。 |
+| 配对限速与选择性停流 | 独立 rate 变体在线将测试配对调至 1 Mbps，150 个唯一 900 字节载荷用时 0.741 秒，Relay pair_rate_limited=256。限速依据为受控突发、耗时下界和 Relay 背压计数，不能据此推算稳态吞吐。1002 字节额度归零后停流，1001 仍可双向通信。撤回剩余审批后 1001 也停流。 |
+| 共享额度与用量 | 独立 budget 变体共享 12 Mbps，两个 Relay 各 6 Mbps。9 条用量记录中，1001 的 AB/BA 为 166132/165195 字节，1002 为 21662/20759 字节。方向合计 373748 字节，与 API summary 的 anchor 总数一致，uncertain_bytes 合计 0。含宽限与非计费流量，billable 为 75918 字节。覆盖 ACK 丢失重放、Core 重启、换期、Relay 故障恢复和额度耗尽。 |
+
+**复用入口**。Agent 仓执行 `MYNET_P66_PAIR_VARIANT=gui python3 scripts/test_p66_utc_pair_budget_revoke.py`。选择 rate 或 budget 仅验证相应分支。需要相邻三个仓、UTC 的 bin/macos 制品、Go、Python、PHP/Composer 依赖、OpenSSL 和 GUI Vitest。脚本调用 UTC 的 test_multi_control_edge_rendezvous.py，在临时 SQLite 中登记本批四个回环节点，避免空库存同步撤掉测试节点。临时库预置同租户配对审批，未连接生产。原同库入口 `bash scripts/test_p66_utc_pair_chain.sh` 默认仅跑管理器和启动失败反例；需要独立调度与个人 Relay 分段时设置 MYNET_P66_RUNTIME_SEGMENTS=1。
+
+**证据**。以下目录均位于上节证据根目录，以 INDEX.md、原始日志和 runtime-facts.json 为准。
+
+- p66pair-runtime.fefgwny7 为双端运行及在线撤销，6/6 观测点，4/4 初始租约侧。p66pair-runtime.idm3vgf9 为限速撤销 5/5。p66pair-runtime.dad77x11 为计量 7/7，12 条不同代次的安装记录包含要求的 4 个初始侧。后两项在加入 GUI 模式前独立执行，未重复。故障注入与测试框架回收有非零进程退出码，未当作正常退出。
+- p66actions.8wUTNPcq 保留夹具编译失败，独立 P8.19 调度 8 步和个人 Relay 5 步通过。p66actions-rerun.95iq2ajj 只补管理器组。旧聚合器误读同一 Go 日志的第二个测试，已按具名原始 PASS 和包级 ok 更正。汇总脚本调整后未重跑已通过的套件。
+- p66pair-runtime.q231dazz 和 p66pair-runtime.cqsx2cg5 是已建链后替换客户端的失败记录，出现位置失效和材料获取失败。p66pair-runtime.2ehv2ew4 的冻结输入发生变化，不计验收。最终冷启动通过，未证明运行中接管成功。
+
+**收口边界**。已验证真实管理器、租约两侧安装、双向数据、撤销停流、限速与计量。GUI 采用真实服务客户端，未挂载桌面外壳；active 回调和本机凭据为夹具。真实 UTC 场景用预置审批和策略快照撤销，未把 GUI 自助 pair/revoke 与真实 Core 分配接到同一用户会话。限速测试没有实测默认 100 Mbps 的稳态吞吐。后续优先贯通该自助链及运行中接管，不将隔离 UDP 探针扩展为 GNB 真机验收结论。P6.5 尾项保持独立。

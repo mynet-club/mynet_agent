@@ -87,8 +87,7 @@ func ensureUTCRefs(refsPath string) (endpoint.Refs, error) {
 	return endpoint.LoadRefs(refsPath)
 }
 
-func startUTCEndpoint(ctx context.Context) func() {
-	noop := func() {}
+func startUTCEndpoint(ctx context.Context, observe func(int)) func() {
 	explicit := os.Getenv("MYNET_UTC_CONFIG") != ""
 	path := utcConfigPath()
 	info, err := os.Lstat(path)
@@ -96,29 +95,29 @@ func startUTCEndpoint(ctx context.Context) func() {
 		if explicit || !os.IsNotExist(err) {
 			logger.Error("UTC endpoint 配置不可读，未启动", "path", path, "err", err)
 		}
-		return noop
+		return nil
 	}
 	if !info.Mode().IsRegular() {
 		logger.Error("UTC endpoint 配置不是普通文件，未启动", "path", path)
-		return noop
+		return nil
 	}
 	file, err := os.Open(path)
 	if err != nil {
 		logger.Error("UTC endpoint 配置不可读，未启动", "path", path, "err", err)
-		return noop
+		return nil
 	}
 	if err := file.Close(); err != nil {
 		logger.Error("UTC endpoint 配置关闭失败，未启动", "path", path, "err", err)
-		return noop
+		return nil
 	}
 	binary := utcBinaryPath()
 	childCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := endpoint.Run(childCtx, binary, path, func(format string, args ...any) {
+		if err := endpoint.RunWithProcess(childCtx, binary, path, func(format string, args ...any) {
 			logger.Info("UTC endpoint: " + fmt.Sprintf(format, args...))
-		}); err != nil && childCtx.Err() == nil {
+		}, observe); err != nil && childCtx.Err() == nil {
 			logger.Error("UTC endpoint 退出", "err", err)
 		}
 	}()
@@ -147,7 +146,7 @@ type utcManager struct {
 	statePath    string
 	enabled      bool
 	endpointStop func()
-	running      bool
+	childPID     int
 	pairSyncer   PairSyncer
 }
 
@@ -347,9 +346,14 @@ func (m *utcManager) setEnabledLocked(enabled bool) (localapi.UTCLocalStatus, er
 func (m *utcManager) startRuntime() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.enabled && m.parent.Err() == nil && !m.running && utcFileExists(utcConfigPath()) {
-		m.endpointStop = startUTCEndpoint(m.parent)
-		m.running = true
+	// The supervisor owns retries even when no child is live. Starting
+	// another supervisor during backoff would duplicate the next launch.
+	if m.enabled && m.parent.Err() == nil && m.endpointStop == nil && utcFileExists(utcConfigPath()) {
+		m.endpointStop = startUTCEndpoint(m.parent, func(pid int) {
+			m.mu.Lock()
+			m.childPID = pid
+			m.mu.Unlock()
+		})
 	}
 }
 
@@ -363,7 +367,6 @@ func (m *utcManager) stopRuntime() {
 	m.mu.Lock()
 	stop := m.endpointStop
 	m.endpointStop = nil
-	m.running = false
 	m.mu.Unlock()
 	if stop != nil {
 		stop()
@@ -424,7 +427,7 @@ func (m *utcManager) syncLocked(req localapi.UTCSyncRequest) (localapi.UTCLocalS
 func (m *utcManager) Status() localapi.UTCLocalStatus {
 	m.mu.Lock()
 	enabled := m.enabled
-	running := m.running
+	running := m.childPID != 0
 	m.mu.Unlock()
 
 	path := utcConfigPath()

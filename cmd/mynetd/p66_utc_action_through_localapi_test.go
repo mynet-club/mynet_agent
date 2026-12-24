@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -439,6 +440,7 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	var calls []string
 	var executorProbe *p66ExecutorProbe
 	var executorProbeFailed bool
+	var managerChildPID int
 	type pairObservation struct {
 		operation string
 		peer      string
@@ -450,6 +452,37 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	var checkedStates []string
 	var checkFailures []string
 	srv := localapi.NewServer(localapi.Config{})
+	srv.UTCSetEnabled = func(enabled bool) (localapi.UTCLocalStatus, error) {
+		before := manager.Status()
+		_, err := manager.SetEnabled(enabled)
+		status := manager.Status()
+		if err == nil && !enabled {
+			mu.Lock()
+			probe := executorProbe
+			mu.Unlock()
+			if probe != nil {
+				manager.mu.Lock()
+				remainingPID := manager.childPID
+				manager.mu.Unlock()
+				probe.Canceled = true
+				probe.ManagerStopped = !status.Running && remainingPID == 0
+				probe.Waited = probe.ManagerStopped
+				if managerChildPID != 0 {
+					if process, findErr := os.FindProcess(managerChildPID); findErr == nil {
+						probe.ProcessExited = process.Signal(syscall.Signal(0)) != nil
+					}
+				}
+				_ = edgeListener.Close()
+				probe.ListenerReleased = p66ListenerReleased(edgeListener.Addr().String())
+				if before.Running && managerChildPID != 0 {
+					manager.mu.Lock()
+					probe.RepeatSamePID = probe.RepeatSamePID && manager.childPID == 0
+					manager.mu.Unlock()
+				}
+			}
+		}
+		return status, err
+	}
 	srv.Relay = func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
 		mu.Lock()
 		calls = append(calls, method+" "+path)
@@ -472,8 +505,10 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 		out, executeErr := client.Execute(action, utcActionHost{m: manager, node: action.Node, current: client.Current})
 		if executeErr == nil {
 			mu.Lock()
-			observations = append(observations, pairObservation{action.Operation, action.Peer, out.Cloud, out.Applied, append([]localapi.UTCPeerState(nil), manager.Status().Peers...)})
-			if out.Applied && len(manager.Status().Peers) > 0 {
+			if action.Operation != "enable" {
+				observations = append(observations, pairObservation{action.Operation, action.Peer, out.Cloud, out.Applied, append([]localapi.UTCPeerState(nil), manager.Status().Peers...)})
+			}
+			if action.Operation != "enable" && out.Applied && len(manager.Status().Peers) > 0 {
 				checkCtx, cancel := context.WithTimeout(actionCtx, 20*time.Second)
 				check := exec.CommandContext(checkCtx, utcdBinary, "--check", "--config", utcConfigPath())
 				check.Stdout, check.Stderr = io.Discard, io.Discard
@@ -486,10 +521,16 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 			}
 			mu.Unlock()
 		}
-		if executeErr == nil && action.Operation == "revoke" && action.Peer == "3764021915150631" && out.Cloud == "revoked" {
-			probe, probeErr := runP66ExecutorProbe(actionCtx, utcdBinary, utcConfigPath(), manager, edgeListener)
+		if executeErr == nil && action.Operation == "enable" {
+			mu.Lock()
+			previous := executorProbe
+			mu.Unlock()
+			probe, probeErr := runP66ExecutorProbe(actionCtx, utcdBinary, utcConfigPath(), manager, edgeListener, previous)
 			mu.Lock()
 			executorProbe = &probe
+			if probe.ProcessReady {
+				managerChildPID = probe.PID
+			}
 			if probeErr != nil {
 				executorProbeFailed = true
 			}
@@ -589,13 +630,8 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	if probe == nil {
 		t.Fatal("remaining-C utcd execution probe did not return a status")
 	}
-	if probeFailed || (!probe.ConnectionObserved && !probe.ProcessReady) {
-		if !probe.Waited || !probe.ProcessExited || !probe.ListenerReleased {
-			t.Fatalf("remaining-C utcd blocked probe cleanup flags: waited=%t exited=%t released=%t reason=%s", probe.Waited, probe.ProcessExited, probe.ListenerReleased, probe.Reason)
-		}
-		t.Logf("P66_EXECUTOR_BLOCKED reason=%s exit_code=%d wait=complete listener_released=true", probe.Reason, probe.ExitCode)
-	} else if !probe.Waited || !probe.ProcessExited || !probe.ListenerReleased {
-		t.Fatalf("remaining-C utcd ready probe cleanup flags: waited=%t exited=%t released=%t", probe.Waited, probe.ProcessExited, probe.ListenerReleased)
+	if probeFailed || !probe.ConnectionObserved || !probe.ProcessReady || !probe.RepeatSamePID || !probe.Canceled || !probe.ManagerStopped || !probe.Waited || !probe.ProcessExited || !probe.ListenerReleased {
+		t.Fatalf("manager-owned remaining-C utcd lifecycle incomplete: connected=%t ready=%t repeat_same_pid=%t canceled=%t stopped=%t waited=%t exited=%t released=%t", probe.ConnectionObserved, probe.ProcessReady, probe.RepeatSamePID, probe.Canceled, probe.ManagerStopped, probe.Waited, probe.ProcessExited, probe.ListenerReleased)
 	}
 	retired, err := filepath.Glob(filepath.Join(filepath.Dir(utcConfigPath()), ".utc-retired-*", "projection.conf"))
 	if err != nil || len(retired) != 1 {
@@ -614,7 +650,7 @@ func TestP66GUIAxiosPairsThroughSingleLaravelProcess(t *testing.T) {
 	}
 	t.Logf("non-empty utcd --check states=%v", checks)
 	if !probeFailed {
-		t.Logf("remaining-C utcd process: connection_observed=%t process_ready=%t canceled=true wait=complete process_exited=true listener_released=true", probe.ConnectionObserved, probe.ProcessReady)
+		t.Logf("remaining-C utcd process: connection_observed=%t process_ready=%t repeat_same_pid=%t canceled=%t manager_stopped=%t wait=complete process_exited=true listener_released=true", probe.ConnectionObserved, probe.ProcessReady, probe.RepeatSamePID, probe.Canceled, probe.ManagerStopped)
 	}
 	for _, observation := range gotObservations {
 		t.Logf("action=%s peer=%s cloud=%s applied=%t projected_peers=%d", observation.operation, observation.peer, observation.cloud, observation.applied, len(observation.peers))
@@ -724,8 +760,12 @@ type p66PairReply struct {
 }
 
 type p66ExecutorProbe struct {
+	PID                int
 	ConnectionObserved bool
 	ProcessReady       bool
+	RepeatSamePID      bool
+	Canceled           bool
+	ManagerStopped     bool
 	Waited             bool
 	ProcessExited      bool
 	ListenerReleased   bool
@@ -733,8 +773,11 @@ type p66ExecutorProbe struct {
 	Reason             string
 }
 
-func runP66ExecutorProbe(parent context.Context, binary, configPath string, manager *utcManager, listener net.Listener) (p66ExecutorProbe, error) {
+func runP66ExecutorProbe(parent context.Context, binary, configPath string, manager *utcManager, listener net.Listener, previous *p66ExecutorProbe) (p66ExecutorProbe, error) {
 	var result p66ExecutorProbe
+	if previous != nil {
+		result = *previous
+	}
 	status := manager.Status()
 	if !status.Configured || len(status.Peers) != 1 || status.Peers[0].TransportID != 3764021915150632 {
 		return result, errors.New("manager projection is not C-only")
@@ -753,77 +796,49 @@ func runP66ExecutorProbe(parent context.Context, binary, configPath string, mana
 		conn, err := tcpListener.Accept()
 		accepted <- acceptResult{conn: conn, err: err}
 	}()
-	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "--config", configPath)
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if err := cmd.Start(); err != nil {
-		_ = listener.Close()
-		return result, errors.New("utcd did not start")
+	startCtx, startCancel := context.WithTimeout(parent, 8*time.Second)
+	defer startCancel()
+	var pid int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		manager.mu.Lock()
+		pid = manager.childPID
+		manager.mu.Unlock()
+		if pid != 0 && manager.Status().Running {
+			break
+		}
+		select {
+		case <-startCtx.Done():
+			return result, errors.New("manager child PID did not become observable")
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
-	waited := make(chan error, 1)
-	go func() { waited <- cmd.Wait() }()
-	readyTimer := time.NewTimer(300 * time.Millisecond)
-	defer readyTimer.Stop()
+	if pid == 0 || !manager.Status().Running {
+		return result, errors.New("manager running state has no live child PID")
+	}
+	result.ProcessReady = true
+	if previous != nil && previous.ProcessReady {
+		if previous.PID != pid {
+			return result, errors.New("repeat GUI enable changed manager child PID")
+		}
+		result.RepeatSamePID = true
+		return result, nil
+	}
+	result.PID = pid
+	manager.mu.Lock()
+	repeatedPID := manager.childPID
+	manager.mu.Unlock()
+	if repeatedPID != pid {
+		return result, errors.New("manager status and child PID disagree")
+	}
 	select {
 	case item := <-accepted:
 		if item.err == nil {
 			result.ConnectionObserved = true
 			_ = item.conn.Close()
 		}
-		cancel()
-	case <-readyTimer.C:
-		select {
-		case <-waited:
-			cancel()
-			result.Waited = true
-			result.ProcessExited = true
-			result.ExitCode = cmd.ProcessState.ExitCode()
-			result.Reason = "utcd_exited_before_loopback_contact"
-			_ = listener.Close()
-			result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
-			return result, errors.New("utcd exited before process readiness")
-		default:
-			result.ProcessReady = true
-			cancel()
-		}
-	case <-waited:
-		cancel()
-		_ = listener.Close()
-		result.Waited = true
-		result.ProcessExited = true
-		result.ExitCode = cmd.ProcessState.ExitCode()
-		result.Reason = "utcd_exited_before_loopback_contact"
-		result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
-		return result, errors.New("utcd exited before loopback contact")
-	case <-ctx.Done():
-		cancel()
-		_ = listener.Close()
-		result.Reason = "utcd_loopback_contact_timeout"
-		select {
-		case <-waited:
-			result.Waited = true
-			result.ProcessExited = true
-			result.ExitCode = cmd.ProcessState.ExitCode()
-		case <-time.After(3 * time.Second):
-			return result, errors.New("utcd timeout cancellation wait failed")
-		}
-		result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
-		return result, errors.New("utcd loopback contact timed out")
-	}
-	select {
-	case <-waited:
-		result.Waited = true
-		result.ProcessExited = true
-	case <-time.After(3 * time.Second):
-		_ = listener.Close()
-		return result, errors.New("utcd cancellation wait timed out")
-	}
-	result.ExitCode = cmd.ProcessState.ExitCode()
-	_ = listener.Close()
-	result.ListenerReleased = p66ListenerReleased(listener.Addr().String())
-	if (!result.ConnectionObserved && !result.ProcessReady) || !result.Waited || !result.ProcessExited || !result.ListenerReleased {
-		return result, errors.New("utcd probe cleanup incomplete")
+	case <-startCtx.Done():
+		return result, errors.New("manager-owned utcd did not contact loopback endpoint")
 	}
 	return result, nil
 }
