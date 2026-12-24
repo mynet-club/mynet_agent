@@ -1,0 +1,67 @@
+{
+  "baseline": "P6.8",
+  "phase": "release-source-lock",
+  "status": "prepared-no-artifacts",
+  "channel": "beta",
+  "source_baseline_file": "docs/P68_SOURCE_LOCK.json",
+  "source_baseline_sha256": "da2dab3141020215b49107a0a911cf8499a4109d3780eb2d56fbde55ee35fa33",
+  "commits": {
+    "mynet_agent": "2a1acbdb750540c5a7e4c2c62ace80ba43f62680",
+    "mynet_android": "2f8314f98927cb7a50202ea6428cc298e181e14e",
+    "mynet_ios": "cbb27904f50943ff5dd948217b5ed2f50d0fca0a",
+    "mynet_desktop": "c03aed252aa8a32095de3b3643797d1f55f01936",
+    "mynet_openwrt": "2b632e5402d6ae74a903e2dfdbf178b48b61501e",
+    "mynet_gui": "7004faa7af6dadaa7bb0b3a2cbc89091dc43391b",
+    "mynet_gnb": "90acd7a38d9adfb7bbb08f91e3ab8877aa74a05e",
+    "mynet_utc": "a9d1be42385159b4ca3988a07576b555e690a81b",
+    "mynet_api": "270958f544d889948d98426251fa934fb658ae62",
+    "mynet_ctl": "8c23899c05cdc7181735d68b68ee9f8ca8cfb75f"
+  },
+  "refs_and_branches": {
+    "mynet_agent": {
+      "branch": "main",
+      "base_commit": "8caf515533ff86333f83d654662f3a835c64f45f",
+      "source_lock_commit": "f661df35fd6297ba920c62c3ba14e729b16e81ad",
+      "note": "Build from 2a1acbd (includes LocalAPI 1.4.0 contract and planner test). Subsequent docs-only commit adds P6.8 release-prep files."
+    },
+    "mynet_desktop": {
+      "branch": "p6.8-version-prep",
+      "base_commit": "5842135f8e31dd8f98cd76358cf05e776c6ef80e",
+      "note": "Committed via clean worktree from 5842135 to exclude uncommitted mynet_xfer edits on main."
+    },
+    "mynet_android": {
+      "branch": "main",
+      "base_commit": "670d7aab0b20cdf623e7456e7f8e42380ff39221",
+      "note": "Adds optional MYNET_ANDROID_VERSION_CODE override and prerelease warning in scripts/release_build.sh."
+    },
+    "mynet_ios": {
+      "branch": "main",
+      "base_commit": "53794fed76ff71317258bcec0d5848ae6a1d1448",
+      "note": "Bumps CFBundleVersion from 1 to 3 for both App and PacketTunnel Info.plist (CFBundleShortVersionString remains 0.1.0)."
+    },
+    "mynet_openwrt": {
+      "branch": "main",
+      "base_commit": "6a22bd8e255f210a7dd6e655cffc95857b6d6ceb",
+      "note": "Updates versions.mk: MYNET_LUCI_VERSION=2.2.1, MYNET_META_VERSION=2.2.1, MYNET_AGENT_REF=2a1acbd."
+    }
+  },
+  "gnb_export": {
+    "repo_commit": "90acd7a38d9adfb7bbb08f91e3ab8877aa74a05e",
+    "release_source_commit": "f5cbfff33a618a14ab3da7ab270768a4a808858f",
+    "version": "1.6.9.2",
+    "note": "Diff from 90acd7a to f5cbfff only updates src/gnb_version.h and version."
+  },
+  "excluded": [
+    "mynet_xfer (entire uncommitted repository and Cargo crates)",
+    "mynet_desktop main worktree uncommitted xfer Rust module, Cargo deps, capabilities/permissions, lib.rs registration",
+    "mynet_gui uncommitted FriendXferPanel, services/xfer, FriendsPage.vue modifications",
+    "mynet_api uncommitted XferController, XferTicketService, XferControllerTest, routes and config/mynet.php edits",
+    "mynet_gnb untracked .DS_Store and docs/OpenGNB-1.7.0-dev-bugs.md",
+    "P6.7 isolated signed candidate packages and release-lock.json",
+    "Any compiled binaries, signatures, or release tags"
+  ],
+  "notes": [
+    "Source-only lock for P6.8 six-end unified version preparation. Artifact SHA256 lock must be created after real builds.",
+    "Build hosts must check out clean copies of these exact commits. Never reverse-sync from build host 192.168.100.20."
+  ]
+}

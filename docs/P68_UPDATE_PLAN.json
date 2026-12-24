@@ -1,0 +1,243 @@
+{
+  "baseline": "P6.8",
+  "status": "prepared-no-artifacts",
+  "channel": "beta",
+  "source_baseline_sha256": "da2dab3141020215b49107a0a911cf8499a4109d3780eb2d56fbde55ee35fa33",
+  "release_source_lock": "docs/P68_RELEASE_SOURCE_LOCK.json",
+  "evidence_index": "/private/tmp/p68versions.2t4NDPkW/INDEX.md",
+  "earliest_index_expires_at": "2027-01-10T05:48:42Z",
+  "openwrt_pkg_release_proposed": 261224140,
+  "openwrt_pkg_release_previous_candidate": 261224135,
+  "components": {
+    "mynet-agent": {
+      "observed_beta": "0.5.0-rc.16.24",
+      "proposed_version": "0.5.0-rc.17",
+      "channel": "beta",
+      "index_sequence_observed": 23,
+      "index_sequence_proposed_min": 24,
+      "index_expires_at": "2027-01-11T10:18:29Z",
+      "index_sha256": "db802973cc00d875091994360934c77bbbce1a093bb4fac702f112cc5ae9d6a7",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "provides": {
+        "localapi": "1.4.0",
+        "nodeface": "1.0.0"
+      },
+      "requires": {
+        "gnb": { "interface": "gnb_proto", "range": ">=1.6.0,<2.0.0", "features": ["p2_proxy"] },
+        "utc-client": { "interface": "utc_proto", "range": ">=2.0.0,<3.0.0", "optional": true }
+      },
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "C"
+    },
+    "mynet-gui": {
+      "observed_beta": "0.5.0-rc.16.25",
+      "proposed_version": "0.5.0-rc.17",
+      "repo_package_json_version": "2.2.0",
+      "channel": "beta",
+      "index_sequence_observed": 22,
+      "index_sequence_proposed_min": 23,
+      "index_expires_at": "2027-01-11T12:41:24Z",
+      "index_sha256": "694a643994504fb4d1fceb8ac962dd9b76ed00418f78be2169d105be598daef1",
+      "targets": ["any/all"],
+      "requires": {
+        "mynet-agent": { "interface": "localapi", "range": ">=1.4.0,<2.0.0" }
+      },
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "D",
+      "notes": "Requires POST /api/v1/wizard/bind-connect, GET /api/v1/node-status?expected_node_id=..., and target_running. Must not be planned alone onto localapi 1.3.0 agents."
+    },
+    "mynet-desktop": {
+      "observed_beta": "0.5.0-rc.16.15",
+      "proposed_version": "0.5.0-rc.17",
+      "channel": "beta",
+      "index_sequence_observed": 3,
+      "index_sequence_proposed_min": 4,
+      "index_expires_at": "2027-01-10T09:20:47Z",
+      "index_sha256": "355700401a04a53cb60440874f18b92c9291172df177e2818e887329f901e1ab",
+      "targets": ["darwin/amd64", "darwin/arm64", "windows/amd64", "linux/amd64", "linux/arm64"],
+      "requires": {
+        "mynet-agent": { "interface": "localapi", "range": ">=1.0.0,<2.0.0" }
+      },
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "D",
+      "notes": "Built from branch p6.8-version-prep (c03aed2), excluding mynet_xfer."
+    },
+    "mynet-tray": {
+      "observed_beta": "0.5.0-rc.16.15",
+      "proposed_version": "0.5.0-rc.17",
+      "channel": "beta",
+      "index_sequence_observed": 3,
+      "index_sequence_proposed_min": 4,
+      "index_expires_at": "2027-01-10T09:20:47Z",
+      "index_sha256": "2e2055c6894f0ffde3ba999231114df9803b768adfb81df17851956813d1dc86",
+      "targets": ["darwin/amd64", "darwin/arm64", "windows/amd64", "linux/amd64", "linux/arm64"],
+      "requires": {
+        "mynet-agent": { "interface": "localapi", "range": ">=1.0.0,<2.0.0" }
+      },
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "D"
+    },
+    "mynet-updater": {
+      "observed_beta": "1.1.3",
+      "proposed_version": "1.1.4",
+      "channel": "beta",
+      "index_sequence_observed": 21,
+      "index_sequence_proposed_min": 22,
+      "index_expires_at": "2027-01-10T05:48:42Z",
+      "index_sha256": "2ccc06127e1949582697325a5e343f8775c056920305650c541a46cbd94bccfd",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "B",
+      "notes": "Standalone self-upgrade before GNB/Agent migration. Keeps UpdaterVersionV2=1.1.4 and min_updater_version=1.0.0 so legacy updaters can upgrade directly to 1.1.4."
+    },
+    "gnb": {
+      "observed_beta": "1.6.9.1",
+      "proposed_version": "1.6.9.2",
+      "channel": "beta",
+      "index_sequence_observed": 21,
+      "index_sequence_proposed_min": 22,
+      "index_expires_at": "2027-01-10T05:48:42Z",
+      "index_sha256": "6b994e22c5ed99a95f1012ae57d9d2d97987e6a9395d4ad1eb6938142c229517",
+      "export_commit": "f5cbfff33a618a14ab3da7ab270768a4a808858f",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "provides": {
+        "gnb_proto": "1.6.0",
+        "features": ["p2_proxy"]
+      },
+      "min_updater_version": "1.0.0",
+      "legacy_misnamed_1_6_10_allowlist_count": 11,
+      "action": "rebuild",
+      "upgrade_stage": "C"
+    },
+    "utc-client": {
+      "observed_beta": "1.3.0-rc.16.22",
+      "proposed_version": "1.3.0-rc.17",
+      "source_version": "1.3.0",
+      "channel": "beta",
+      "index_sequence_observed": 21,
+      "index_sequence_proposed_min": 22,
+      "index_expires_at": "2027-01-10T05:48:42Z",
+      "index_sha256": "df46756109088fb5630ab49c605bf52c3ebfea1589f7b76671a4ef44c37aeacc",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "provides": {
+        "utc_proto": "2.0.0"
+      },
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "C"
+    },
+    "luci-app-mynet": {
+      "observed_beta": "2.2.0",
+      "proposed_version": "2.2.1",
+      "channel": "beta",
+      "index_sequence_observed": 2,
+      "index_sequence_proposed_min": 3,
+      "index_expires_at": "2027-01-17T12:00:00Z",
+      "index_sha256": "180ba1d0db23698cd74c9d995a0d43ff2492d3d46c5613b437bf91b396edfd37",
+      "targets": ["openwrt/any"],
+      "requires": {
+        "mynet-agent": { "interface": "localapi", "range": ">=1.0.0,<2.0.0" }
+      },
+      "min_updater_version": "1.0.0",
+      "action": "rebuild",
+      "upgrade_stage": "D"
+    },
+    "openwrt-native": {
+      "agent_base_version": "0.5.0",
+      "luci_version": "2.2.1",
+      "meta_version": "2.2.1",
+      "gnb_version": "1.6.9.2",
+      "pkg_release_proposed": 261224140,
+      "targets": [
+        "23.05/x86_64/ipk",
+        "23.05/aarch64_generic/ipk",
+        "24.10/x86_64/ipk",
+        "24.10/aarch64_generic/ipk",
+        "25.12/x86_64/apk",
+        "25.12/aarch64_generic/apk"
+      ],
+      "action": "rebuild",
+      "upgrade_stage": "E",
+      "notes": "Native packages remain separate from managed v2 upgrades to avoid version rollback."
+    },
+    "android": {
+      "source_default_version": "1.6.9 (2)",
+      "historical_candidate": "1.6.10-rc.17 (10610)",
+      "proposed_version": "1.6.10-rc.17",
+      "proposed_version_code_min": 10611,
+      "version_code_status": "pending-store-and-device-verification",
+      "package_name": "club.mynet.gnb",
+      "abi": "arm64-v8a",
+      "action": "rebuild",
+      "upgrade_stage": "E"
+    },
+    "ios": {
+      "source_default_version": "0.1.0 (1)",
+      "historical_candidate": "0.1.0 (2)",
+      "proposed_version": "0.1.0",
+      "proposed_build_number": 3,
+      "build_number_status": "pending-store-and-device-verification",
+      "app_bundle_id": "club.mynet.gnb",
+      "tunnel_bundle_id": "club.mynet.gnb.tunnel",
+      "app_group": "group.club.mynet.ios",
+      "action": "rebuild",
+      "upgrade_stage": "E",
+      "notes": "Uses vendored third_party/opengnb inside mynet_ios; do not conflate version with desktop/Android GNB."
+    }
+  },
+  "upgrade_order": [
+    "Stage A: Verify API (270958f) and CTL (8c23899) compatibility, record identity dirs, service paths, previous generations, and backup plans.",
+    "Stage B: Standalone bootstrap upgrade of legacy mynet-updater to 1.1.4 (especially on the 11 allowlisted misnamed GNB 1.6.10 build IDs).",
+    "Stage C: After Updater 1.1.4 takes over, stage/verify/commit compatible GNB 1.6.9.2, UTC Client 1.3.0-rc.17, and Agent 0.5.0-rc.17 (LocalAPI 1.4.0).",
+    "Stage D: After LocalAPI 1.4.0 is active, upgrade managed GUI 0.5.0-rc.17 (or joint atomic Agent+GUI), LuCI 2.2.1, Desktop 0.5.0-rc.17, and Tray 0.5.0-rc.17.",
+    "Stage E: Upgrade Android, iOS, and OpenWrt native packages via their respective signed native channels.",
+    "Stage F: Post-upgrade health/identity/connectivity checks and rollback readiness."
+  ],
+  "blockers": [
+    "Go unit tests for the new LocalAPI 1.4.0 planner case have not been executed in this preparation-only phase (compilation prohibited).",
+    "Android highest store/device versionCode cannot be verified offline; confirm >= highest + 1 before signing (must exceed 10610).",
+    "iOS highest TestFlight/device build number cannot be verified offline; confirm >= highest + 1 before signing (tentatively 3).",
+    "OpenWrt SDKs (23.05, 24.10, 25.12 x x86_64/aarch64_generic) and cross-compilers must be confirmed on build host 192.168.100.20 (local Mac lacks SDKs/cross-compilers).",
+    "Legacy Updater first-time self-upgrade to 1.1.4 still requires live-host verification before rolling out to misnamed GNB 1.6.10 targets.",
+    "API/CTL live deployment compatibility must be verified read-only before Stage D/E rollout.",
+    "Beta signed indices must be re-fetched and re-verified right before actual publication (earliest expiry 2027-01-10T05:48:42Z).",
+    "mynet_desktop p6.8-version-prep (c03aed2) is on a separate branch to protect uncommitted mynet_xfer work on main; build must check out c03aed2 explicitly."
+  ]
+}
