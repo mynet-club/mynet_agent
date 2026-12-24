@@ -187,7 +187,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 	case "mynet-agent":
 		programs = []string{"mynet", "mynetd"}
 		spec.Install.Restart = []string{"mynetd"}
-		spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.3.0"}
+		spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.4.0"}
 		spec.Provides["nodeface"] = upgrade.ProvidedInterfaceV2{Version: "1.0.0"}
 		require("gnb", "gnb_proto", ">=1.6.0,<2.0.0", "p2_proxy")
 		require("utc-client", "utc_proto", ">=2.0.0,<3.0.0")
@@ -222,7 +222,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 		spec.Provides["utc_proto"] = upgrade.ProvidedInterfaceV2{Version: "2.0.0"}
 	case "mynet-gui":
 		spec.Target = upgrade.PackageTargetV2{OS: "any", Arch: "all", PlatformIndependent: true}
-		require("mynet-agent", "localapi", ">=1.0.0,<2.0.0")
+		require("mynet-agent", "localapi", ">=1.4.0,<2.0.0")
 		return requireRegular(filepath.Join(payload, "gui", "index.html"))
 	case "mynet-desktop", "mynet-tray", "luci-app-mynet":
 		require("mynet-agent", "localapi", ">=1.0.0,<2.0.0")

@@ -234,3 +234,91 @@ func TestRC15ToRC16VersionContinuityAndLuciSemVer(t *testing.T) {
 		t.Fatalf("unchanged darwin/arm64 gnb 1.6.9 must not produce changes, got %+v", macPlan.Changes)
 	}
 }
+
+func TestP68LocalAPI140CompatibilityAndJointUpgrade(t *testing.T) {
+	target := PackageTargetV2{OS: "linux", Arch: "amd64", Libc: "glibc"}
+	guiTarget := PackageTargetV2{OS: "any", Arch: "all", PlatformIndependent: true}
+	agentReq := map[string]map[string]any{
+		"gnb":        {"gnb_proto": map[string]any{"range": ">=1.6.0,<2.0.0", "features": []any{"p2_proxy"}}},
+		"utc-client": {"optional": true, "utc_proto": map[string]any{"range": ">=2.0.0,<3.0.0"}},
+	}
+	oldGuiReq := map[string]map[string]any{
+		"mynet-agent": {"localapi": map[string]any{"range": ">=1.0.0,<2.0.0"}},
+	}
+	newGuiReq := map[string]map[string]any{
+		"mynet-agent": {"localapi": map[string]any{"range": ">=1.4.0,<2.0.0"}},
+	}
+	baseGNB := PackageManifestV2{Package: "gnb", Version: "1.6.9.2", Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.6.0", Features: []string{"p2_proxy"}}}}
+	baseUTC := PackageManifestV2{Package: "utc-client", Version: "1.3.0-rc.17", Provides: map[string]ProvidedInterfaceV2{"utc_proto": {Version: "2.0.0"}}}
+	newAgentCand := CandidateV2{
+		Version: "0.5.0-rc.17", BuildID: "agent-rc17", Target: target, Channel: "beta",
+		Install:  InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{"mynetd"}},
+		Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.4.0"}},
+		Requires: agentReq,
+	}
+	newGUICand := CandidateV2{
+		Version: "0.5.0-rc.17", BuildID: "gui-rc17", Target: guiTarget, Channel: "beta",
+		Install:  InstallDirectiveV2{MinUpdaterVersion: "1.0.0"},
+		Requires: newGuiReq,
+	}
+
+	// 1. Old GUI (>=1.0.0,<2.0.0) stays compatible with new Agent (localapi 1.4.0).
+	if err := ValidateSetV2(map[string]PackageManifestV2{
+		"mynet-agent": projectedManifest("mynet-agent", newAgentCand),
+		"mynet-gui":   {Package: "mynet-gui", Version: "0.5.0-rc.16.25", Requires: oldGuiReq},
+		"gnb":         baseGNB,
+		"utc-client":  baseUTC,
+	}); err != nil {
+		t.Fatalf("old GUI must remain compatible with localapi 1.4.0 agent: %v", err)
+	}
+
+	// 2. New GUI (>=1.4.0,<2.0.0) must NOT be planned alone onto old Agent (localapi 1.3.0).
+	oldInstalled := map[string]InstalledPackageV2{
+		"mynet-agent": {Version: "0.5.0-rc.16.24", Manifest: &PackageManifestV2{Package: "mynet-agent", Version: "0.5.0-rc.16.24", Provides: map[string]ProvidedInterfaceV2{"localapi": {Version: "1.3.0"}}, Requires: agentReq}},
+		"mynet-gui":   {Version: "0.5.0-rc.16.25", Manifest: &PackageManifestV2{Package: "mynet-gui", Version: "0.5.0-rc.16.25", Requires: oldGuiReq}},
+		"gnb":         {Version: baseGNB.Version, Manifest: &baseGNB},
+		"utc-client":  {Version: baseUTC.Version, Manifest: &baseUTC},
+	}
+	guiOnly := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Package: "mynet-gui", Channel: "beta"},
+		Installed:      oldInstalled,
+		Target:         target,
+		UpdaterVersion: UpdaterVersionV2,
+		IndexAvailable: true,
+		Candidates:     map[string][]CandidateV2{"mynet-gui": {newGUICand}},
+	})
+	if guiOnly.Strategy != "blocked" || len(guiOnly.Changes) != 0 {
+		t.Fatalf("new GUI must be blocked without localapi 1.4.0 agent, got %+v", guiOnly)
+	}
+
+	// 3. Joint upgrade selects compatible new Agent + new GUI in one transaction.
+	joint := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Package: "mynet-gui", Channel: "beta"},
+		Installed:      oldInstalled,
+		Target:         target,
+		UpdaterVersion: UpdaterVersionV2,
+		IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{
+			"mynet-agent": {newAgentCand},
+			"mynet-gui":   {newGUICand},
+		},
+	})
+	if joint.Strategy != "components" || len(joint.Changes) != 2 {
+		t.Fatalf("expected joint Agent+GUI upgrade (2 changes), got %+v", joint)
+	}
+
+	// 4. Upgrading Agent independently succeeds before GUI (Agent-first fallback).
+	agentFirst := PlanUpgradeV2(PlanInputV2{
+		Request:        PlanRequestV2{Package: "mynet-agent", Channel: "beta"},
+		Installed:      oldInstalled,
+		Target:         target,
+		UpdaterVersion: UpdaterVersionV2,
+		IndexAvailable: true,
+		Candidates: map[string][]CandidateV2{
+			"mynet-agent": {newAgentCand},
+		},
+	})
+	if agentFirst.Strategy != "components" || len(agentFirst.Changes) != 1 || agentFirst.Changes[0].Package != "mynet-agent" {
+		t.Fatalf("expected Agent-first upgrade (1 change), got %+v", agentFirst)
+	}
+}
