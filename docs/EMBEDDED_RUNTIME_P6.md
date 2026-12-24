@@ -253,3 +253,24 @@ localapi.Server 提供通用的 ServeListener、ListenerFile 和 Drain，复用�
 - /private/tmp/p68.gddctd5j/INDEX.md 记录连接与失败补偿 8 项，/private/tmp/p68.5myrz8s1/INDEX.md 记录目标状态 1 项和最终 GUI 8 项。
 - /private/tmp/p68.su3_ivn4/INDEX.md 记录中继与换钥 7 项，含改动后增加时钟拒绝断言的同名投影用例。/private/tmp/p68.51bs5phn/INDEX.md 记录登录、身份及移动桥 7 项和 LuCI 1 项。
 - /private/tmp/p68.v6rbuiev/INDEX.md 记录 B2 门禁修正后 4 项。旧目录迁移归宿主启动，状态与会话共用只读 readMode。
+
+## P6.9 最终源码复核
+
+按本地变更、上轮审验记录及真实调用链重建以下 12 项。仓内未找到独立编号原表，编号只用于本次追踪。各项已在冻结源码定位，运行验收另计。行号以 P69_SOURCE_LOCK.json 为准，默认相对 mynet_agent。
+
+| 项 | 落实结果 | 主要证据 |
+|---|---|---|
+| 01 | CLI、LocalAPI 共用会话刷新，串行轮转，落盘前重新比对，退出或换账号即拒绝 | shared/creds/session.go:146，shared/creds/credential.go，mynetd/localapi/mcp_lifecycle.go |
+| 02 | 名称缓存与重试间隔按目录、账号、租户隔离，拒收迟到结果 | mynetd/nodes/cloud.go:187、215 |
+| 03 | daemon 和 embedded 共用节点 401 计数和身份重载条件 | cmd/mynetd/backclient.go:147，mynetd/embedded/node_client.go:108 |
+| 04 | 同节点换钥重建会话，保留旧签名条件请求的重试限制，写请求不跨签名重放 | mynetd/embedded/runtime.go:257，cmd/mynetd/backclient.go:156，mynetd/nodehttp/auth_recovery.go:43 |
+| 05 | 配置投影记录失败和恢复，状态区分配置与网关错误 | mynetd/bundle/projection.go:24，mynetd/nodes/status.go:31，mynetd/embedded/runtime.go:365 |
+| 06 | 绑定、分离机器、导入旧密钥、接入由 Agent 顺序执行，私钥经 stdin | mynetd/localapi/wizard.go:136，mynetd/localapi/wizard_machine.go，mynetd/nodes/connect.go:396 |
+| 07 | 自动创建并接入，已有节点返回选择，创建结果须确认目标 | mynetd/localapi/wizard.go:139，mynetd/localapi/wizard_machine.go |
+| 08 | 激活与接入共用切换补偿，校验原身份、运行意图和路由恢复结果；旧焦点接口仅作 UI 选择 | mynetd/localapi/config_api.go:321，mynetd/nodes/connect.go:258、396，mynetd/localapi/server.go |
+| 09 | 向导、节点页与极简页使用明确目标，确认 started，向导超时按目标查状态 | mynet_gui/src/services/local/deviceBinding.ts:52、62、75 及 src/pages/local/LocalOnboardingPage.vue |
+| 10 | 两端共用网关初始化、CLI、代理投影和出口读取，宿主保留目录、VPN 和生命周期 | mynetd/embedded/mobile_bridge.go:28、78，mynet/plugin_proxy.go:402，shared/proxysync/sync.go:90，两端 agent_bridge/daemon.go |
+| 11 | Android 编译支持与运行状态分离，保留 JNI 原状态码 | mynet_android/gnb_android/app/src/main/cpp/gnb_android_jni.c:669，java/club/mynet/gnb/MainActivity.kt:913 |
+| 12 | LocalAPI 1.5.0 约束新 GUI，Updater 优先独立规划且校验已安装集合 | cmd/mynet-pack/main.go:190、225，mynet/upgrade/planner_v2.go:336 |
+
+边界保持为 API 裁决业务资格，Agent 编排与管理状态，执行器应用配置，宿主提供原生能力与交互。移动端服务管理、iOS 独立 GNB 源与 OpenWrt 原生包机制继续保留。兼容接口随旧客户端退出再清理。源码复核没有发现新的架构阻塞。最终代理去重和版本更新晚于上轮测试，仍需按 P69_UPDATE_READY.md 核验。移动端签名覆盖、实机回滚、历史验收均未据此宣告通过。

@@ -1,0 +1,193 @@
+{
+  "baseline": "P6.9",
+  "channel": "beta",
+  "status": "proposal-offline-no-artifacts",
+  "source_lock": "docs/P69_SOURCE_LOCK.json",
+  "source_lock_sha256": "6e3c0fa050cd6beddf20caf3461c9e80ead87dee21a49ece256b168124248ac5",
+  "components": {
+    "mynet-agent": {
+      "proposed_version": "0.5.0-rc.18",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "action": "candidate",
+      "provides": {
+        "localapi": "1.5.0",
+        "nodeface": "1.0.0"
+      },
+      "requires": {
+        "gnb": {
+          "interface": "gnb_proto",
+          "range": ">=1.6.0,<2.0.0",
+          "features": [
+            "p2_proxy"
+          ]
+        },
+        "utc-client": {
+          "interface": "utc_proto",
+          "range": ">=2.0.0,<3.0.0",
+          "optional": true
+        }
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "mynet-gui": {
+      "proposed_version": "0.5.0-rc.18",
+      "targets": [
+        "any/all"
+      ],
+      "action": "candidate",
+      "requires": {
+        "mynet-agent": {
+          "interface": "localapi",
+          "range": ">=1.5.0,<2.0.0"
+        }
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "mynet-desktop": {
+      "proposed_version": "0.5.0-rc.18",
+      "targets": [
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "action": "candidate",
+      "requires": {
+        "mynet-agent": {
+          "interface": "localapi",
+          "range": ">=1.0.0,<2.0.0"
+        }
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "mynet-tray": {
+      "proposed_version": "0.5.0-rc.18",
+      "targets": [
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "action": "candidate",
+      "requires": {
+        "mynet-agent": {
+          "interface": "localapi",
+          "range": ">=1.0.0,<2.0.0"
+        }
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "mynet-updater": {
+      "proposed_version": "1.1.5",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "action": "candidate",
+      "min_updater_version": "1.0.0"
+    },
+    "gnb": {
+      "proposed_version": "1.6.9.2",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "action": "verify-existing-or-block",
+      "provides": {
+        "gnb_proto": "1.6.0",
+        "features": [
+          "p2_proxy"
+        ]
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "utc-client": {
+      "proposed_version": "1.3.0-rc.17",
+      "targets": [
+        "linux/amd64",
+        "linux/arm64",
+        "darwin/amd64",
+        "darwin/arm64",
+        "windows/amd64",
+        "openwrt/amd64",
+        "openwrt/arm64"
+      ],
+      "action": "verify-existing-or-block",
+      "provides": {
+        "utc_proto": "2.0.0"
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "luci-app-mynet": {
+      "proposed_version": "2.2.2",
+      "targets": [
+        "openwrt/any"
+      ],
+      "action": "candidate",
+      "requires": {
+        "mynet-agent": {
+          "interface": "localapi",
+          "range": ">=1.0.0,<2.0.0"
+        }
+      },
+      "min_updater_version": "1.0.0"
+    },
+    "openwrt-native": {
+      "agent": "0.5.0",
+      "luci": "2.2.2",
+      "meta": "2.2.2",
+      "gnb": "1.6.9.2",
+      "pkg_release_min": 261224141,
+      "targets": [
+        "23.05/x86_64/ipk",
+        "23.05/aarch64_generic/ipk",
+        "24.10/x86_64/ipk",
+        "24.10/aarch64_generic/ipk",
+        "25.12/x86_64/apk",
+        "25.12/aarch64_generic/apk"
+      ]
+    },
+    "android": {
+      "versionName": "1.6.10-rc.18",
+      "versionCode_min": 10612,
+      "abi": "arm64-v8a"
+    },
+    "ios": {
+      "short_version": "0.1.0",
+      "app_build": 4,
+      "tunnel_build": 4
+    }
+  },
+  "order": [
+    "reverify signed beta indexes and native version ceilings",
+    "standalone updater and restart",
+    "validate GNB and UTC prerequisites",
+    "Agent then GUI or atomic pair",
+    "desktop and tray, LuCI",
+    "independent native channels"
+  ],
+  "constraints": [
+    "Require a higher signed sequence per changed index. Never replace a published version or downgrade an installed component.",
+    "Re-lock changed source or metadata before building. Do not ship Xfer, API or CTL."
+  ]
+}

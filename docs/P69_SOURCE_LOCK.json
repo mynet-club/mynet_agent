@@ -1,0 +1,50 @@
+{
+  "baseline": "P6.9",
+  "status": "source-only",
+  "channel": "beta",
+  "commits": {
+    "mynet_agent": "d90a40ae459f20f7f670920590fd06c061a1a523",
+    "mynet_android": "9324388b45e0c24b3fc9d913c87a2c9ad9b6524b",
+    "mynet_ios": "915de1bbe5f504ff72ab674c8526113fc21b254e",
+    "mynet_desktop": "7a5e9624d550c0eca2b1d026445b1318d6526a05",
+    "mynet_openwrt": "e6cccf5c742b7a5460c2dce3d68e418bee4f90f4",
+    "mynet_gui": "da81501f717a0ff30e863275c910a045240f4524",
+    "mynet_gnb": "90acd7a38d9adfb7bbb08f91e3ab8877aa74a05e",
+    "mynet_utc": "a9d1be42385159b4ca3988a07576b555e690a81b",
+    "mynet_api": "270958f544d889948d98426251fa934fb658ae62",
+    "mynet_ctl": "8c23899c05cdc7181735d68b68ee9f8ca8cfb75f"
+  },
+  "trees": {
+    "mynet_agent": "889e7a06c19298b9cecd792b747bf47ff3c79b37",
+    "mynet_android": "e790e8112ee7f9e9e3b0e72d436984d666ae9f0e",
+    "mynet_ios": "5486fa61ed15e124ba4ec916a37a15aaf020bb5f",
+    "mynet_desktop": "dc8eaded804d924e14d60f5733d113da36d1016c",
+    "mynet_openwrt": "fd65ea0a566dc18e30235ac5d927fec364fac4fa",
+    "mynet_gui": "486320f2ea3c42d453eef6b7c0a805ee85705cd4",
+    "mynet_gnb": "f6a5c900c6d05c0f723dd4f7a0f1dd59b82e4e1c",
+    "mynet_utc": "d3961190e09fcfacac8ec92949f34bf0840ca0dc",
+    "mynet_api": "7cf0262b17d549c96821281c5af6643f12a477bc",
+    "mynet_ctl": "400b293df320267c34b062636974899194d19236"
+  },
+  "gnb_export": {
+    "repo_commit": "90acd7a38d9adfb7bbb08f91e3ab8877aa74a05e",
+    "release_source_commit": "f5cbfff33a618a14ab3da7ab270768a4a808858f",
+    "version": "1.6.9.2",
+    "scope": "Desktop, Android and OpenWrt. iOS uses its own third_party/opengnb."
+  },
+  "desktop_branch": "p6.9-version-prep",
+  "exclude": [
+    "mynet_xfer",
+    "all uncommitted changes",
+    "previous build directories"
+  ],
+  "reference_only": [
+    "mynet_api",
+    "mynet_ctl"
+  ],
+  "requirements": [
+    "Use clean detached checkouts only. The Agent source commit precedes the docs-only lock commit.",
+    "All GUI assets must come from the same locked GUI tree. Require LocalAPI >=1.5.0,<2.0.0.",
+    "No build, signature, channel state or deployment is attested."
+  ]
+}
