@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynet/utc/provision"
 	"github.com/mynet-club/mynet_agent/mynetd"
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
 	"github.com/mynet-club/mynet_agent/mynetd/localapi"
@@ -223,6 +224,14 @@ func runAgent(ctx context.Context) {
 	egressCache := &egressIPCache{}
 	// 本机 UTC 加速开关与配对状态（B2：由组合根注入，localapi 不 import mynet）。
 	utcMgr := newUTCManager(ctx)
+	api.UTCAction = func(ctx context.Context, a provision.Action) (provision.Outcome, error) {
+		pinned := utils.PinMode()
+		mode, err := (&config.Store{}).LoadMode()
+		if err != nil || !pinned() {
+			return provision.Outcome{}, provision.ErrAccount
+		}
+		return utcMgr.runAction(ctx, api, a, mode, pinned)
+	}
 	api.UTCStatus = utcMgr.Status
 	api.UTCSetEnabled = utcMgr.SetEnabled
 	api.UTCSync = utcMgr.Sync

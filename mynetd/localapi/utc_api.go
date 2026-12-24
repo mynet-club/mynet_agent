@@ -83,6 +83,7 @@ type UTCEnrollMaterial = enrollment.UTCEnrollMaterial
 type UTCEnrollInstallRequest = enrollment.UTCEnrollInstallRequest
 
 func (s *Server) registerUTCRoutes() {
+	s.mux.HandleFunc("/api/v1/utc/actions", s.handleUTCActions)
 	s.mux.HandleFunc("/api/v1/utc/status", getOnly(s.handleUTCStatus))
 	s.mux.HandleFunc("/api/v1/utc/pairs", getOnly(s.handleUTCPairs))
 	s.mux.HandleFunc("/api/v1/utc/pairs/", s.handleUTCPairIntent)

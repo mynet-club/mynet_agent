@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynet/utc/provision"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 )
@@ -92,6 +93,7 @@ type Server struct {
 	// OnResult E-4：执行结果回调（经 WS 上报）
 	OnResult func(id string, ok bool, message, source string)
 	// UTCStatus / UTCSetEnabled 本机 UTC 加速开关与配对状态（组合根注入，localapi 不 import mynet —— B2）
+	UTCAction        func(context.Context, provision.Action) (provision.Outcome, error)
 	UTCStatus        func() UTCLocalStatus
 	UTCSetEnabled    func(enabled bool) (UTCLocalStatus, error)
 	UTCSync          func(req UTCSyncRequest) (UTCLocalStatus, error)

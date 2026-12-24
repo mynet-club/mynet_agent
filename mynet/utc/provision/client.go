@@ -67,7 +67,18 @@ func (m Client) current() bool {
 	return (m.Context == nil || m.Context.Err() == nil) && m.Current != nil && m.Current()
 }
 
-func (m Client) request(method, path string, body, out any) error {
+type responseError struct {
+	status int
+	cause  error
+}
+
+func (e *responseError) Error() string { return e.cause.Error() }
+func (e *responseError) Unwrap() error { return e.cause }
+func (e *responseError) rejected() bool {
+	return e.status == 400 || e.status == 403 || e.status == 409 || e.status == 422
+}
+
+func (m Client) request(method, path string, body, out any) (result error) {
 	if m.Context != nil && m.Context.Err() != nil {
 		return m.Context.Err()
 	}
@@ -87,6 +98,9 @@ func (m Client) request(method, path string, body, out any) error {
 		ErrorCode string          `json:"error_code"`
 	}
 	if json.Unmarshal(raw, &env) != nil || err != nil || code < 200 || code >= 300 || !env.Success {
+		if code == 400 || code == 403 || code == 409 || code == 422 {
+			defer func() { result = &responseError{code, result} }()
+		}
 		if code == 401 {
 			return ErrAccount
 		}
@@ -185,13 +199,19 @@ func (m Client) Open(host Identity, peer string) (Topology, error) {
 	if e = m.enroll(host); e != nil {
 		return Topology{}, e
 	}
-	if e = m.SetEnabled(true); e != nil {
-		return Topology{}, e
-	}
-	if e = m.pair(peer); e != nil {
+	if e = m.enableAndPair(peer); e != nil {
 		return Topology{}, e
 	}
 	return m.Config()
+}
+
+// The API requires both endpoints to be effective. Only the local switch
+// belongs to this session. A rejected pairing must not change the peer.
+func (m Client) enableAndPair(peer string) error {
+	if err := m.SetEnabled(true); err != nil {
+		return err
+	}
+	return m.pair(peer)
 }
 
 func (m Client) Config() (Topology, error) {

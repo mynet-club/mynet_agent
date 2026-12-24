@@ -338,6 +338,10 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && cred != nil && cred.Token != "" && cred.RefreshToken != "" && !strings.Contains(backPath, "/auth/refresh-token") {
 		if refreshed, ok := s.refreshLocalCredential(ctx, cred.Token); ok && refreshed != nil && refreshed.Token != "" {
+			// Never replay an authenticated request under a replacement account.
+			if refreshed.UserID != cred.UserID || refreshed.TenantID != cred.TenantID {
+				return raw, resp.StatusCode, nil
+			}
 			var retryReader io.Reader
 			if bodyBytes != nil {
 				retryReader = bytes.NewReader(bodyBytes)

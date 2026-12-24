@@ -44,3 +44,21 @@ P6.5 三项验收尾项继续以 [冻结回归](EMBEDDED_RUNTIME_P6.md) 为准�
 - 以 Agent df784d3、Android 2d3c7f5 加本轮源码差异为输入。/private/tmp/p65-boundary-final.8nBurS 的 index.txt 和分包原始日志记录了 5 组定向 race，89 个顶层用例通过。TestUTCBridgeLaravel 缺 MYNET_UTC_BRIDGE_API 与 MYNET_UTCD_CHECK_BINARY，跳过。/private/tmp/p65-guard.jkvYyV 记录 make guard。
 - 首轮 /private/tmp/p65-boundary.O2m555 及复测 /private/tmp/p65-boundary-rerun.B8KYkY 保留失败。曾把设置事务的文件代次检查带入长期 worker，导致同身份续期误停；修复后 TestEmbeddedRuntimeScope 与设置 A→B→A 测试均通过。独立 DNS 恢复用例在未改动基线 /private/tmp/p65-baseline.GuRWLR/baseline-two.log 同样失败，未修改 DNS，不声称全仓通过。
 - /private/tmp/p65-gui-rerun.bicRHb 记录两套 GUI 测试 24/24。/private/tmp/p65-android-build-src.Or2jjv 记录 Android arm64 c-shared 构建与 MynetUTCPrepareV2、MynetUTCSettings、MynetUTCTickV2、MynetUTCStopV2 四个导出符号。本轮没有安装到设备，也没有执行真实云端授权或撤销。
+
+## P6.6 显式 UTC 操作
+
+本节取代上文 P6.5 对桌面 GUI 配对编排的现状说明。专家模式和简洁模式的首次开通、配对、撤销与配置同步都通过本机 POST /api/v1/utc/actions。GUI 只提交用户选择，刷新本地状态，不再经页面转送证书、根引用、云端版本或拓扑。未升级的 Agent 需要先升级，不回退执行多步云写。已配置时的本地启停仍支持原本机接口。云端的租户管理、用量查询、手工 transport 登记不属于本机自助开通。
+
+| operation | 输入（规范十进制字符串） | 公共 Agent 的行为 |
+|---|---|---|
+| enroll | node_id | 复用已就绪引用，或生成 CSR、验证云端签发材料并本地安装 |
+| pair | node_id、peer_id | 保留本地意图，按需注册，开启本机加速，申请配对并检查 provisioned，然后读取并应用拓扑。对端必须自行启用 |
+| revoke | node_id、peer_id | 记录断开意图，从已批准清单核对两端、记录 ID 和版本。撤销成功后重新读取拓扑。仅确认无剩余对端时停止本机服务 |
+| sync | node_id | 按需注册，读取服务端配置，保留旧 UDP 映射并尊重本地关闭意图 |
+| enable | node_id | 已配置时直接开启本机服务，否则先走 sync 再启用 |
+
+云端受理与本地落地分别由 cloud 和 applied 表示。未命中撤销记录返回 not_found，不撤销、不声称成功、不停服务。云端已确认但本地失败时返回 UTC_PROJECTION_PENDING，刷新状态后重试同步。实际租约和承载仍从运行时读取。请求使用本机 HTTP 鉴权中间件与配置互斥，写操作客户端限定在当前在线节点和已登录租户，后台通知客户端仍只有两条只读路径。禁止从前端接收任意 URL、凭据或配置材料。
+
+公共 provision.Client 复用 Android 的注册和本机启用、配对调用顺序。桌面通过 utcActionHost 适配多对端配置与进程，Android 仍保留单对端宿主投影。保留旧本地离线意图、同步和注册接口供已安装客户端使用。未改变 iOS 数据面、OpenWrt 控制界面或节点历史记录归属。P6.5 三项尾项仍独立跟踪。
+
+P6.6 隔离回归证据在 /private/tmp/p66utc.L4ia0a。go-cmd-mynetd-final.log 和 go-provision-localapi.log 共 332 个顶层 PASS，跨仓桥接用例默认跳过。GUI 全套 479 项通过，类型检查与独立构建通过。API 内存库 18 项中 17 项通过、1 项对应同一跨仓联调入口。没有线上开通、授权或性能测试。测试阶段每配对额度仅由 API 配置，详见 mynet_api/app/Modules/Utc/PAIR_DEFAULTS.md。
