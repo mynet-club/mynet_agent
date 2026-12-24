@@ -227,7 +227,19 @@ func RenderV3ControlConfig(refs Refs, edgeCandidates, pins []string, peers []Pee
 	seenTID := make(map[uint64]bool, len(sortedPeers))
 	seenPort := make(map[int]bool, len(sortedPeers))
 
-	for i, peer := range sortedPeers {
+	// Keep existing exports stable when a newly paired peer sorts before them.
+	reserved := make(map[int]bool, len(sortedPeers))
+	for _, peer := range sortedPeers {
+		if bind := strings.TrimSpace(peer.UDPBind); bind != "" {
+			port, err := validateEndpoint(bind)
+			if err != nil {
+				return "", fmt.Errorf("peer %s udp_bind %w", peer.Name, err)
+			}
+			reserved[port] = true
+		}
+	}
+	nextPort := defaultUDPBindBase
+	for _, peer := range sortedPeers {
 		name := strings.TrimSpace(peer.Name)
 		if !peerNamePattern.MatchString(name) {
 			return "", fmt.Errorf("非法 peer 名称: %q", peer.Name)
@@ -246,7 +258,11 @@ func RenderV3ControlConfig(refs Refs, edgeCandidates, pins []string, peers []Pee
 
 		bind := strings.TrimSpace(peer.UDPBind)
 		if bind == "" {
-			bind = fmt.Sprintf("127.0.0.1:%d", defaultUDPBindBase+i)
+			for reserved[nextPort] {
+				nextPort++
+			}
+			bind = fmt.Sprintf("127.0.0.1:%d", nextPort)
+			nextPort++
 		}
 		target := strings.TrimSpace(peer.UDPTarget)
 		if target == "" {

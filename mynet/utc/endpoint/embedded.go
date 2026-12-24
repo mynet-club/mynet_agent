@@ -5,7 +5,7 @@ package endpoint
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
+
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,8 +35,6 @@ type EmbeddedSync struct {
 	Stage          int // host diagnostic, read only by serialized lifecycle owner
 	configSum      [32]byte
 }
-
-var ErrEmbeddedUnavailable = errors.New("embedded UTC projection unavailable")
 
 // EmbeddedStateDir keeps the AF_UNIX path below 108 bytes even with a
 // 20-digit pair ID. Bind state to both tenant and canonical node directory.

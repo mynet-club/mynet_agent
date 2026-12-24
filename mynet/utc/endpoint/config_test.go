@@ -197,3 +197,16 @@ func TestRenderV3ConfigPeerCapacity(t *testing.T) {
 		t.Fatal("expected 33 peers to be rejected")
 	}
 }
+
+func TestRenderPreservesExistingBindings(t *testing.T) {
+	refs := Refs{IdentityRef: "/a", TrustRef: "/b", MaterialRef: "/c", StateDir: "/d"}
+	peers := []PeerSummary{{Name: "new", TransportID: 101}, {Name: "old", TransportID: 102, UDPBind: "127.0.0.1:19100"}}
+	body, err := RenderV3Config(refs, []string{"ctrl:443"}, peers)
+	if err != nil || !strings.Contains(body, "peer.new.udp_bind=127.0.0.1:19101") || !strings.Contains(body, "peer.old.udp_bind=127.0.0.1:19100") {
+		t.Fatal("conflicting bind", err)
+	}
+	peers[0].UDPBind = peers[1].UDPBind
+	if _, err := RenderV3Config(refs, []string{"ctrl:443"}, peers); err == nil {
+		t.Fatal("explicit conflict ignored")
+	}
+}

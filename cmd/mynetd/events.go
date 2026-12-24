@@ -61,7 +61,8 @@ type eventDispatcher struct {
 	// syncBundle 由 setBundleSyncer 注入（未装配时为 nil）。
 	// bundle_changed 必须**先拉后刷**：refresh-config 读的是 var/bundle.json，
 	// 不先拉就只能读到上一版、或者根本没有那个文件（V1-10① 的断点）。
-	syncBundle func(ctx context.Context) (string, error)
+	syncBundle      func(ctx context.Context) (string, error)
+	syncApprovedUTC func()
 
 	// tryConfigExclusive 与 HTTP 写面（connect / config 写）共用同一把互斥：
 	// 拿到锁则 fn 独占执行，拿不到返回 false（用户写进行中，事件侧让路）。
@@ -169,6 +170,9 @@ func (d *eventDispatcher) pullBundle(name string) (string, bool) {
 //   - 拉取失败        → 只记日志，下次重连再试
 func (d *eventDispatcher) catchUpBundle() {
 	status, ok := d.pullBundle("ws 连接建立")
+	if ok && d.syncApprovedUTC != nil {
+		d.syncApprovedUTC()
+	}
 	if !ok || status != bundleStatusUpdated {
 		return
 	}
@@ -199,6 +203,9 @@ func (d *eventDispatcher) Handle(name string, data map[string]string) {
 				return
 			}
 			d.runBundleLifecycle()
+			if d.syncApprovedUTC != nil {
+				d.syncApprovedUTC()
+			}
 			return
 		}
 		res := commands.Run(d.exec, commands.Request{Op: op}, d.nodeID)

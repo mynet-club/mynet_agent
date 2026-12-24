@@ -1,0 +1,214 @@
+// Package provision orchestrates UTC through an authenticated Agent relay.
+// Hosts own storage and process lifetime. Only the server grants a policy.
+package provision
+
+import (
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/mynet-club/mynet_agent/mynet/utc/enrollment"
+)
+
+type Client struct {
+	Node    string
+	Current func() bool
+	Call    func(method, path string, body any) ([]byte, int, error)
+}
+
+type Topology struct {
+	Transport string   `json:"transport_id"`
+	Node      string   `json:"node_id"`
+	Edges     []string `json:"edge_candidates"`
+	Pins      []string `json:"edge_candidate_pins"`
+	Peers     []Peer   `json:"peers"`
+}
+
+type Peer struct {
+	Name string `json:"name"`
+	ID   uint64 `json:"transport_id"`
+}
+type Effective struct {
+	ID      string `json:"transport_id"`
+	Enabled bool   `json:"effective_enabled"`
+}
+
+var errUTCPending = errors.New("云端节点尚未就绪，请稍后重试")
+
+func verifyCA(bundle enrollment.UTCEnrollInstallRequest) error {
+	block, _ := pem.Decode([]byte(bundle.CertificatePEM))
+	roots := x509.NewCertPool()
+	if block != nil && roots.AppendCertsFromPEM([]byte(bundle.CAPEM)) {
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err == nil {
+			_, err = cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+			if err == nil {
+				return nil
+			}
+		}
+	}
+	return errors.New("节点证书信任链不完整，请检查云端 UTC 签发配置")
+}
+
+var ErrAccount = errors.New("请登录当前在线节点所属的帐号")
+
+func validID(node string) bool {
+	id, err := strconv.ParseUint(node, 10, 64)
+	return err == nil && id > 0 && strconv.FormatUint(id, 10) == node
+}
+
+func (m Client) request(method, path string, body, out any) error {
+	if m.Current == nil || !m.Current() || m.Call == nil || !validID(m.Node) {
+		return ErrAccount
+	}
+	raw, code, err := m.Call(method, "/api/v1/utc/"+path, body)
+	var env struct {
+		Success   bool            `json:"success"`
+		Data      json.RawMessage `json:"data"`
+		ErrorCode string          `json:"error_code"`
+	}
+	if json.Unmarshal(raw, &env) != nil || err != nil || code < 200 || code >= 300 || !env.Success {
+		if code == 401 {
+			return ErrAccount
+		}
+		switch env.ErrorCode {
+		case "UTC_POLICY_REQUIRED":
+			return errors.New("当前网络区未配置 UTC 默认额度")
+		case "UTC_POLICY_BLOCKED", "UTC_NOT_ENABLED":
+			return errors.New("请检查两端的 UTC 权限、开关与可用额度")
+		case "UTC_SYNC_PENDING", "UTC_CORE_UNAVAILABLE":
+			return errUTCPending
+		}
+		if code == 503 && path == "pair-requests" {
+			return errors.New("云端节点尚未就绪，请稍后重试")
+		}
+		if code == 409 {
+			return errors.New("UTC 身份或配对冲突，请核对原节点身份")
+		}
+		return fmt.Errorf("UTC 服务请求失败（HTTP %d）", code)
+	}
+	if !m.Current() {
+		return ErrAccount
+	}
+	if out != nil && json.Unmarshal(env.Data, out) != nil {
+		return errors.New("UTC 响应格式不匹配")
+	}
+	return nil
+}
+
+func (m Client) Acceleration() ([]Effective, error) {
+	var a struct{ Items []Effective }
+	err := m.request("GET", "acceleration", nil, &a)
+	return a.Items, err
+}
+
+// Identity is supplied by the local host. An existing installation is reused.
+type Identity interface {
+	Ready() (bool, error)
+	CSR() (string, error)
+	Install(enrollment.UTCEnrollInstallRequest) error
+}
+
+func (m Client) enroll(host Identity) error {
+	ready, e := host.Ready()
+	if e != nil || ready {
+		return e
+	}
+	csr, e := host.CSR()
+	if e != nil {
+		return errors.New("本机 UTC 身份初始化失败")
+	}
+	var bundle struct {
+		enrollment.UTCEnrollInstallRequest
+		Transport string `json:"transport_id"`
+		Node      string `json:"node_id"`
+	}
+	if e = m.request("POST", "client-enroll", map[string]string{"node_id": m.Node, "csr_pem": csr}, &bundle); e != nil {
+		return fmt.Errorf("注册身份：%w", e)
+	}
+	if !m.Current() || bundle.Transport != m.Node || bundle.Node != m.Node {
+		return ErrAccount
+	}
+	if e = verifyCA(bundle.UTCEnrollInstallRequest); e != nil {
+		return e
+	}
+
+	if e = host.Install(bundle.UTCEnrollInstallRequest); e != nil {
+		return errors.New("UTC 证书或信任材料校验失败")
+	}
+	return nil
+}
+
+func (m Client) SetEnabled(on bool) error {
+	var err error
+	var effective Effective
+	if err = m.request("PUT", "acceleration/"+m.Node, map[string]bool{"enabled": on}, &effective); err != nil {
+		return fmt.Errorf("加速开关：%w", err)
+	}
+	if !m.Current() || effective.ID != m.Node {
+		return ErrAccount
+	}
+	if effective.Enabled != on {
+		return errors.New("云端未批准当前加速状态，请检查帐号权限与额度")
+	}
+
+	return nil
+}
+
+func (m Client) Open(host Identity, peer string) (Topology, error) {
+	var e error
+	if !validID(m.Node) || !validID(peer) || peer == m.Node || host == nil {
+		return Topology{}, errors.New("请选择另一个在线节点")
+	}
+	if m.Current == nil || !m.Current() {
+		return Topology{}, ErrAccount
+	}
+	if e = m.enroll(host); e != nil {
+		return Topology{}, e
+	}
+	if e = m.SetEnabled(true); e != nil {
+		return Topology{}, e
+	}
+	if e = m.pair(peer); e != nil {
+		return Topology{}, e
+	}
+	return m.Config()
+}
+
+func (m Client) Config() (Topology, error) {
+	var err error
+	var cfg Topology
+	if err = m.request("GET", "client-config?node_id="+m.Node, nil, &cfg); err != nil {
+		return cfg, fmt.Errorf("同步拓扑：%w", err)
+	}
+	if cfg.Node != m.Node || cfg.Transport != m.Node || !m.Current() {
+		return cfg, ErrAccount
+	}
+
+	return cfg, nil
+}
+
+func (m Client) pair(peer string) error {
+	body := map[string]any{"transport_id": m.Node, "peer_transport_id": peer, "reason": "MyNet UTC 加速", "provision": true}
+	var result struct {
+		Provisioned bool `json:"provisioned"`
+	}
+	for attempt := 0; ; attempt++ {
+		err := m.request("POST", "pair-requests", body, &result)
+		if errors.Is(err, errUTCPending) && attempt < 3 {
+			time.Sleep(time.Second << attempt)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("配对：%w", err)
+		}
+		if !result.Provisioned {
+			return errors.New("云端未确认 UTC 开通，请检查服务版本")
+		}
+		return nil
+	}
+}

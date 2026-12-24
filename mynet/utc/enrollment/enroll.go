@@ -284,3 +284,25 @@ func InstallEnrollBundle(refsPath, stateDir string, req UTCEnrollInstallRequest)
 	published = true
 	return nil
 }
+
+// FileIdentity adapts the standard per-node store to provision.Identity.
+// The host must validate the state directory before opening this adapter.
+type FileIdentity struct{ StateDir, Node string }
+
+func (h FileIdentity) Ready() (bool, error) {
+	path := filepath.Join(h.StateDir, "utcd.refs")
+	refs, err := endpoint.LoadRefs(path)
+	if err == nil && refs.StateDir == h.StateDir {
+		return true, nil
+	}
+	if _, e := os.Lstat(path); os.IsNotExist(e) {
+		return false, nil
+	}
+	return false, errors.New("本机 UTC 引用不匹配")
+}
+func (h FileIdentity) CSR() (string, error) {
+	return GenerateEnrollCSR(h.StateDir, h.Node)
+}
+func (h FileIdentity) Install(req UTCEnrollInstallRequest) error {
+	return InstallEnrollBundle(filepath.Join(h.StateDir, "utcd.refs"), h.StateDir, req)
+}

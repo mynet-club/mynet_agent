@@ -357,6 +357,10 @@ func utcRefsPath() string {
 func (m *utcManager) Sync(req localapi.UTCSyncRequest) (localapi.UTCLocalStatus, error) {
 	m.bundleMu.Lock()
 	defer m.bundleMu.Unlock()
+	return m.syncLocked(req)
+}
+
+func (m *utcManager) syncLocked(req localapi.UTCSyncRequest) (localapi.UTCLocalStatus, error) {
 	refsPath := utcRefsPath()
 	refs, err := ensureUTCRefs(refsPath)
 	if err != nil {

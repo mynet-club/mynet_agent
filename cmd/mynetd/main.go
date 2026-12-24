@@ -542,6 +542,9 @@ func runAgent(ctx context.Context) {
 			}
 
 			dispatcher := newEventDispatcher(nodeID, execStd, pull, report)
+			if !*flagOnce {
+				dispatcher.syncApprovedUTC = func() { utcMgr.refreshApproved(api, nodeID) }
+			}
 			// bundle_changed / command_queued 与 connect/config 写面互斥。
 			dispatcher.setConfigExclusive(api.TryRunExclusive)
 			dispatcher.setDriverRunning(func() bool {

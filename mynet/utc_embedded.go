@@ -3,9 +3,7 @@
 package mynet
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,10 +11,11 @@ import (
 
 	"github.com/mynet-club/mynet_agent/mynet/utc/endpoint"
 	"github.com/mynet-club/mynet_agent/mynet/utc/enrollment"
+	"github.com/mynet-club/mynet_agent/mynet/utc/provision"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-type MobileUTC struct {
+type EmbeddedUTC struct {
 	Tenant, Node, Dir string
 	Current           func() bool
 }
@@ -26,57 +25,38 @@ type UTCSettings struct {
 	Peer    string
 	Targets []UTCTarget
 }
-type utcCloudConfig struct {
-	Transport string   `json:"transport_id"`
-	Node      string   `json:"node_id"`
-	Edges     []string `json:"edge_candidates"`
-	Pins      []string `json:"edge_candidate_pins"`
-	Peers     []struct {
-		Name string
-		ID   uint64 `json:"transport_id"`
-	}
-}
-type utcEffective struct {
-	ID      string `json:"transport_id"`
-	Enabled bool   `json:"effective_enabled"`
-}
 
-var mobileUTCChange sync.Mutex
-var errUTCAccount = errors.New("请登录当前在线节点所属的帐号")
+var embeddedUTCChange sync.Mutex
 
-func (m MobileUTC) client() (*backClient, error) {
+func (m EmbeddedUTC) client() (*backClient, error) {
 	c := LoadCredential()
 	expected, e := utils.NodeRuntimePath(utils.NodeFormOnline, m.Node)
 	if e != nil || m.Dir != expected || m.Tenant == "" || c == nil || c.TenantID != m.Tenant || !m.Current() {
-		return nil, errUTCAccount
+		return nil, provision.ErrAccount
 	}
 	return newBackClientFor(c), nil
 }
-func (m MobileUTC) request(c *backClient, method, path string, body, out any) error {
-	if !m.Current() {
-		return errUTCAccount
-	}
-	raw, code, err := c.doJSON(method, "/api/v1/utc/"+path, body)
-	var env envelope
-	if err != nil || json.Unmarshal(raw, &env) != nil || !env.Success {
-		if code == 401 {
-			return errUTCAccount
-		}
-		if code == 503 && path == "pair-requests" {
-			return errors.New("云端节点尚未就绪，请稍后重试")
-		}
-		if code == 409 {
-			return errors.New("UTC 身份或配对冲突，请核对原节点身份")
-		}
-		return fmt.Errorf("UTC 服务请求失败（HTTP %d）", code)
-	}
-	if out != nil && json.Unmarshal(env.Data, out) != nil {
-		return errors.New("UTC 响应格式不匹配")
-	}
-	return nil
+func (m EmbeddedUTC) cloud(c *backClient) provision.Client {
+	return provision.Client{Node: m.Node, Current: m.Current, Call: c.doJSON}
 }
 
-func (m MobileUTC) Settings() (UTCSettings, error) {
+// LocalStatus is a read-only snapshot for hosts. It never contacts the cloud.
+func (m EmbeddedUTC) LocalStatus() string {
+	conf := filepath.Join(m.Dir, "utc", "utcd.conf")
+	info, err := os.Lstat(conf)
+	if os.IsNotExist(err) {
+		return "disabled"
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return "unavailable"
+	}
+	if !endpoint.EmbeddedEnabled(utils.GetMyNetHome(), conf) {
+		return "paused"
+	}
+	return "configured"
+}
+
+func (m EmbeddedUTC) Settings() (UTCSettings, error) {
 	var s UTCSettings
 	c, err := m.client()
 	if err != nil {
@@ -87,8 +67,8 @@ func (m MobileUTC) Settings() (UTCSettings, error) {
 		s.Peer = strconv.FormatUint(cfg.Peers[0].TransportID, 10)
 		s.Enabled = endpoint.EmbeddedEnabled(utils.GetMyNetHome(), conf)
 	}
-	var a struct{ Items []utcEffective }
-	if err = m.request(c, "GET", "acceleration", nil, &a); err != nil {
+	items, err := m.cloud(c).Acceleration()
+	if err != nil {
 		return s, err
 	}
 	nodes, err := allCloudNodes(c)
@@ -108,7 +88,7 @@ func (m MobileUTC) Settings() (UTCSettings, error) {
 		}
 		names[id] = name
 	}
-	for _, item := range a.Items {
+	for _, item := range items {
 		if name, ok := names[item.ID]; ok && item.ID != m.Node && item.Enabled {
 			s.Targets = append(s.Targets, UTCTarget{ID: item.ID, Name: name})
 		}
@@ -117,11 +97,11 @@ func (m MobileUTC) Settings() (UTCSettings, error) {
 }
 
 // Configure is an explicit user action. It never changes a remote peer's switch.
-func (m MobileUTC) Configure(peer string, on bool) error {
-	if !mobileUTCChange.TryLock() {
+func (m EmbeddedUTC) Configure(peer string, on bool) error {
+	if !embeddedUTCChange.TryLock() {
 		return errors.New("UTC 正在同步")
 	}
-	defer mobileUTCChange.Unlock()
+	defer embeddedUTCChange.Unlock()
 	c, err := m.client()
 	if err != nil {
 		return err
@@ -165,51 +145,16 @@ func (m MobileUTC) Configure(peer string, on bool) error {
 		return err
 	}
 	refsPath := filepath.Join(state, "utcd.refs")
-	if on {
-		if _, e := endpoint.LoadRefs(refsPath); e != nil {
-			csr, e := enrollment.GenerateEnrollCSR(state, m.Node)
-			if e != nil {
-				return errors.New("本机 UTC 身份初始化失败")
-			}
-			var bundle struct {
-				enrollment.UTCEnrollInstallRequest
-				Transport string `json:"transport_id"`
-				Node      string `json:"node_id"`
-			}
-			if e = m.request(c, "POST", "client-enroll", map[string]string{"node_id": m.Node, "csr_pem": csr}, &bundle); e != nil {
-				return fmt.Errorf("注册身份：%w", e)
-			}
-			if !m.Current() || bundle.Transport != m.Node || bundle.Node != m.Node {
-				return errUTCAccount
-			}
-			if e = enrollment.InstallEnrollBundle(refsPath, state, bundle.UTCEnrollInstallRequest); e != nil {
-				return errors.New("UTC 证书或信任材料校验失败")
-			}
-		}
-	}
-	var effective utcEffective
-	if err = m.request(c, "PUT", "acceleration/"+m.Node, map[string]bool{"enabled": on}, &effective); err != nil {
-		return fmt.Errorf("加速开关：%w", err)
-	}
-	if !m.Current() || effective.ID != m.Node {
-		return errUTCAccount
-	}
-	if effective.Enabled != on {
-		return errors.New("云端未批准当前加速状态，请检查帐号权限与额度")
-	}
+	cloud := m.cloud(c)
 	if !on {
-		// Keep GNB history and configuration. Pausing a managed node is fail-closed.
+		if err := cloud.SetEnabled(false); err != nil {
+			return err
+		}
 		return endpoint.WriteConfigAtomic(filepath.Join(dir, "paused"), "1\n")
 	}
-	if err = m.request(c, "POST", "pair-requests", map[string]string{"transport_id": m.Node, "peer_transport_id": peer, "reason": "Android UTC 加速"}, nil); err != nil {
-		return fmt.Errorf("配对：%w", err)
-	}
-	var cfg utcCloudConfig
-	if err = m.request(c, "GET", "client-config?node_id="+m.Node, nil, &cfg); err != nil {
-		return fmt.Errorf("同步拓扑：%w", err)
-	}
-	if cfg.Node != m.Node || cfg.Transport != m.Node || !m.Current() {
-		return errUTCAccount
+	cfg, err := cloud.Open(enrollment.FileIdentity{StateDir: state, Node: m.Node}, peer)
+	if err != nil {
+		return err
 	}
 	refs, err := endpoint.LoadRefs(refsPath)
 	if err != nil || refs.StateDir != state {
@@ -223,7 +168,7 @@ func (m MobileUTC) Configure(peer string, on bool) error {
 		return errors.New("UTC 配置校验失败")
 	}
 	if !m.Current() {
-		return errUTCAccount
+		return provision.ErrAccount
 	}
 	if err = endpoint.WriteConfigAtomic(conf, rendered); err != nil {
 		return err

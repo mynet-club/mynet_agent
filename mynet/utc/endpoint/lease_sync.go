@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -17,6 +18,9 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrEmbeddedUnavailable marks a failed strict projection on any host.
+var ErrEmbeddedUnavailable = errors.New("embedded UTC projection unavailable")
 
 const (
 	zeroAddrHex32        = "00000000000000000000000000000000"
