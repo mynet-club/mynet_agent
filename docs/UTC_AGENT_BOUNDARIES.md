@@ -62,3 +62,5 @@ P6.5 三项验收尾项继续以 [冻结回归](EMBEDDED_RUNTIME_P6.md) 为准�
 公共 provision.Client 复用 Android 的注册和本机启用、配对调用顺序。桌面通过 utcActionHost 适配多对端配置与进程，Android 仍保留单对端宿主投影。保留旧本地离线意图、同步和注册接口供已安装客户端使用。未改变 iOS 数据面、OpenWrt 控制界面或节点历史记录归属。P6.5 三项尾项仍独立跟踪。
 
 P6.6 隔离回归证据在 /private/tmp/p66utc.L4ia0a。go-cmd-mynetd-final.log 和 go-provision-localapi.log 共 332 个顶层 PASS，跨仓桥接用例默认跳过。GUI 全套 479 项通过，类型检查与独立构建通过。API 内存库 18 项中 17 项通过、1 项对应同一跨仓联调入口。没有线上开通、授权或性能测试。测试阶段每配对额度仅由 API 配置，详见 mynet_api/app/Modules/Utc/PAIR_DEFAULTS.md。
+
+P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔离环境单独运行 TestUTCBridgeLaravel，1 项通过，0 失败、0 跳过。Agent 生成 CSR，Laravel 内存库签发，Agent 安装后通过回环双向 TLS，单对端配置同步、候选地址与证书固定值顺序及 utcd --check 均通过。证据见 /tmp/p66-utc-bridge.oCHA5Z 的 freeze.txt、test.log 和 result.txt。该批从管理器入口验证，未经过 GUI 或 /api/v1/utc/actions，未验证线上配对。临时脚本未启用日志排他创建，未记录既有 share_paths.go 差异摘要，留作单次观测，不复用该脚本。
