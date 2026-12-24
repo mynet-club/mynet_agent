@@ -187,3 +187,5 @@ P6 尚未收口。P6.5 优先验证挂起、网络切换、连续启停与内存
 | p65ios.STeoVL | P6.4 双库及探针。56.08 秒后台 560 条样本，心跳推进，未采到双活，两轮停止后主 App 接管。8096 仅 305 次 TCP 成功，仍未通过。早期锁屏失败日志被重试覆盖。原包恢复，详见 iOS README |
 
 Android 未重新部署。Mac 未找到第二个已授权且可用的业务身份，nodes/switch 只切焦点。Windows、Linux 本轮未取得真实多身份业务证据。A→B→A 文件替换、迟到回调及代理/共享写回均为隔离夹具，不能代替真实租户、账号、节点或网关验收。
+
+OpenWrt 补验使用 3f326a4 在编译机另建 linux/arm64 openwrt 制品。24.10.1 aarch64 隔离 VM 完成 procd 停止、启动、重启、离线恢复，原 daemon 校验恢复，VM 已退出，管理转发端口关闭，基盘和宿主网关保持不变。原始证据 /private/tmp/p65wrt.J3Ubd2/{exercise-p65-run1.log,close-run.log}。无 WAN、WS 或业务流量，不计物理路由器通过。P6 保持开放，下一步优先补真实身份切换和 iOS 端口归属。
