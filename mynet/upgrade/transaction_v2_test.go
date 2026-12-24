@@ -129,3 +129,60 @@ func TestGenerationTransaction(t *testing.T) {
 		})
 	}
 }
+
+func TestTransactionGNBLegacyGuard(t *testing.T) {
+	pub, priv, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := PackageTargetV2{OS: "linux", Arch: "amd64", Libc: "glibc"}
+	pack := func(version, id string) string {
+		spec := defaultAgentSpecPU02(target)
+		spec.Package, spec.Version, spec.BuildID = "gnb", version, id
+		spec.Requires = nil
+		spec.Install.Restart = []string{"gnb"}
+		payload := t.TempDir()
+		writePayloadFilesPU02(t, payload, map[string][]byte{"bin/gnb": []byte(version)})
+		f := filepath.Join(t.TempDir(), "pkg.tgz")
+		if _, err := BuildSignedPackageV2(payload, f, spec, priv); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := SignFileBytes(priv, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(f+".sig", []byte(sig), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	update := pack("1.6.9.2", "candidate-linux-amd64")
+	for _, id := range []string{"local-1-linux-amd64-4836db2b457f42e2", "upstream-linux-amd64"} {
+		e := ExecutorV2{Root: t.TempDir(), State: t.TempDir(), Keys: []string{pub}, Target: target, Runtime: &testRuntimeV2{}}
+		old, err := e.Apply([]string{pack("1.6.10", id)}, nil, nil, "base")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := e.Apply([]string{update}, nil, nil, "update")
+		if id == "upstream-linux-amd64" {
+			if err == nil || err.Error() != "gnb: downgrade or version conflict" {
+				t.Fatalf("unexpected downgrade result %v", err)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = e.Rollback(tx.Next, "restore"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g, err := LoadGenerationV2(e.Root)
+		if err != nil || g.ID != old.Next || g.Packages["gnb"].BuildID != id {
+			t.Fatal(id, g, err)
+		}
+	}
+}

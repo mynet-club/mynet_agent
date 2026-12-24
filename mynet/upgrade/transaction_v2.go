@@ -208,7 +208,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 		}
 		seen[name] = true
 		if prev, ok := old.Packages[name]; ok {
-			cmp, err := CompareVersionsV2(r.Version, prev.Version)
+			cmp, err := ComparePackageVersionsV2(name, r.Version, r.BuildID, prev.Version, prev.BuildID)
 			if err != nil || cmp < 0 || cmp == 0 && r != prev {
 				return tx, fmt.Errorf("%s: downgrade or version conflict", name)
 			}

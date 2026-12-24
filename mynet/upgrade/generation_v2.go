@@ -12,7 +12,7 @@ import (
 )
 
 // UpdaterVersionV2 is the current mynet-updater protocol and binary version.
-const UpdaterVersionV2 = "1.1.3"
+const UpdaterVersionV2 = "1.1.4"
 
 type ReleaseV2 struct {
 	BuildID        string `json:"build_id"`
