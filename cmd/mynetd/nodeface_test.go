@@ -92,6 +92,7 @@ func TestLoadNodeIdentityToleratesCommentsAndSpaces(t *testing.T) {
 }
 
 func TestLoadNodeIdentityMissingFile(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
 	_, err := loadNodeIdentity(filepath.Join(t.TempDir(), "nope.conf"))
 	if err == nil {
 		t.Fatal("缺文件应报错")
