@@ -179,3 +179,10 @@ P6.6 尚未收口。下一步在临时库建表完成后才允许 CoreSync 访�
 - 未发起旧版配对、同步或撤销，未更改任何已安装组件。真机自助开通、签发、Relay 转发与撤销均未验。证据见 `/tmp/p66-desktop.vFJMqw2S/INDEX.md`。
 
 下次从实装版本开始核对。两端需具备 Agent e925b99 和 GUI 585acea 对应能力，Windows 需完成合法 UTC 开通。仅撤销本次新建的配对。撤销后 GNB 可以回退原生 UDP，验收应核对目标配对的 Relay 计数、租约与 GNB 路径变化，不能以整机断网为成功条件。
+
+### P6.6 真机双端测试安装（2026-12-24，业务 BLOCKED）
+
+- 编译机从 Agent 07bcdc6、GUI 634155a 工作树构建嵌入 GUI 的 mynetd 测试版 0.5.0-rc.16.25-p66.07bcdc6。Mac、Windows 均已运行，保留原受管安装和身份，桌面壳、utcd 和 GNB 沿用实装版本。两端网关在线，组网地址保持。未演练回滚。
+- GET actions 405 只证明路由存在。serveManagedGUI 优先加载受管版本，第一次切换仍返回旧页面。测试进程改用独立 MYNET_INSTALL_ROOT 后，两端实测入口 index-DeEfijpN.js、localApi-BwNZItsf.js 相同，后者含 /utc/actions。重开旧 WebView，操作前确认“申请配对”。服务重启后重新核对资源，Windows 临时环境项已恢复，Mac 原启动项未替换。
+- 两端在线节点同租户，保存的账号相同。Windows 经本机浏览器会话机制请求 enroll 返回 409 UTC_SESSION_CHANGED。登录状态仍为 true，但刷新凭据已于 12 月 23 日过期。需原账号重新登录并保持节点。Mac 独立 utcd 仍持有原桥，未接管。两端 GUI 配对、云端受理、配置投影、托管执行器、租约、双向 Relay 业务和撤销停流均待验。保留其他配对。
+- 私有证据与按端回滚命令见 /private/tmp/p66-device.oT1ax25h/INDEX.md。
