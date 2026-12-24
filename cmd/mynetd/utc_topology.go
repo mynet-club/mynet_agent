@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc/endpoint"
@@ -58,30 +57,23 @@ func approvedAdditions(st localapi.UTCLocalStatus, cfg provision.Topology, activ
 	if !canRefreshUTC(st) || intents == nil {
 		return req, false
 	}
-	allowed := map[string]bool{}
-	for _, row := range active {
-		allowed[row.ID] = row.Enabled
+	ids := make([]uint64, 0, len(st.Peers))
+	for _, p := range st.Peers {
+		ids = append(ids, p.TransportID)
 	}
-	if !allowed[cfg.Node] {
+	additions := cfg.ApprovedAdditions(ids, active, func(id uint64) bool {
+		v, exists := intents.Get(id)
+		return exists && !v.Enabled()
+	})
+	if len(additions) == 0 {
 		return req, false
 	}
 	req.EdgeCandidates, req.EdgeCandidatePins = cfg.Edges, cfg.Pins
-	old := map[uint64]bool{}
 	for _, p := range st.Peers {
-		old[p.TransportID] = true
 		req.Peers = append(req.Peers, localapi.UTCSyncPeer{Name: p.Name, TransportID: p.TransportID, UDPBind: p.UDPBind, UDPTarget: p.UDPTarget})
 	}
-	for _, p := range cfg.Peers {
-		if old[p.ID] {
-			delete(old, p.ID)
-			continue
-		}
-		if v, exists := intents.Get(p.ID); exists && !v.Enabled() {
-			continue
-		}
-		if allowed[strconv.FormatUint(p.ID, 10)] {
-			req.Peers = append(req.Peers, localapi.UTCSyncPeer{Name: p.Name, TransportID: p.ID})
-		}
+	for _, p := range additions {
+		req.Peers = append(req.Peers, localapi.UTCSyncPeer{Name: p.Name, TransportID: p.ID})
 	}
-	return req, len(old) == 0 && len(req.Peers) > len(st.Peers)
+	return req, true
 }

@@ -2,6 +2,7 @@ package mynet
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -139,6 +140,7 @@ const backHTTPTimeout = 30 * time.Second
 const backQuickTimeout = 3 * time.Second
 
 type backClient struct {
+	ctx   context.Context // optional runtime scope, also used for refresh and retry
 	base  string
 	token string
 	hc    *http.Client
@@ -253,7 +255,11 @@ func (c *backClient) raw(method, path string, body any) ([]byte, int, error) {
 		}
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, c.base+path, rdr)
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rdr)
 	if err != nil {
 		return nil, 0, err
 	}

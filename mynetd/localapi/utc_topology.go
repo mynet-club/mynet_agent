@@ -16,7 +16,7 @@ func (s *Server) UTCClient(ctx context.Context, node string, active func() bool)
 	if err != nil || id == 0 || cred == nil || cred.UserID == "" || cred.TenantID == "" || !active() {
 		return provision.Client{}, false
 	}
-	return provision.Client{Node: node, Current: func() bool {
+	return provision.Client{Context: ctx, Node: node, Current: func() bool {
 		current, _ := s.mcpRequireCredential()
 		return ctx.Err() == nil && active() && current != nil && current.UserID == cred.UserID && current.TenantID == cred.TenantID
 	}, Call: func(method, path string, body any) ([]byte, int, error) {

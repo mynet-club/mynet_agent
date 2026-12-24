@@ -3,6 +3,7 @@
 package mynet
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 
@@ -55,13 +56,28 @@ func activeEmbeddedIdentity() (embeddedIdentity, error) {
 // ActiveEmbeddedUTC binds both settings and subsequent writes to the same user.
 // Account is an identity discriminator, not a credential or grant.
 func ActiveEmbeddedUTC() (EmbeddedUTC, error) {
+	// A running worker tolerates token rotation and same-identity mode
+	// rewrites. Prepare separately pins its node directory and generation.
+	return activeUTC(context.Background(), func() bool { return true })
+}
+
+func ActiveEmbeddedUTCContext(ctx context.Context) (EmbeddedUTC, error) {
+	// Only a settings transaction must reject an intervening mode rewrite,
+	// including A -> B -> A before a delayed HTTP response.
+	return activeUTC(ctx, utils.PinMode())
+}
+
+func activeUTC(ctx context.Context, currentMode func() bool) (EmbeddedUTC, error) {
 	id, err := activeEmbeddedIdentity()
 	if err != nil {
 		return EmbeddedUTC{}, err
 	}
-	return EmbeddedUTC{Account: id.account, Tenant: id.tenant, Node: id.node, Dir: id.dir, Current: func() bool {
+	if ctx.Err() != nil || !currentMode() {
+		return EmbeddedUTC{}, session.ErrUnavailable
+	}
+	return EmbeddedUTC{ctx: ctx, Account: id.account, Tenant: id.tenant, Node: id.node, Dir: id.dir, Current: func() bool {
 		now, e := activeEmbeddedIdentity()
-		return e == nil && now == id
+		return ctx.Err() == nil && currentMode() && e == nil && now == id
 	}}, nil
 }
 

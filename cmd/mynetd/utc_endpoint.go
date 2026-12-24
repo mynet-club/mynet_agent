@@ -140,6 +140,7 @@ type PairSyncer func(ctx context.Context, peerID uint64, on bool) (result, reaso
 // utcManager owns the local UTC acceleration toggle and supervises the single
 // utcd child process configured by utcd.conf (ADR-0037 一端一配).
 type utcManager struct {
+	pairMu       sync.Mutex // serialize intent file load/update across independent request stores
 	bundleMu     sync.Mutex // serialize registration and configuration snapshots
 	mu           sync.Mutex
 	parent       context.Context
@@ -222,6 +223,8 @@ func (m *utcManager) Pairs() ([]localapi.UTCPairState, error) {
 // SetPairIntentResult records the cloud outcome so the local view can show
 // rejected/pending reasons without inventing an execution state.
 func (m *utcManager) SetPairIntentResult(peerID uint64, result, reason string) error {
+	m.pairMu.Lock()
+	defer m.pairMu.Unlock()
 	if peerID == 0 {
 		return errors.New("peer_id must not be 0")
 	}
@@ -239,13 +242,19 @@ func (m *utcManager) SetPairIntentResult(peerID uint64, result, reason string) e
 // SetPairIntent records the user's desire locally, then asks the cloud to
 // create/revoke the pair. Execution still comes from the next projection.
 func (m *utcManager) SetPairIntent(peerID uint64, on bool) (localapi.UTCLocalStatus, error) {
+	m.pairMu.Lock()
+	defer m.pairMu.Unlock()
 	home := utils.GetMyNetHome()
 	store, err := endpoint.LoadPairIntents(home)
 	if err != nil {
 		return m.Status(), err
 	}
 	now := time.Now().Unix()
-	if _, err := store.Set(peerID, on, now); err != nil {
+	// Do not race a topology commit or hold the configuration lock across cloud I/O.
+	m.bundleMu.Lock()
+	_, err = store.Set(peerID, on, now)
+	m.bundleMu.Unlock()
+	if err != nil {
 		return m.Status(), err
 	}
 	result, reason := endpoint.PairResultPending, "cloud_sync_pending"
@@ -293,6 +302,8 @@ func (m *utcManager) saveIntent(enabled bool) error {
 }
 
 func (m *utcManager) StartIfEnabled() {
+	m.bundleMu.Lock()
+	defer m.bundleMu.Unlock()
 	configured := utcFileExists(utcConfigPath())
 	enabled, ok := m.loadIntent()
 	if !ok {
@@ -307,6 +318,8 @@ func (m *utcManager) StartIfEnabled() {
 }
 
 func (m *utcManager) SetEnabled(enabled bool) (localapi.UTCLocalStatus, error) {
+	m.bundleMu.Lock()
+	defer m.bundleMu.Unlock()
 	if enabled && !utcFileExists(utcConfigPath()) {
 		return m.Status(), errors.New("UTC 未配置：未找到 utcd.conf")
 	}
@@ -322,7 +335,7 @@ func (m *utcManager) SetEnabled(enabled bool) (localapi.UTCLocalStatus, error) {
 	if enabled {
 		m.startRuntime()
 	} else {
-		m.Stop()
+		m.stopRuntime()
 	}
 	return m.Status(), nil
 }
@@ -330,13 +343,19 @@ func (m *utcManager) SetEnabled(enabled bool) (localapi.UTCLocalStatus, error) {
 func (m *utcManager) startRuntime() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.running && utcFileExists(utcConfigPath()) {
+	if m.enabled && m.parent.Err() == nil && !m.running && utcFileExists(utcConfigPath()) {
 		m.endpointStop = startUTCEndpoint(m.parent)
 		m.running = true
 	}
 }
 
 func (m *utcManager) Stop() {
+	m.bundleMu.Lock()
+	defer m.bundleMu.Unlock()
+	m.stopRuntime()
+}
+
+func (m *utcManager) stopRuntime() {
 	m.mu.Lock()
 	stop := m.endpointStop
 	m.endpointStop = nil
@@ -392,7 +411,7 @@ func (m *utcManager) syncLocked(req localapi.UTCSyncRequest) (localapi.UTCLocalS
 	shouldRestart := m.enabled
 	m.mu.Unlock()
 	if shouldRestart {
-		m.Stop()
+		m.stopRuntime()
 		m.startRuntime()
 	}
 	return m.Status(), nil

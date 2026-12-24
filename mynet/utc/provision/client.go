@@ -3,6 +3,7 @@
 package provision
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -15,6 +16,7 @@ import (
 )
 
 type Client struct {
+	Context context.Context // optional host lifetime, including retry backoff
 	Node    string
 	Current func() bool
 	Call    func(method, path string, body any) ([]byte, int, error)
@@ -61,11 +63,24 @@ func validID(node string) bool {
 	return err == nil && id > 0 && strconv.FormatUint(id, 10) == node
 }
 
+func (m Client) current() bool {
+	return (m.Context == nil || m.Context.Err() == nil) && m.Current != nil && m.Current()
+}
+
 func (m Client) request(method, path string, body, out any) error {
-	if m.Current == nil || !m.Current() || m.Call == nil || !validID(m.Node) {
+	if m.Context != nil && m.Context.Err() != nil {
+		return m.Context.Err()
+	}
+	if !m.current() || m.Call == nil || !validID(m.Node) {
 		return ErrAccount
 	}
 	raw, code, err := m.Call(method, "/api/v1/utc/"+path, body)
+	if m.Context != nil && m.Context.Err() != nil {
+		return m.Context.Err()
+	}
+	if !m.current() {
+		return ErrAccount
+	}
 	var env struct {
 		Success   bool            `json:"success"`
 		Data      json.RawMessage `json:"data"`
@@ -90,9 +105,6 @@ func (m Client) request(method, path string, body, out any) error {
 			return errors.New("UTC 身份或配对冲突，请核对原节点身份")
 		}
 		return fmt.Errorf("UTC 服务请求失败（HTTP %d）", code)
-	}
-	if !m.Current() {
-		return ErrAccount
 	}
 	if out != nil && json.Unmarshal(env.Data, out) != nil {
 		return errors.New("UTC 响应格式不匹配")
@@ -130,13 +142,16 @@ func (m Client) enroll(host Identity) error {
 	if e = m.request("POST", "client-enroll", map[string]string{"node_id": m.Node, "csr_pem": csr}, &bundle); e != nil {
 		return fmt.Errorf("注册身份：%w", e)
 	}
-	if !m.Current() || bundle.Transport != m.Node || bundle.Node != m.Node {
+	if !m.current() || bundle.Transport != m.Node || bundle.Node != m.Node {
 		return ErrAccount
 	}
 	if e = verifyCA(bundle.UTCEnrollInstallRequest); e != nil {
 		return e
 	}
 
+	if !m.current() {
+		return ErrAccount
+	}
 	if e = host.Install(bundle.UTCEnrollInstallRequest); e != nil {
 		return errors.New("UTC 证书或信任材料校验失败")
 	}
@@ -149,7 +164,7 @@ func (m Client) SetEnabled(on bool) error {
 	if err = m.request("PUT", "acceleration/"+m.Node, map[string]bool{"enabled": on}, &effective); err != nil {
 		return fmt.Errorf("加速开关：%w", err)
 	}
-	if !m.Current() || effective.ID != m.Node {
+	if !m.current() || effective.ID != m.Node {
 		return ErrAccount
 	}
 	if effective.Enabled != on {
@@ -164,7 +179,7 @@ func (m Client) Open(host Identity, peer string) (Topology, error) {
 	if !validID(m.Node) || !validID(peer) || peer == m.Node || host == nil {
 		return Topology{}, errors.New("请选择另一个在线节点")
 	}
-	if m.Current == nil || !m.Current() {
+	if !m.current() {
 		return Topology{}, ErrAccount
 	}
 	if e = m.enroll(host); e != nil {
@@ -185,7 +200,7 @@ func (m Client) Config() (Topology, error) {
 	if err = m.request("GET", "client-config?node_id="+m.Node, nil, &cfg); err != nil {
 		return cfg, fmt.Errorf("同步拓扑：%w", err)
 	}
-	if cfg.Node != m.Node || cfg.Transport != m.Node || !m.Current() {
+	if cfg.Node != m.Node || cfg.Transport != m.Node || !m.current() {
 		return cfg, ErrAccount
 	}
 
@@ -200,7 +215,17 @@ func (m Client) pair(peer string) error {
 	for attempt := 0; ; attempt++ {
 		err := m.request("POST", "pair-requests", body, &result)
 		if errors.Is(err, errUTCPending) && attempt < 3 {
-			time.Sleep(time.Second << attempt)
+			ctx := m.Context
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			timer := time.NewTimer(time.Second << attempt)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 			continue
 		}
 		if err != nil {

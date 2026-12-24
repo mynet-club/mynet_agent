@@ -3,6 +3,7 @@
 package mynet
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 )
 
 type EmbeddedUTC struct {
+	ctx                        context.Context
 	Account, Tenant, Node, Dir string
 	Current                    func() bool
 }
@@ -34,10 +36,18 @@ func (m EmbeddedUTC) client() (*backClient, error) {
 	if e != nil || m.Dir != expected || m.Tenant == "" || c == nil || (m.Account != "" && c.UserID != m.Account) || c.TenantID != m.Tenant || !m.Current() {
 		return nil, provision.ErrAccount
 	}
-	return newBackClientFor(c), nil
+	client := newBackClientFor(c)
+	client.ctx = m.ctx
+	client.onRefresh = func(next *Credential) error {
+		if !m.Current() {
+			return provision.ErrAccount
+		}
+		return SaveCredential(next)
+	}
+	return client, nil
 }
 func (m EmbeddedUTC) cloud(c *backClient) provision.Client {
-	return provision.Client{Node: m.Node, Current: m.Current, Call: c.doJSON}
+	return provision.Client{Context: m.ctx, Node: m.Node, Current: m.Current, Call: c.doJSON}
 }
 
 // LocalStatus is a read-only snapshot for hosts. It never contacts the cloud.
@@ -93,7 +103,23 @@ func (m EmbeddedUTC) Settings() (UTCSettings, error) {
 			s.Targets = append(s.Targets, UTCTarget{ID: item.ID, Name: name})
 		}
 	}
+	if !m.Current() {
+		return UTCSettings{}, provision.ErrAccount
+	}
 	return s, nil
+}
+
+// UTCSettingsChange is captured by the host when the user selects a target.
+type UTCSettingsChange struct {
+	Tenant, Node, Peer, Account string
+	Enabled                     bool
+}
+
+func (m EmbeddedUTC) ApplySettings(req UTCSettingsChange) error {
+	if req.Account != m.Account || req.Node != m.Node || req.Tenant != m.Tenant || !m.Current() {
+		return provision.ErrAccount
+	}
+	return m.Configure(req.Peer, req.Enabled)
 }
 
 // Configure is an explicit user action. It never changes a remote peer's switch.
@@ -175,6 +201,9 @@ func (m EmbeddedUTC) Configure(peer string, on bool) error {
 	}
 	if err = endpoint.WriteConfigAtomic(conf, rendered); err != nil {
 		return err
+	}
+	if !m.Current() {
+		return provision.ErrAccount
 	}
 	if err = os.Remove(filepath.Join(dir, "paused")); err != nil && !os.IsNotExist(err) {
 		return err

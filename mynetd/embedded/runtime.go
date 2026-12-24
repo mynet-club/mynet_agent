@@ -425,3 +425,24 @@ func (s *session) heartbeats() {
 		s.mu.Unlock()
 	}
 }
+
+// WithSession joins a host operation to the session visible at entry. Do not
+// call lifecycle methods from fn: retirement waits for all admitted work.
+func (r *Runtime) WithSession(fn func(context.Context) error) error {
+	s := r.active.Load()
+	if s == nil || fn == nil || !r.life.TryLock() {
+		return ErrInactive
+	}
+	if r.active.Load() != s || s.scope.shared.Passive || !s.current() {
+		r.life.Unlock()
+		return ErrInactive
+	}
+	s.jobs.Add(1)
+	r.life.Unlock()
+	defer s.jobs.Done()
+	err := fn(s.ctx)
+	if r.active.Load() != s || !s.current() {
+		return ErrInactive
+	}
+	return err
+}
