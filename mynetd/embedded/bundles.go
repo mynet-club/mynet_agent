@@ -2,12 +2,9 @@ package embedded
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynetd/bundle"
@@ -58,15 +55,8 @@ func (r *Runtime) SyncGeneration(ctx context.Context, gen uint64, force bool) (s
 	}
 }
 
-// The validator is only reusable within this generation, after a successful
-// apply and while the executor's shared bundle is still the exact same file.
-type validator struct {
-	etag   string
-	digest [32]byte
-}
-
 func (s *session) bundles() {
-	var cache validator
+	var cache bundle.Cache
 	reported := false
 	for {
 		var req request
@@ -114,57 +104,31 @@ func (s *session) bundles() {
 	}
 }
 
-func (s *session) sync(ctx context.Context, cache *validator, force bool) (bool, error) {
-	path := filepath.Join(s.scope.cache, "bundle.json")
-	usable := func() bool {
-		if cache.etag == "" {
-			return false
+func (s *session) sync(ctx context.Context, cache *bundle.Cache, force bool) (bool, error) {
+	target := bundle.Target{
+		LockProjection: s.cfg.LockProjection,
+		Node:           s.scope.node, Path: filepath.Join(s.scope.cache, "bundle.json"), Mode: 0600,
+		Check: func() error {
+			if !s.current() {
+				return ErrInactive
+			}
+			return nil
+		},
+		Ready:  func() bool { _, err := os.Stat(filepath.Join(s.scope.dir, "node.conf")); return err == nil },
+		Commit: func(string) error { return s.cfg.Apply() },
+	}
+	updated, err := cache.Sync(ctx, target, force, func(ctx context.Context, tag string) (int, string, []byte, error) {
+		var headers map[string]string
+		if tag != "" {
+			headers = map[string]string{"If-None-Match": tag}
 		}
-		if _, err := os.Stat(filepath.Join(s.scope.dir, "node.conf")); err != nil {
-			return false
-		}
-		b, e := os.ReadFile(path)
-		return e == nil && sha256.Sum256(b) == cache.digest
+		code, hdr, body, e := s.client.doSigned(ctx, s.id, s.scope.gateways, http.MethodGet, bundlePath, nil, nil, headers)
+		return code, hdr.Get("ETag"), body, e
+	})
+	if updated && err == nil {
+		s.mu.Lock()
+		s.state.BundleRevision++
+		s.mu.Unlock()
 	}
-	var headers map[string]string
-	if !force && usable() {
-		headers = map[string]string{"If-None-Match": cache.etag}
-	}
-	code, hdr, body, err := s.client.doSigned(ctx, s.id, s.scope.gateways, http.MethodGet, bundlePath, nil, nil, headers)
-	if err != nil {
-		return false, err
-	}
-	if ctx.Err() != nil || !s.current() {
-		return false, ErrInactive
-	}
-	if code == http.StatusNotModified && headers != nil && usable() {
-		return false, nil
-	}
-	if code != http.StatusOK {
-		return false, fmt.Errorf("fetch bundle HTTP %d", code)
-	}
-	if err = bundle.Validate(body, s.scope.node); err != nil {
-		return false, err
-	}
-	if ctx.Err() != nil || !s.current() {
-		return false, ErrInactive
-	}
-	*cache = validator{}
-	if err = bundle.WriteAtomic(path, body, 0600); err != nil {
-		return false, err
-	}
-	if ctx.Err() != nil || !s.current() {
-		return false, ErrInactive
-	}
-	if err = s.cfg.Apply(); err != nil {
-		return true, err
-	}
-	if ctx.Err() != nil || !s.current() {
-		return false, ErrInactive
-	}
-	*cache = validator{strings.TrimSpace(hdr.Get("ETag")), sha256.Sum256(body)}
-	s.mu.Lock()
-	s.state.BundleRevision++
-	s.mu.Unlock()
-	return true, nil
+	return updated, err
 }

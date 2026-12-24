@@ -561,7 +561,7 @@ func runAgent(ctx context.Context) {
 			// bundle 拉取（V1-10①）：mynetd 负责**拉并落盘**，执行器 mynet 只负责读。
 			// 两边路径口径都是 shared.VarDir()，见 bundle.go 的注释。
 			if bc != nil {
-				store := newBundleStore()
+				store := newBundleStore(bc)
 				client := bc
 				dispatcher.setBundleSyncer(func(ctx context.Context) (string, error) {
 					return store.Sync(ctx, client.fetchBundle)
@@ -573,7 +573,7 @@ func runAgent(ctx context.Context) {
 				done := bundlePullDone
 				go func() {
 					defer close(done)
-					ctx, cancel := context.WithTimeout(context.Background(), bundleSyncTimeout)
+					ctx, cancel := context.WithTimeout(ctx, bundleSyncTimeout)
 					defer cancel()
 					status, err := store.Sync(ctx, client.fetchBundle)
 					if err != nil {

@@ -97,7 +97,7 @@ func TestExecuteOneUsesConfigExclusiveAndInvalidatesMetrics(t *testing.T) {
 
 func TestBundleStoreConcurrentSyncSafe(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
-	store := newBundleStore()
+	store := testBundleStore("1001")
 	valid := []byte(`{"schema_version":2,"generation":"g1","checksum":"abc","generated_at":"2026-11-28T00:00:00Z","node":{"id":"1001"},"driver":"gnb","network":{}}`)
 	fetcher := func(_ context.Context, _ string) (int, string, []byte, error) {
 		return 200, `"etag-1"`, valid, nil

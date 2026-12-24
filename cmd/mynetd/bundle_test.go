@@ -67,7 +67,7 @@ func tempStore(t *testing.T) *bundleStore {
 	t.Helper()
 	t.Setenv("MYNET_HOME", t.TempDir())
 	t.Setenv("MYNET_DATA_HOME", "")
-	return newBundleStore()
+	return testBundleStore("1245816621804034")
 }
 
 func mustRead(t *testing.T, p string) []byte {
@@ -435,5 +435,72 @@ func TestRouteChangedDoesNotPullBundle(t *testing.T) {
 	}
 	if !strings.Contains(ex.snapshot()[0], "refresh-routes") {
 		t.Errorf("argv = %q，期望 refresh-routes", ex.snapshot()[0])
+	}
+}
+
+func testBundleStore(node string) *bundleStore {
+	id := &nodeIdentity{nodeID: node}
+	return newBundleStore(&backClient{id: id})
+}
+
+func (s *bundleStore) Save(body []byte, tag string) error {
+	_, err := s.Sync(context.Background(), func(context.Context, string) (int, string, []byte, error) { return http.StatusOK, tag, body, nil })
+	return err
+}
+
+func (s *bundleStore) ETag() string {
+	b, _ := os.ReadFile(s.etagPath)
+	return strings.TrimSpace(string(b))
+}
+
+func TestBundleIdentityReloadDuringFetch(t *testing.T) {
+	s := tempStore(t)
+	id := s.client.currentIdentity()
+	good := validEnvelope(t, "old")
+	if err := s.Save(good, "old"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Sync(context.Background(), func(context.Context, string) (int, string, []byte, error) {
+		s.client.id = &nodeIdentity{nodeID: id.nodeID}
+		return 200, "late", validEnvelope(t, "late"), nil
+	})
+	if err == nil || string(mustRead(t, s.path)) != string(good) {
+		t.Fatal("stale response committed")
+	}
+	_, err = s.Sync(context.Background(), func(_ context.Context, tag string) (int, string, []byte, error) {
+		if tag != "" {
+			t.Fatal("reloaded signer inherited validator")
+		}
+		return 304, "", nil, nil
+	})
+	if err == nil {
+		t.Fatal("accepted unsolicited 304")
+	}
+	s.client.id = &nodeIdentity{nodeID: "other"}
+	if s.Save(good, "wrong") == nil || s.ETag() != "old" {
+		t.Fatal("wrong node replaced cache")
+	}
+}
+
+func TestBundleRetryNeverForwardsValidatorToReplacement(t *testing.T) {
+	id, e := loadNodeIdentity(writeConf(t, validConf()))
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := tempStore(t)
+	s.client.id = id
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Node-Id") != id.nodeID {
+			t.Error("retry used another node")
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	s.client.relayBase = srv.URL
+	s.client.hc = srv.Client()
+	s.client.authFailStreak.Store(1)
+	s.client.setIdentityReloader(func() (*nodeIdentity, error) { return &nodeIdentity{nodeID: "other", signer: id.signer}, nil }, nil)
+	if _, err := s.Sync(context.Background(), s.client.fetchBundle); err == nil || !strings.Contains(err.Error(), "signer changed") {
+		t.Fatalf("retry was not rejected: %v", err)
 	}
 }

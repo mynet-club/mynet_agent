@@ -249,6 +249,9 @@ func (c *backClient) sendOnceWithFailover(
 	extraHeaders map[string]string,
 ) (int, http.Header, []byte, error) {
 	id := c.currentIdentity()
+	if expected, ok := ctx.Value(bundleSignerKey{}).(*nodeIdentity); ok && expected != id {
+		return 0, nil, nil, fmt.Errorf("bundle signer changed before request")
+	}
 	if id == nil || id.signer == nil {
 		return 0, nil, nil, fmt.Errorf("节点签名身份未就绪")
 	}
@@ -298,7 +301,10 @@ func (c *backClient) sendOnceWithFailover(
 		}
 		defer resp.Body.Close()
 
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+		if len(raw) > 4<<20 {
+			return resp.StatusCode, resp.Header, nil, fmt.Errorf("node response exceeds 4 MiB")
+		}
 		if readErr != nil {
 			return resp.StatusCode, resp.Header, nil, fmt.Errorf("读响应: %w", readErr)
 		}

@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/mynet-club/mynet_agent/mynetd/bundle"
@@ -15,93 +13,71 @@ import (
 
 // bundleStore 把后端下发的 BundleEnvelope 落到 $MYNET_HOME/var/bundle.json。
 //
-// ── 为什么这件事归 mynetd ─────────────────────────────────────
-// 拉 bundle 是**节点面通信**（签名 + 经 gateway 的 /v1/relay），属 mynetd 的职责
-// （AGENTS.md §1.2：mynetd 只做通信，系统能力全在执行器）。而 `mynet` 是执行器，
-// 它只**读**这个文件（mynet/cmd_refresh.go 的 loadBundleEnvelope）。
-// 两边路径口径必须一致 —— 都用 shared.VarDir()，否则一个写这儿一个读那儿。
-//
-// ── 此前断在哪 ───────────────────────────────────────────────
-// 全仓没有任何代码**写** bundle.json，于是 `mynet refresh-config --auto` 与
-// `refresh-config --auto` 一律报「读 bundle 失败: …/var/bundle.json: no such
-// file or directory」；gateway 推来的 bundle_changed 事件也只是去跑那个注定
-// 失败的 refresh（V1-10①）。现在改成**先拉后刷**。
+// The daemon owns execution and refresh ordering. The shared downloader
+// owns envelope identity, conditional requests and the atomic input file.
 type bundleStore struct {
-	mu       sync.Mutex
-	path     string // var/bundle.json —— 执行器读的就是这个
-	etagPath string // var/bundle.etag —— 条件请求用，避免每次全量下发
+	mu             sync.Mutex
+	path, etagPath string
+	cache          bundle.Cache
+	client         *backClient
+	owner          *nodeIdentity
 }
 
-func newBundleStore() *bundleStore {
+type bundleSignerKey struct{}
+
+func newBundleStore(client *backClient) *bundleStore {
 	dir := shared.VarDir()
-	return &bundleStore{
-		path:     filepath.Join(dir, "bundle.json"),
-		etagPath: filepath.Join(dir, "bundle.etag"),
-	}
+	return &bundleStore{client: client, path: filepath.Join(dir, "bundle.json"), etagPath: filepath.Join(dir, "bundle.etag")}
 }
 
-// bundleFetcher 是 sync 需要的唯一能力，抽成函数好让测试注入假的上游。
-// 返回 (code, etag, body, err)；code 为 304 时 body 为空是**正常**的。
-type bundleFetcher func(ctx context.Context, ifNoneMatch string) (int, string, []byte, error)
-
-// ETag 读回上次存下的 etag。读不到（首次运行 / 文件被清）就返回空串，
-// 于是 sync 会发一次无条件请求 —— 这是正确的降级，不是错误。
-func (s *bundleStore) ETag() string {
-	raw, err := os.ReadFile(s.etagPath)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(raw))
-}
-
-// Sync 拉一次配置包并落盘。返回人类可读的结果，供日志使用：
-//
-//	"updated"  —— 拿到新版本并已写盘
-//	"unchanged"——后端返 304，本地已是最新，**不动文件**
-//
-// 304 不是失败。把它当失败会让「配置没变」这件事在日志里看起来像故障。
-func (s *bundleStore) Sync(ctx context.Context, fetch bundleFetcher) (string, error) {
+func (s *bundleStore) Sync(ctx context.Context, fetch bundle.Fetch) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	code, etag, body, err := fetch(ctx, s.ETag())
+	id := s.client.currentIdentity()
+	if id == nil {
+		return "", fmt.Errorf("missing bundle identity")
+	}
+	if id != s.owner {
+		s.cache = bundle.Cache{}
+		s.owner = id
+	}
+	// Pin the request across failover and authentication retries. Reacquire
+	// the read lock only for committing, never while waiting on the network.
+	ctx = context.WithValue(ctx, bundleSignerKey{}, id)
+	locked := false
+	target := bundle.Target{Node: id.nodeID, Path: s.path, Mode: 0600,
+		LockProjection: func(context.Context) (func(), error) {
+			s.client.idMu.RLock()
+			if s.client.id != id {
+				s.client.idMu.RUnlock()
+				return nil, fmt.Errorf("bundle identity changed")
+			}
+			locked = true
+			return s.client.idMu.RUnlock, nil
+		},
+		Check: func() error {
+			if !locked && s.client.currentIdentity() != id {
+				return fmt.Errorf("bundle identity changed")
+			}
+			return nil
+		},
+		Commit: func(tag string) error {
+			// Keep the legacy file for tooling, but never infer ownership from it.
+			if tag == "" {
+				if err := os.Remove(s.etagPath); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				return nil
+			}
+			return bundle.WriteAtomic(s.etagPath, []byte(tag+"\n"), 0600)
+		},
+	}
+	updated, err := s.cache.Sync(ctx, target, false, fetch)
 	if err != nil {
 		return "", err
 	}
-
-	switch code {
-	case http.StatusNotModified:
-		return "unchanged", nil
-	case http.StatusOK:
-		if err := s.Save(body, etag); err != nil {
-			return "", err
-		}
+	if updated {
 		return "updated", nil
-	default:
-		return "", fmt.Errorf("拉取 bundle 返回 %d: %s", code, truncateBytes(body, 200))
 	}
-}
-
-// Save 校验后原子落盘。
-//
-// ⚠️ **先校验再写**：后端出错时返回的是 JSON 错误体（`{"success":false,…}`）
-// 或经 relay 时的 HTML 错误页。不校验就写，会把一份好配置换成垃圾，
-// 而且下一次条件请求还会带着旧 etag 拿到 304 —— 于是节点永久卡在坏配置上。
-//
-// ⚠️ **先写 bundle.json 再写 etag**：反过来的话，写完 etag 崩溃会留下
-// 「etag 是新的、bundle 是旧的」，下次 304 就再也修不回来了。
-func (s *bundleStore) Save(body []byte, etag string) error {
-	if err := bundle.Validate(body, ""); err != nil {
-		return fmt.Errorf("拒绝写盘（免得覆盖掉好配置）: %w；原文 %s", err, truncateBytes(body, 200))
-	}
-	if err := bundle.WriteAtomic(s.path, body, 0o644); err != nil {
-		return fmt.Errorf("写 %s: %w", s.path, err)
-	}
-	// etag 缺失不算致命：bundle 已经落盘了，下次多发一次全量请求而已。
-	if etag != "" {
-		if err := bundle.WriteAtomic(s.etagPath, []byte(etag+"\n"), 0o644); err != nil {
-			return fmt.Errorf("写 %s: %w", s.etagPath, err)
-		}
-	}
-	return nil
+	return "unchanged", nil
 }

@@ -82,3 +82,31 @@ root="$PWD"
 
 - Mac 执行 `go test -count=1 -race -v ./mynetd/embedded`。Android arm64 由编译机使用 NDK 27.2 和 go test -c 构建，同批将 testdata 与测试二进制放入手机临时目录，按仓库相对路径从 mynetd/embedded 运行 `../../proof -test.v -test.timeout=90s`，结束移除。手机二进制 SHA256 为 `c02c7ffa8765f9c547a8877693a2582e925e3901b7501c54887d2f3ca592c9db`。
 - 两端各通过 8 个顶层用例，含上述 3 个子用例，0 失败、0 跳过。TestSwitchJoinsApplyAndQuarantinesOldEvents、TestLateHeartbeatCannotPublishAfterStop、TestStopWaitsForEnteredApply 两端均 PASS。Android 真机执行未启用 race。生产手动下载与业务联测另见 Android 仓库 ANDROID_P4_P5.md。
+
+## P6.3 六端配置同步与 iOS 控制面
+
+### P6.2 复核
+
+Agent 3d5e24a 和 Android 6d53546 已覆盖 Android 生产手动下载、真机隔离目录中途换账号、换节点、停止后迟到响应及重启。UTC 反向差额与受管路径不接纳的 300 字节转发通知逐帧吻合。上述生产数据来自 P6.2。P6.3 复核发现 iOS 仍有独立下载和心跳循环，原桌面下载向 Validate 传空节点且直接信任磁盘 ETag。
+
+### 六端现在共用什么
+
+| 宿主 | 本轮接入 | 保留的边界 |
+| --- | --- | --- |
+| Android、iOS | mynetd/embedded.Runtime 驱动 WS、心跳、设备上报、配置和代次隔离。两端桥都通过 MynetAgentUpdateVpnStatsV2 传原代次 | 生命周期、设备事实、DNS 和 TUN 等系统适配。iOS 使用 App Group 文件锁协调写入 |
+| macOS、Windows、Linux、OpenWrt | cmd/mynetd 的 bundleStore 通过同一 mynetd/bundle.Cache 下载，身份取自实际签名客户端 | 原 daemon 的启动、指令、连接、配置执行顺序及多对端协调器，未叠加移动控制循环 |
+
+1. API 生成配置并裁决资格、授权和配对。公共 Agent 负责签名请求、校验、缓存和同步。UTC 与 GNB 保持策略、租约、承载和出口限制。宿主提供平台事实、共享目录互斥和同步执行入口。未修改 API、UTC、GNB，也未给 iOS 新增 UTC 数据面能力。
+2. Cache 每个串行下载器独占。Target 要求节点、路径、身份复核和同步提交回调。200 先核 node.id 及非空 gnb.identity.node_id，仍按原规则对 checksum 告警。每次验证上下文和身份，原子写入后提交。提交失败不复用新 ETag。只在同一作用域的本地内容摘要匹配且投影可用时允许条件请求，收到 304 后再次检查。文件变动、无条件 304 或迟到身份均报错，不尝试应用旧包。
+3. 桌面签名对象变更即清空内存校验器，包含同节点换钥。重试发送前核对原签名对象。请求期间不持身份锁，下载后持读锁完成复核、落盘和更新旧工具需要的 bundle.etag。缓存与标记使用 0600，缺 ETag 时移除旧标记，重启首次全量下载。桌面提交仅保证下载落盘，执行器仍由事件生命周期调度。嵌入端提交完成包含同步 Apply。
+4. 共享目录的 LockProjection 只在下载后获取，保持至提交返回。等待期间允许取消。若另一写者已原子替换输入，旧响应被拒绝，下次同步重新拉取。该保护覆盖协作写者。它不负责回滚多文件投影，也不解决两个进程间未被观察到的瞬时 A→B→A。
+
+### 验收记录及下一步
+
+2026-12-24，基线 Agent 3d5e24a、Android 6d53546、iOS b2d2947。脚本冻结源码并批量执行，按 RUN/PASS 名称、包级 ok、退出码、目标架构及源码摘要复核。
+
+- Mac 上 go test -race -count=1 -v 运行 mynetd/embedded、mynetd/bundle、mynetd/transport、mynet/utc/session、cmd/mynetd，共 130 个顶层用例通过。最初缺少环境参数而跳过的 TestUTCBridgeLaravel 已在临时 API 0f5668a 副本、内存 SQLite 和本地 utcd --check 下通过。TestSwitchJoinsApplyAndQuarantinesOldEvents、TestLateHeartbeatCannotPublishAfterStop、TestStopWaitsForEnteredApply 均 PASS。新增下载锁取消、身份变化、并发替换、304 期间缓存被删、换钥和 401 热重载重试反例通过。
+- iOS 首次构建缺失 fetchMu，补齐后通过。移动桥并发测试出现 18096 端口占用，改用系统动态端口并同时复测，iOS 4 项、Android 3 项通过。最终 137 个主机顶层用例无失败和跳过。
+- 编译机逐项核对两个公共包的 Go 归档目标，android/arm64、ios/arm64、darwin/arm64、windows/amd64、linux/amd64、linux/mipsle softfloat。四个 daemon 产物分别核对 Mach-O、PE、ELF x86-64 和 ELF MIPS。Android 桥 ELF arm64 和本机 Xcode 无签名 iOS arm64 App、PacketTunnel 均已构建。
+- Android 设备执行独立 embedded 测试二进制，SHA256 d304ada1f47a88d8aeb46b2e7c34fe4a0e3714b7828c3e6b586b8ca09234ab47，8 个顶层用例通过，3 个下载中断子用例均保留原文件、时间及内容。设备临时目录已删除。未更新手机 APK 或替换运行中的 daemon。
+- 下一步优先验证 iPhone 主 App 与扩展并发、挂起及恢复、共享凭据可见性、锁竞争和内存上限，明确跨进程连接归属和同身份重认领代次。桌面补多节点切换与执行器联测，OpenWrt 补固件实机，再推进 P7 DNS 规则与报文路径。六目标构建不代表六端运行验收。

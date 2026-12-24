@@ -28,6 +28,9 @@ type Config struct {
 	DeviceName, Platform, Interface string
 	// Apply is synchronous. It must not reenter lifecycle operations.
 	Apply func() error
+	// LockProjection optionally coordinates writers in separate host processes.
+	// The returned release function covers revalidation, replacement and Apply.
+	LockProjection func(context.Context) (func(), error)
 }
 
 type Status struct {
