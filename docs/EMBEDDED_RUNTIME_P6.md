@@ -195,3 +195,7 @@ OpenWrt 补验使用 3f326a4 在编译机另建 linux/arm64 openwrt 制品。24.
 iOS 宿主将 8096 监听与 tunnel.control、App 前后台事件关联，扩展退出前先关闭端口。修复版真机后台 61 秒、610/610 次 TCP 成功，定期刷新 HTTP 状态为 200。交接瞬间仍可能拒绝连接。详见 mynet_ios/README.md 及本机 /private/tmp/p65iosdiag2.XqRj1s。此前 305/560 是旧版结果。
 
 业务验收仅限同租户内已授权账号和节点。平台禁止跨租户连接，此前提及的跨租户切换从验收计划和阻塞项中移除，保留租户隔离校验。尚缺第二个可安全切换的同租户账号或节点。
+
+### P6.5 监听套接字交接
+
+localapi.Server 提供通用的 ServeListener、ListenerFile 和 Drain，复用原有鉴权及 HTTP 中间件。默认 Start 仍由当前宿主监听。只有 iOS 宿主决定 App Group 通道、扩展优先级和前后台时机，不要求其他平台开启多进程服务。iPhone 同一 App 进程四轮启停，8 次归属变化，1,718 次 TCP 探测无拒绝，39 次独立状态请求全部通过。采样不能证明任意时刻零中断，详见 mynet_ios README。

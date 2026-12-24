@@ -14,6 +14,7 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/utils"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -242,11 +243,43 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	return s.ServeListener(ln)
+}
+
+// ServeListener takes ownership of a host-provided listener on a fresh server.
+// It applies exactly the same security middleware as Start.
+func (s *Server) ServeListener(ln net.Listener) error {
+	if ln == nil || s.ln != nil {
+		return os.ErrInvalid
+	}
 	s.ln = ln
 	s.startNetworkMonitor()
 	s.srv = &http.Server{Handler: s.withAccessLog(s.withSecurity(s.mux))}
 	go func() { _ = s.srv.Serve(ln) }()
 	return nil
+}
+
+// ListenerFile duplicates the listening descriptor. The caller owns the copy.
+func (s *Server) ListenerFile() (*os.File, error) {
+	tcp, ok := s.ln.(*net.TCPListener)
+	if !ok {
+		return nil, os.ErrInvalid
+	}
+	return tcp.File()
+}
+
+// Drain stops accepting before ownership passes to another host, giving
+// already accepted requests a bounded opportunity to finish.
+func (s *Server) Drain(ctx context.Context) error {
+	if s.srv == nil {
+		return os.ErrInvalid
+	}
+	err := s.srv.Shutdown(ctx)
+	if err != nil {
+		_ = s.srv.Close()
+	}
+	s.network.close()
+	return err
 }
 
 func (s *Server) Addr() string {
