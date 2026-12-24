@@ -313,19 +313,17 @@ func (s *session) signal(ch chan struct{}) {
 func (s *session) socket() (*transport.Client, error) {
 	cfg := transport.DefaultConfig()
 	cfg.NodeID, cfg.Gateways = s.scope.node, s.scope.gateways
+	refresh := func() { s.signal(s.refresh) }
+	control := lifecycle.Control{
+		Session: s.jobs,
+		Before:  func(context.Context) { s.signal(s.report) },
+		Refresh: func(context.Context) { refresh() },
+		After:   func(context.Context) { s.signal(s.beat) },
+		Changed: refresh,
+	}
 	return transport.New(cfg, transport.Handlers{
-		OnConnect: func(ctx context.Context) {
-			s.jobs.Connected(ctx, func(context.Context) {
-				s.signal(s.report)
-				s.signal(s.refresh)
-				s.signal(s.beat)
-			})
-		},
-		OnEvent: func(name string, _ map[string]string) {
-			if name == "bundle_changed" || name == "config_changed" {
-				s.signal(s.refresh)
-			}
-		},
+		OnConnect: control.Connected,
+		OnEvent:   control.Event,
 		OnCommand: func(_ context.Context, req commands.Request) commands.Result {
 			return commands.Result{ID: req.ID, Error: "tunnel lifecycle belongs to the host"}
 		},

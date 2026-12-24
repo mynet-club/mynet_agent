@@ -459,7 +459,7 @@ func runAgent(ctx context.Context) {
 			nodeCtx := jobs.Context()
 			current := session.Current
 			hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
-			var bundlePullDone chan struct{}
+			var bundlePullDone <-chan struct{}
 			var (
 				onResult func(context.Context, commands.Result) ([]byte, error)
 				pull     func(context.Context) ([]pendingCommand, error)
@@ -583,10 +583,14 @@ func runAgent(ctx context.Context) {
 				dispatcher.setBundleSyncer(func(ctx context.Context) (string, error) {
 					return store.Sync(ctx, client.fetchBundle)
 				})
-				// 启动即拉一次。否则新装节点要等后端广播 bundle_changed 才有配置，
-				// 在那之前跑任何 refresh-* 都是「读 bundle 失败: no such file」。
-				// 放 goroutine：拉取失败不该拖住 daemon 启动（后端暂时不可达是常态）。
-				bundlePullDone = make(chan struct{})
+			}
+			control := lifecycle.Control{
+				Session: session,
+				Before:  func(context.Context) { dispatcher.flushPendingResults() },
+				Refresh: dispatcher.catchUpContext,
+				After:   func(context.Context) { dispatcher.runCommandPull("ws_reconnect") },
+				Changed: func() { dispatcher.Handle("bundle_changed", nil) },
+				Other:   dispatcher.Handle,
 			}
 			var err error
 			cli, err = transport.New(transport.Config{
@@ -598,17 +602,9 @@ func runAgent(ctx context.Context) {
 					jobs.Do(func(context.Context) { result = commands.Run(boundExec, req, nodeID) })
 					return result
 				},
-				// 每次连上（含重连）先补发断线期间未上报的命令结果，再补拉 bundle 与待执行命令：
-				// 断线窗口里后端推的事件不会补发，这是 WS 链路唯一的追平机会。
-				OnConnect: func(conn context.Context) {
-					session.Connected(conn,
-						func(context.Context) { dispatcher.flushPendingResults() },
-						dispatcher.catchUpContext,
-						func(context.Context) { dispatcher.runCommandPull("ws_reconnect") },
-					)
-				},
-				OnEvent:  dispatcher.Handle,
-				OnResult: onResult,
+				OnConnect: control.Connected,
+				OnEvent:   control.Event,
+				OnResult:  onResult,
 			}, func(f string, a ...any) { logger.Info(fmt.Sprintf(f, a...)) })
 			if err != nil {
 				logger.Error("transport 启动失败", "err", err)
@@ -643,9 +639,7 @@ func runAgent(ctx context.Context) {
 			if bc != nil {
 				active.Store(&endpoint{jobs, bc, localResultReporter(report)})
 				client := bc
-				done := bundlePullDone
-				if !jobs.Go(func(context.Context) {
-					defer close(done)
+				bundlePullDone = control.Start(func(nodeCtx context.Context) {
 					ctx, cancel := context.WithTimeout(nodeCtx, bundleSyncTimeout)
 					defer cancel()
 					status, err := store.Sync(ctx, client.fetchBundle)
@@ -668,9 +662,7 @@ func runAgent(ctx context.Context) {
 						dispatcher.runBundleLifecycle()
 						startupOK = !dispatcher.projectionFailed.Load()
 					}
-				}) {
-					close(done)
-				}
+				})
 			}
 
 			if *flagOnce {

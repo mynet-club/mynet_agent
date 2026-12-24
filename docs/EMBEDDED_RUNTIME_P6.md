@@ -223,3 +223,11 @@ localapi.Server 提供通用的 ServeListener、ListenerFile 和 Drain，复用�
 - mynetd/bundle.Projection 记录应用失败和取消。daemon 下载成功后若 WS 已断开，保留待应用标记，避免下次 304 漏掉投影。embedded 在共享目录锁内同步应用，失败后强制重新获取。禁止跨代沿用失败标记。
 - 仍由宿主提供身份快照、控制权和具体执行器。daemon 保留命令回写、驱动与路由顺序，embedded 保留串行请求队列。下批优先收拢启动、重连和事件触发的配置调度，保留平台的执行方式。UTC 尾项独立。
 - 本机 darwin/arm64 定向 race 共 12 项最终通过。首批 2 项夹具路径错误，修正工作目录后只补失败及未执行项。证据 /private/tmp/p67.i5xwA8Oz/INDEX.md。未验证六端安装包。
+
+### P6.7 启动、重连与配置通知收拢
+
+六端共用 lifecycle.Control。macOS、Windows、Linux、OpenWrt 经 daemon 在启动时拉取，首次 WS 追平等启动任务退出，启动失败仍可追平。启动中的两类配置通知合并补跑，命令与路由事件保留原处理。一次性探针不恢复驱动。Android、iOS 的主动会话在取得控制权并连上后才触发自动同步，被动会话只接受显式请求。两端保留各自网关地址校验和系统写锁。
+
+移动桥将节点认领、配对码解析、密钥选项、确认返回和认领后按代次同步交给 embedded。密钥重建仍需明确选择。配置失败不再次消费认领码。宿主继续实现身份切换期间的文件协调、CLI 执行与原生回传。
+
+本机 darwin/arm64 定向 race 9 项通过，其中 iOS TestControlHandoff 父子进程按一个场景统计。证据 /private/tmp/p67-freeze.ByqtkhWl/INDEX.md。只冻结源码，尚未构建六端更新包。UTC 独立跟踪。
