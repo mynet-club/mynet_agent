@@ -1,0 +1,83 @@
+{
+  "status": "draft-blocked",
+  "baseline_sha256": "149ed3514e620a5bd9ebc30a9bef58a12b7719abdaf60c307689fd109434e5f5",
+  "commits": {
+    "mynet_agent": "d5f7c70c4d78d638a7d32c9b3ce2cc5551fdc60c",
+    "mynet_android": "15ca5be40894541fa7b8aeedf1661a51bcdb9a9b",
+    "mynet_ios": "d8008f1b302412f47801127eff004a4f4589aba1",
+    "mynet_desktop": "5842135f8e31dd8f98cd76358cf05e776c6ef80e",
+    "mynet_openwrt": "89a4755d0a498f4f7fc1fe63273082a523ba7751",
+    "mynet_gui": "634155a17aea2378902d4601f68df2e191ece25c",
+    "mynet_gnb": "90acd7a38d9adfb7bbb08f91e3ab8877aa74a05e",
+    "mynet_utc": "a9d1be42385159b4ca3988a07576b555e690a81b",
+    "mynet_api": "270958f544d889948d98426251fa934fb658ae62",
+    "mynet_ctl": "8c23899c05cdc7181735d68b68ee9f8ca8cfb75f"
+  },
+  "gnb_export": "f5cbfff33a618a14ab3da7ab270768a4a808858f",
+  "beta": {
+    "mynet-agent": {
+      "sequence": 23,
+      "expires_at": "2027-01-11T10:18:29Z",
+      "index_sha256": "db802973cc00d875091994360934c77bbbce1a093bb4fac702f112cc5ae9d6a7",
+      "observed": "0.5.0-rc.16.24",
+      "proposed": "0.5.0-rc.17",
+      "action": "build"
+    },
+    "mynet-gui": {
+      "sequence": 22,
+      "expires_at": "2027-01-11T12:41:24Z",
+      "index_sha256": "694a643994504fb4d1fceb8ac962dd9b76ed00418f78be2169d105be598daef1",
+      "observed": "0.5.0-rc.16.25",
+      "proposed": "0.5.0-rc.17",
+      "action": "build"
+    },
+    "gnb": {
+      "sequence": 21,
+      "expires_at": "2027-01-10T05:48:42Z",
+      "index_sha256": "6b994e22c5ed99a95f1012ae57d9d2d97987e6a9395d4ad1eb6938142c229517",
+      "observed": "1.6.9.1",
+      "proposed": "1.6.9.2",
+      "action": "build"
+    },
+    "utc-client": {
+      "sequence": 21,
+      "expires_at": "2027-01-10T05:48:42Z",
+      "index_sha256": "df46756109088fb5630ab49c605bf52c3ebfea1589f7b76671a4ef44c37aeacc",
+      "observed": "1.3.0-rc.16.22",
+      "proposed": "1.3.0-rc.17",
+      "action": "build"
+    },
+    "mynet-updater": {
+      "sequence": 21,
+      "expires_at": "2027-01-10T05:48:42Z",
+      "index_sha256": "2ccc06127e1949582697325a5e343f8775c056920305650c541a46cbd94bccfd",
+      "observed": "1.1.3",
+      "proposed": null,
+      "action": "verify-before-reuse"
+    },
+    "luci-app-mynet": {
+      "sequence": 2,
+      "expires_at": "2027-01-17T12:00:00Z",
+      "index_sha256": "180ba1d0db23698cd74c9d995a0d43ff2492d3d46c5613b437bf91b396edfd37",
+      "observed": "2.2.0",
+      "proposed": null,
+      "action": "verify-before-reuse"
+    },
+    "mynet-desktop": {
+      "sequence": 3,
+      "expires_at": "2027-01-10T09:20:47Z",
+      "index_sha256": "355700401a04a53cb60440874f18b92c9291172df177e2818e887329f901e1ab",
+      "observed": "0.5.0-rc.16.15",
+      "proposed": null,
+      "action": "verify-before-reuse"
+    },
+    "mynet-tray": {
+      "sequence": 3,
+      "expires_at": "2027-01-10T09:20:47Z",
+      "index_sha256": "2e2055c6894f0ffde3ba999231114df9803b768adfb81df17851956813d1dc86",
+      "observed": "0.5.0-rc.16.15",
+      "proposed": null,
+      "action": "verify-before-reuse"
+    }
+  }
+}
