@@ -3,6 +3,8 @@ package lifecycle
 import (
 	"context"
 	"sync"
+
+	"github.com/mynet-club/mynet_agent/mynetd/transport"
 )
 
 // Control routes automatic work for one node. Hosts with an offline startup
@@ -85,4 +87,21 @@ func (c *Control) Event(name string, data map[string]string) {
 			c.Other(name, data)
 		}
 	}
+}
+
+// Socket binds all automatic callbacks to this generation. Hosts supply
+// only the command and result policy.
+func (c *Control) Socket(node string, gateways []string, h transport.Handlers, logf func(string, ...any)) (*transport.Client, error) {
+	h.OnConnect, h.OnEvent = c.Connected, c.Event
+	return transport.New(transport.Config{NodeID: node, Gateways: gateways}, h, logf)
+}
+
+// RunControl starts after host ownership is acquired. The owner joins jobs
+// outside this call, since the runner may itself be a session task.
+func (s *Session) RunControl(client *transport.Client, immediate bool, wake <-chan struct{}, beat func(context.Context)) {
+	defer s.Cancel()
+	if !s.Current() || !s.Go(func(context.Context) { s.Heartbeats(immediate, wake, beat) }) {
+		return
+	}
+	_ = client.Run(s.Context())
 }

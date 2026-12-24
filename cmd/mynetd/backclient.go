@@ -5,14 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 )
 
@@ -35,15 +34,12 @@ type backClient struct {
 	currentScope func() bool // immutable, installed before publication
 	relayBase    string      // 主网关 relay URL（保留字段以兼容既有单测）
 	relayBases   []string    // 形如 http://127.0.0.1:8097/v1/relay
-	activeIdx    atomic.Int64
+	relay        nodehttp.Client
 
 	idMu sync.RWMutex
 	id   *nodeIdentity
 
 	hc *http.Client
-
-	// clockOffset 服务端时钟偏移（秒 = server_time - local_time），用于无 NTP / 嵌入式时钟漂移自愈。
-	clockOffset atomic.Int64
 
 	// authFailStreak 连续非时钟类 401 次数，达到阈值（2）触发磁盘密钥热重载。
 	authFailStreak atomic.Int32
@@ -57,30 +53,6 @@ type backClient struct {
 // backRequestTimeout 单次节点面请求的超时。
 const backRequestTimeout = 20 * time.Second
 
-// parseRelayBase 将单个网关地址转为 relay HTTP 基础 URL。
-func parseRelayBase(gatewayWS string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(gatewayWS))
-	if err != nil {
-		return "", fmt.Errorf("网关地址非法: %w", err)
-	}
-	if u.Host == "" {
-		return "", fmt.Errorf("网关地址缺主机名: %s", gatewayWS)
-	}
-
-	scheme := "http"
-	switch u.Scheme {
-	case "ws":
-		scheme = "http"
-	case "wss":
-		scheme = "https"
-	case "http", "https":
-		scheme = u.Scheme
-	default:
-		return "", fmt.Errorf("网关地址 scheme 无法识别: %s", u.Scheme)
-	}
-	return scheme + "://" + u.Host + "/v1/relay", nil
-}
-
 // newBackClient 从单个网关 WS 地址创建节点面客户端。
 func newBackClient(gatewayWS string, id *nodeIdentity) (*backClient, error) {
 	return newBackClientMulti([]string{gatewayWS}, id)
@@ -88,29 +60,10 @@ func newBackClient(gatewayWS string, id *nodeIdentity) (*backClient, error) {
 
 // newBackClientMulti 从多个网关 WS 地址创建支持自动故障切换的节点面客户端。
 func newBackClientMulti(gateways []string, id *nodeIdentity) (*backClient, error) {
-	var bases []string
-	seen := make(map[string]struct{})
-	for _, gw := range gateways {
-		if strings.TrimSpace(gw) == "" {
-			continue
-		}
-		base, err := parseRelayBase(gw)
-		if err != nil {
-			if len(gateways) == 1 {
-				return nil, err
-			}
-			continue
-		}
-		if _, ok := seen[base]; ok {
-			continue
-		}
-		seen[base] = struct{}{}
-		bases = append(bases, base)
+	bases, err := nodehttp.Bases(gateways)
+	if err != nil {
+		return nil, err
 	}
-	if len(bases) == 0 {
-		return nil, fmt.Errorf("未提供有效的网关地址")
-	}
-
 	return &backClient{
 		relayBase:  bases[0],
 		relayBases: bases,
@@ -164,22 +117,27 @@ func (c *backClient) doSignedFull(
 	extraHeaders map[string]string,
 ) (int, http.Header, []byte, error) {
 	id := c.currentIdentity()
-	send := func() (int, http.Header, []byte, error) {
-		return c.sendOnceWithFailover(ctx, id, method, backPath, sendBody, signBody, extraHeaders)
+	bases := c.relayBases
+	if len(bases) == 0 && strings.TrimSpace(c.relayBase) != "" {
+		bases = []string{c.relayBase}
 	}
 	for attempt := 0; ; attempt++ {
-		code, hdr, raw, err := send()
+		if expected, ok := ctx.Value(bundleSignerKey{}).(*nodeIdentity); ok && expected != id {
+			return 0, nil, nil, fmt.Errorf("bundle signer changed before request")
+		}
+		if id == nil || id.signer == nil {
+			return 0, nil, nil, fmt.Errorf("节点签名身份未就绪")
+		}
+		code, hdr, raw, retried, err := c.relay.Do(ctx, c.hc, bases, nodehttp.Request{
+			Node: id.nodeID, Sign: id.signer.Sign, Current: func() bool { return c.currentIdentity() == id },
+			Method: method, Path: backPath, Body: sendBody, SignedBody: signBody, Headers: extraHeaders,
+		}, attempt == 0)
 		if !c.inScope() || ctx.Err() != nil {
 			return 0, nil, nil, context.Canceled
 		}
 		if err != nil {
 			return code, hdr, raw, err
 		}
-		var authErr struct {
-			ErrorCode  string `json:"error_code"`
-			ServerTime int64  `json:"server_time"`
-		}
-		skew := code == http.StatusUnauthorized && json.Unmarshal(raw, &authErr) == nil && authErr.ErrorCode == "TIMESTAMP_SKEW" && authErr.ServerTime > 0
 		c.idMu.RLock()
 		if c.id != id {
 			c.idMu.RUnlock()
@@ -189,15 +147,10 @@ func (c *backClient) doSignedFull(
 		switch {
 		case code >= 200 && code < 400:
 			c.authFailStreak.Store(0)
-		case attempt == 0 && skew:
-			c.clockOffset.Store(authErr.ServerTime - time.Now().Unix())
-		case attempt == 0 && code == http.StatusUnauthorized:
+		case attempt == 0 && !retried && code == http.StatusUnauthorized:
 			reload = c.authFailStreak.Add(1) >= 2
 		}
 		c.idMu.RUnlock()
-		if attempt == 0 && skew {
-			continue
-		}
 		if reload {
 			next, changed := c.tryReloadIdentity(id)
 			if changed {
@@ -249,88 +202,6 @@ func (c *backClient) tryReloadIdentity(old *nodeIdentity) (*nodeIdentity, bool) 
 	c.idMu.Unlock()
 	logger.Info("热重载节点面密钥成功", "node_id", next.nodeID)
 	return next, true
-}
-
-func (c *backClient) sendOnceWithFailover(
-	ctx context.Context, id *nodeIdentity,
-	method, backPath string,
-	sendBody, signBody []byte,
-	extraHeaders map[string]string,
-) (int, http.Header, []byte, error) {
-	if expected, ok := ctx.Value(bundleSignerKey{}).(*nodeIdentity); ok && expected != id {
-		return 0, nil, nil, fmt.Errorf("bundle signer changed before request")
-	}
-	if id == nil || id.signer == nil {
-		return 0, nil, nil, fmt.Errorf("节点签名身份未就绪")
-	}
-
-	ts := fmt.Sprintf("%d", time.Now().Unix()+c.clockOffset.Load())
-	sig := id.signer.Sign(method, backPath, ts, string(signBody))
-
-	bases := c.relayBases
-	if len(bases) == 0 && strings.TrimSpace(c.relayBase) != "" {
-		bases = []string{c.relayBase}
-	}
-	if len(bases) == 0 {
-		return 0, nil, nil, fmt.Errorf("未配置网关 relay 地址")
-	}
-
-	n := len(bases)
-	start := int(c.activeIdx.Load()) % n
-	if start < 0 {
-		start = 0
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < n; attempt++ {
-		if c.currentIdentity() != id {
-			return 0, nil, nil, fmt.Errorf("node signer changed before request")
-		}
-		idx := (start + attempt) % n
-		base := bases[idx]
-		target := base + "?path=" + url.QueryEscape(backPath)
-
-		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(sendBody))
-		if err != nil {
-			return 0, nil, nil, fmt.Errorf("构造请求: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Node-Id", id.nodeID)
-		req.Header.Set("X-Timestamp", ts)
-		req.Header.Set("X-Node-Signature", sig)
-		for k, v := range extraHeaders {
-			req.Header.Set(k, v)
-		}
-
-		resp, err := c.hc.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("请求 %s %s (%s): %w", method, backPath, base, err)
-			if ctx.Err() != nil {
-				return 0, nil, nil, lastErr
-			}
-			continue
-		}
-		defer resp.Body.Close()
-
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-		if len(raw) > 4<<20 {
-			return resp.StatusCode, resp.Header, nil, fmt.Errorf("node response exceeds 4 MiB")
-		}
-		if readErr != nil {
-			return resp.StatusCode, resp.Header, nil, fmt.Errorf("读响应: %w", readErr)
-		}
-		if attempt > 0 {
-			c.idMu.RLock()
-			if c.id == id {
-				c.activeIdx.Store(int64(idx))
-			}
-			c.idMu.RUnlock()
-			logger.Info("节点面 HTTP 已故障切换至备选网关", "relay", base)
-		}
-		return resp.StatusCode, resp.Header, raw, nil
-	}
-
-	return 0, nil, nil, lastErr
 }
 
 // reportHeartbeat 上报一次心跳（V4-2）。

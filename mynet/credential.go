@@ -39,23 +39,7 @@ import (
 // （mynet_openwrt/luasrc/model/mynet/credential.lua 的 M.CRED_FILE），
 // 两端读写同一个文件、可以互相接管。LuCI 那边有 `zone_id`（旧 Zone 概念），
 // V2 的多租户是 tenant，这里存 tenant_id，不猜 zone。
-type Credential struct {
-	UserID    string `json:"user_id"`
-	UserEmail string `json:"user_email"`
-	Token     string `json:"token"`
-	// RefreshToken 7 天期，续期时会被**换掉**（轮转），所以每次续期后都要
-	// 重新落盘 —— 只存内存里的旧值，下次续期就撞 REFRESH_TOKEN_REUSED，
-	// 而那个信号会把整个会话吊销。
-	RefreshToken string `json:"refresh_token"`
-	MachineID    string `json:"machine_id,omitempty"`
-	// DeviceFingerprint Token Binding（integration-plan §14.4）：与后端上该 token
-	// 绑定的稳定设备指纹。换机复制 credential 后指纹对不上，后端应 401 并吊销。
-	DeviceFingerprint string `json:"device_fingerprint,omitempty"`
-	TenantID          string `json:"tenant_id,omitempty"`
-	CreatedAt         string `json:"created_at,omitempty"`
-	AuthExpiresAt     string `json:"auth_token_expires_at,omitempty"`
-	RefreshExpiresAt  string `json:"refresh_token_expires_at,omitempty"`
-}
+type Credential = creds.Credential
 
 func credentialPath() string {
 	return filepath.Join(confDir(), "credential.json")

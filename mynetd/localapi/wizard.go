@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 )
 
 // relayToBack 经 gateway /v1/relay 打后端路径（本机 WebUI 的唯一出网方式）。
@@ -131,6 +132,7 @@ func (s *Server) registerWizardRoutes() {
 	s.mux.HandleFunc("/api/v1/wizard/logout", s.handleWizardLogout)
 	s.mux.HandleFunc("/api/v1/wizard/state", s.handleWizardState)
 	s.mux.HandleFunc("/api/v1/wizard/resolve-machine", s.handleWizardResolveMachine)
+	s.mux.HandleFunc("/api/v1/wizard/bind-connect", s.withConfigMutation(s.handleWizardBindMachine))
 	s.mux.HandleFunc("/api/v1/wizard/bind-machine", s.withConfigMutation(s.handleWizardBindMachine))
 	s.mux.HandleFunc("/api/v1/wizard/auto-create", s.withConfigMutation(s.handleWizardAutoCreate))
 	// P1 状态机：六态 + 一言之 + 按钮面。与 wizard/state 分开是刻意的 ——
@@ -269,61 +271,24 @@ func (s *Server) handleWizardLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) finishWizardLogin(w http.ResponseWriter, raw []byte, code int, expectedTenant string) {
-	var env struct {
-		Success bool `json:"success"`
-		Data    struct {
-			User struct {
-				UserID interface{} `json:"user_id"`
-				Name   string      `json:"name"`
-				Email  string      `json:"email"`
-			} `json:"user"`
-			TenantID           interface{} `json:"tenant_id"`
-			AuthToken          string      `json:"auth_token"`
-			RefreshToken       string      `json:"refresh_token"`
-			AuthTokenExpiresIn int         `json:"auth_token_expires_in"`
-			RefreshExpiresIn   int         `json:"refresh_token_expires_in"`
-		} `json:"data"`
-		Message string `json:"message"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&env); err != nil {
-		writeJSON(w, 502, map[string]any{"success": false, "message": "登录响应无法解析"})
+	sess, name, err := creds.DecodeLogin(raw, code, expectedTenant, s.machineID, s.fingerprint)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
-	if !env.Success || env.Data.AuthToken == "" {
-		msg := env.Message
-		if msg == "" {
-			msg = fmt.Sprintf("登录失败（HTTP %d）", code)
+	if sess == nil {
+		if name == "" {
+			name = fmt.Sprintf("登录失败（HTTP %d）", code)
 		}
-		writeJSON(w, code, map[string]any{"success": false, "message": msg})
+		writeJSON(w, code, map[string]any{"success": false, "message": name})
 		return
-	}
-
-	if expectedTenant != "" && (code != 200 || anyToStrSafe(env.Data.TenantID) != expectedTenant || env.Data.RefreshToken == "" || anyToStrSafe(env.Data.User.UserID) == "") {
-		writeJSON(w, 502, map[string]any{"success": false, "message": "登录会话与网络区不匹配"})
-		return
-	}
-
-	// 会话落盘（0600）：token 不回浏览器
-	sess := LoginSession{
-		UserID:            anyToStrSafe(env.Data.User.UserID),
-		UserEmail:         env.Data.User.Email,
-		Token:             env.Data.AuthToken,
-		RefreshToken:      env.Data.RefreshToken,
-		AuthExpiresAt:     expiryFromSecs(env.Data.AuthTokenExpiresIn),
-		RefreshExpiresAt:  expiryFromSecs(env.Data.RefreshExpiresIn),
-		TenantID:          anyToStrSafe(env.Data.TenantID),
-		MachineID:         s.machineID(),
-		DeviceFingerprint: s.fingerprint(),
-		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
 	}
 	save := s.SaveLoginSession
 	if save == nil {
 		writeJSON(w, 500, map[string]any{"success": false, "message": "SaveLoginSession 未注入"})
 		return
 	}
-	if err := save(sess); err != nil {
+	if err := save(*sess); err != nil {
 		writeJSON(w, 500, map[string]any{"success": false, "message": "会话保存失败: " + err.Error()})
 		return
 	}
@@ -333,7 +298,7 @@ func (s *Server) finishWizardLogin(w http.ResponseWriter, raw []byte, code int, 
 		"data": map[string]any{
 			"logged_in":             true,
 			"user_email":            sess.UserEmail,
-			"user_name":             env.Data.User.Name,
+			"user_name":             name,
 			"user_id":               sess.UserID,
 			"tenant_id":             sess.TenantID,
 			"auth_token_expires_at": sess.AuthExpiresAt,

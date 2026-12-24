@@ -231,3 +231,25 @@ localapi.Server 提供通用的 ServeListener、ListenerFile 和 Drain，复用�
 移动桥将节点认领、配对码解析、密钥选项、确认返回和认领后按代次同步交给 embedded。密钥重建仍需明确选择。配置失败不再次消费认领码。宿主继续实现身份切换期间的文件协调、CLI 执行与原生回传。
 
 本机 darwin/arm64 定向 race 9 项通过，其中 iOS TestControlHandoff 父子进程按一个场景统计。证据 /private/tmp/p67-freeze.ByqtkhWl/INDEX.md。只冻结源码，尚未构建六端更新包。UTC 独立跟踪。
+
+## P6.8 六端公共主链收口（2026-12-24）
+
+**结论**　主要业务链达到统一版本的源码冻结条件。六端共享业务内核，入口按用户意图区分。尚有少量界面流程与宿主适配代码，不能声称所有实现完全相同。本轮未发现需要先改 API、执行器或租户策略的架构阻塞。冻结只覆盖已提交源码。
+
+| 范围 | 已解决 | 合理保留 | 待处理（非阻塞） |
+|---|---|---|---|
+| 六端 | shared/creds/login.go:14 统一登录响应、数字 ID、会话期限及 OAuth 租户约束。mynet/keys/session.go:10 校验节点绑定。mynetd/nodehttp/client.go:82 统一签名、网关切换、响应上限、时钟偏差单次重试。lifecycle/control.go:101 绑定 WS 与心跳生命周期 | 宿主注入凭证保存、控制权及系统事件。daemon 兼容历史节点元数据和同节点换钥，embedded 要求完整绑定 | daemon 连续 401 热加载仍独有，移动端通过身份变更重建会话。CLI 默认租户补查保留原语义 |
+| macOS、Windows、Linux | mynetd/nodes/connect.go 统一 Prepare、Connect、Switch、Apply。GUI 快速部署经 POST /api/v1/wizard/bind-connect 在同一配置写锁下完成绑定、目标确认、激活和连接。node-status 按 expected_node_id 返回 target_running | Tauri 进程、系统权限、命令执行、驱动恢复及路由。新连接失败清理，切换时保留路由告警 | 分步向导仍按用户选择分开提交绑定、导入和接入。GUI 保留展示轮询和引导页选择，localapi 保留部分向导请求构造 |
+| OpenWrt | 同一 daemon 和节点操作。LuCI 切换只走 config/active，缺租户交由 Agent 拒绝，禁止把 sessions.Focus 当成运行切换 | rpcd 映射、procd、安装、网络和系统目录 | 历史焦点 RPC 保留给旧调用方，不能作为激活依据 |
+| Android、iOS | embedded/operations.go、gateway.go、bundles.go 统一命令分流、登录退出、认领预检、网关写入、节点清单及按代状态。请求直接返回本次投影版本，心跳成功不再清除配置错误 | VPN Service、PacketTunnel、JNI、应用组写锁和控制权交接。网关输入校验沿用平台约束 | 两桥仍有 CLI 输出捕获、代理文件适配。iOS 控制权跨进程时清单经本机 HTTP 获取 |
+
+配置下载、校验和缓存共用 bundle.Cache。daemon 落盘与驱动投影分离，重连 304 可补投影。embedded 在容器锁内同步应用，失败后重新取包。控制面在线、目标本机运行、对端链路和 UTC 租约分别观测。API 保留业务资格与策略生成，执行器负责承载和策略执行，未改变 OpenGNB 或 UTC 依赖。
+
+**更新约束**　新 GUI 依赖同期 Agent 的 bind-connect 和 target_running，须先更新 Agent 或配套切换。旧端缺接口时不回退到多次写入。P6.7 清单、候选摘要与升级回滚证据只作历史基线。P6.8 不沿用其包或版本结论。下一阶段从 P68_SOURCE_LOCK.json 对应的干净检出准备统一更新。移动签名覆盖、真机服务切换回滚、旧 Updater 首次自升级和历史验收仍独立跟踪。
+
+**本机增量证据**　darwin/arm64，Go 定向 race 按顶层用例去重 38 项，GUI 最终 8 项，LuCI 静态断言 1 项。未跑全量、真机或安装包。各批只代表各自输入。
+
+- /private/tmp/p68.xbns6dyl/INDEX.md 和 REVIEW.md 记录首批 15 项，原汇总未匹配包级 ok 后的空格，按原日志复核 6 包通过。
+- /private/tmp/p68.gddctd5j/INDEX.md 记录连接与失败补偿 8 项，/private/tmp/p68.5myrz8s1/INDEX.md 记录目标状态 1 项和最终 GUI 8 项。
+- /private/tmp/p68.su3_ivn4/INDEX.md 记录中继与换钥 7 项，含改动后增加时钟拒绝断言的同名投影用例。/private/tmp/p68.51bs5phn/INDEX.md 记录登录、身份及移动桥 7 项和 LuCI 1 项。
+- /private/tmp/p68.v6rbuiev/INDEX.md 记录 B2 门禁修正后 4 项。旧目录迁移归宿主启动，状态与会话共用只读 readMode。

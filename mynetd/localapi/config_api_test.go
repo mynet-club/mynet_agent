@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mynet-club/mynet_agent/mynetd/nodes"
 )
 
 // stubOps 返回 defaultExecMynet 形状，并按 argv 分派本地 config.Store 面。
@@ -320,11 +322,11 @@ func TestIsAuthExpired(t *testing.T) {
 		"HTTP 401: Unauthenticated",
 		"自动续期失败: REFRESH_TOKEN_INVALID",
 	} {
-		if !isAuthExpired(msg) {
+		if !nodes.AuthExpired(msg) {
 			t.Fatalf("should expire: %q", msg)
 		}
 	}
-	if isAuthExpired("connection refused") {
+	if nodes.AuthExpired("connection refused") {
 		t.Fatal("network error is not auth expiry")
 	}
 }

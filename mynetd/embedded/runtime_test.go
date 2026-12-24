@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -141,7 +142,15 @@ func TestSyncApplyFailureRetriesAndUsesETag(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		requests.Add(1)
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error_code":"TIMESTAMP_SKEW","server_time":2000000000}`))
+			return
+		}
+		ts, e := strconv.ParseInt(r.Header.Get("X-Timestamp"), 10, 64)
+		if e != nil || ts < 1999999999 || ts > 2000000010 {
+			t.Error("missing clock correction")
+		}
 		if r.Header.Get("If-None-Match") == `"rev-1"` {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -177,16 +186,21 @@ func TestSyncApplyFailureRetriesAndUsesETag(t *testing.T) {
 	if err == nil || !updated {
 		t.Fatalf("first failed apply updated=%v err=%v", updated, err)
 	}
+	if got := r.State(true); got["last_error"] != context.DeadlineExceeded.Error() || got["generation"] != gen {
+		t.Fatal("failed projection missing from node state")
+	}
 	_, _, updated, err = r.SyncGeneration(ctx, gen, false)
 	if err != nil || !updated {
 		t.Fatalf("retry updated=%v err=%v", updated, err)
 	}
-	_, _, updated, err = r.SyncGeneration(ctx, gen, false)
-	if err != nil || updated {
-		t.Fatalf("304 updated=%v err=%v", updated, err)
+	if r.active.Load().bundleError != "" {
+		t.Fatal("projection error survived successful retry")
 	}
-	if got := requests.Load(); got != 3 {
-		t.Fatalf("requests=%d want 3 (200, retry 200, 304)", got)
+	if got := r.SyncResult(false); got["ok"] != true || got["updated"] != false || got["bundle_revision"] != int64(1) || got["node_id"] != "1001" {
+		t.Fatal("incorrect 304 snapshot")
+	}
+	if got := requests.Load(); got != 4 {
+		t.Fatalf("requests=%d want 4 (clock rejection, 200, retry 200, 304)", got)
 	}
 	if got := applies.Load(); got != 2 {
 		t.Fatalf("Apply calls=%d want 2", got)

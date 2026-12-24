@@ -16,8 +16,9 @@ type request struct {
 	reply chan result
 }
 type result struct {
-	updated bool
-	err     error
+	revision int64
+	updated  bool
+	err      error
 }
 
 // Sync never redirects a queued request to a replacement session.
@@ -30,28 +31,52 @@ func (r *Runtime) Sync(ctx context.Context, force bool) (string, string, bool, e
 }
 
 func (r *Runtime) SyncGeneration(ctx context.Context, gen uint64, force bool) (string, string, bool, error) {
+	node, dir, res, err := r.syncGeneration(ctx, gen, force)
+	return node, dir, res.updated, err
+}
+
+// SyncResult returns the revision of this request, even if another request
+// completes before the native caller receives its response.
+func (r *Runtime) SyncResult(force bool) map[string]any {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var gen uint64
+	if s := r.active.Load(); s != nil {
+		gen = s.state.Generation
+	}
+	node, dir, res, err := r.syncGeneration(ctx, gen, force)
+	if err == ErrInactive {
+		return failure("尚未绑定设备或节点会话已切换")
+	}
+	if err != nil {
+		return failure(err.Error())
+	}
+	return map[string]any{"ok": true, "node_id": node, "conf_dir": dir, "updated": res.updated, "bundle_revision": res.revision}
+}
+
+func (r *Runtime) syncGeneration(ctx context.Context, gen uint64, force bool) (string, string, result, error) {
 	s := r.active.Load()
 	if s == nil || s.state.Generation != gen || !s.current() {
-		return "", "", false, ErrInactive
+		return "", "", result{}, ErrInactive
 	}
 	req := request{ctx, force, make(chan result, 1)}
 	select {
 	case <-ctx.Done():
-		return "", "", false, ctx.Err()
+		return "", "", result{}, ctx.Err()
 	case <-s.ctx.Done():
-		return "", "", false, ErrInactive
+		return "", "", result{}, ErrInactive
 	case s.requests <- req:
 	}
 	select {
 	case <-ctx.Done():
-		return "", "", false, ctx.Err()
+		return "", "", result{}, ctx.Err()
 	case <-s.ctx.Done():
-		return "", "", false, ErrInactive
+		return "", "", result{}, ErrInactive
 	case res := <-req.reply:
 		if !s.current() || r.active.Load() != s {
-			return "", "", false, ErrInactive
+			return "", "", result{}, ErrInactive
 		}
-		return s.scope.node, s.scope.dir, res.updated, res.err
+		return s.scope.node, s.scope.dir, res, res.err
 	}
 }
 
@@ -81,25 +106,22 @@ func (s *session) bundles() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+		var stop func() bool
 		if req.ctx != nil {
 			if err := req.ctx.Err(); err != nil {
 				cancel()
 				req.reply <- result{err: err}
 				continue
 			}
-			stop := context.AfterFunc(req.ctx, cancel)
-			updated, err := s.sync(ctx, &cache, req.force)
+			stop = context.AfterFunc(req.ctx, cancel)
+		}
+		updated, err := s.sync(ctx, &cache, req.force)
+		if stop != nil {
 			stop()
-			cancel()
-			req.reply <- result{updated, err}
-		} else {
-			_, err := s.sync(ctx, &cache, false)
-			cancel()
-			if err != nil && s.current() {
-				s.mu.Lock()
-				s.state.LastError = err.Error()
-				s.mu.Unlock()
-			}
+		}
+		cancel()
+		if req.reply != nil {
+			req.reply <- result{updated: updated, err: err, revision: s.state.BundleRevision}
 		}
 	}
 }
@@ -125,10 +147,15 @@ func (s *session) sync(ctx context.Context, cache *bundle.Cache, force bool) (bo
 		code, hdr, body, e := s.client.doSigned(ctx, s.id, s.scope.gateways, http.MethodGet, bundlePath, nil, nil, headers)
 		return code, hdr.Get("ETag"), body, e
 	})
-	if updated && err == nil {
-		s.mu.Lock()
-		s.state.BundleRevision++
-		s.mu.Unlock()
+	s.mu.Lock()
+	if err == nil {
+		s.bundleError = ""
+		if updated {
+			s.state.BundleRevision++
+		}
+	} else if ctx.Err() != context.Canceled {
+		s.bundleError = err.Error()
 	}
+	s.mu.Unlock()
 	return updated, err
 }

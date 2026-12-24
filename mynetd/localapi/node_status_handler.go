@@ -3,6 +3,8 @@ package localapi
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/mynet-club/mynet_agent/mynetd/nodes"
 )
 
 // handleNodeStatus —— G3：状态计算在执行器（`mynet node-status --json`），
@@ -41,5 +43,9 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
 	if st != nil && s.MachineID != nil {
 		st["machine_id"] = s.MachineID()
 	}
-	writeJSON(w, 200, map[string]any{"success": true, "data": st})
+	reply := map[string]any{"success": true, "data": st}
+	if id := r.URL.Query().Get("expected_node_id"); id != "" {
+		reply["target_running"] = nodes.TargetRunning(st, id)
+	}
+	writeJSON(w, 200, reply)
 }

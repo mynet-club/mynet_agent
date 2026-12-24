@@ -284,18 +284,7 @@ func runAgent(ctx context.Context) {
 	api.MachineID = creds.MachineID
 	api.PrepareSeparateMachine = creds.PrepareSeparateMachine
 	api.SaveLoginSession = func(sess localapi.LoginSession) error {
-		return creds.SaveCredential(&creds.Credential{
-			UserID:            sess.UserID,
-			UserEmail:         sess.UserEmail,
-			Token:             sess.Token,
-			RefreshToken:      sess.RefreshToken,
-			MachineID:         sess.MachineID,
-			DeviceFingerprint: sess.DeviceFingerprint,
-			TenantID:          sess.TenantID,
-			CreatedAt:         sess.CreatedAt,
-			AuthExpiresAt:     sess.AuthExpiresAt,
-			RefreshExpiresAt:  sess.RefreshExpiresAt,
-		})
+		return creds.SaveCredential(&sess)
 	}
 
 	var (
@@ -593,18 +582,13 @@ func runAgent(ctx context.Context) {
 				Other:   dispatcher.Handle,
 			}
 			var err error
-			cli, err = transport.New(transport.Config{
-				Gateways: gateways,
-				NodeID:   nodeID,
-			}, transport.Handlers{
+			cli, err = control.Socket(nodeID, gateways, transport.Handlers{
 				OnCommand: func(_ context.Context, req commands.Request) commands.Result {
 					var result commands.Result
 					jobs.Do(func(context.Context) { result = commands.Run(boundExec, req, nodeID) })
 					return result
 				},
-				OnConnect: control.Connected,
-				OnEvent:   control.Event,
-				OnResult:  onResult,
+				OnResult: onResult,
 			}, func(f string, a ...any) { logger.Info(fmt.Sprintf(f, a...)) })
 			if err != nil {
 				logger.Error("transport 启动失败", "err", err)
@@ -613,7 +597,7 @@ func runAgent(ctx context.Context) {
 			if !current() {
 				return false
 			}
-			cli.SetDialer(transport.WebSocketDialer)
+
 			gwCliMu.Lock()
 			gwCli = cli
 			gwCliMu.Unlock()
@@ -675,7 +659,7 @@ func runAgent(ctx context.Context) {
 				}
 				return true
 			}
-			jobs.Go(func(context.Context) { session.Heartbeats(true, nil, hb.beat) })
+
 			// 监听本机出口网卡/IP 变更（如 Wi-Fi ↔ 手机热点切换），防抖冷却后触发 gnb 重探测与路由刷新。
 			netWatcher := newNetChangeWatcher(func(oldIPs, newIPs []string) {
 				logger.Info("检测到本机出口 IP 变更，触发驱动重探测与路由刷新", "old_ips", oldIPs, "new_ips", newIPs)
@@ -740,7 +724,7 @@ func runAgent(ctx context.Context) {
 
 				})
 			}
-			_ = cli.Run(nodeCtx)
+			session.RunControl(cli, true, nil, hb.beat)
 			return true
 		}
 		// Never start the next node until all work admitted by the old one has exited.

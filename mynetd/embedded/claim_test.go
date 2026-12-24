@@ -19,6 +19,15 @@ func TestP67ClaimGeneration(t *testing.T) {
 		return "", "", 0, 42
 	}
 	raw := "mynet://claim?node=42&code=" + strings.Repeat("a", 64)
+	probe := ClaimProbe(raw, strings.TrimSpace, func(id string) string {
+		if id != "42" {
+			t.Fatal("wrong node")
+		}
+		return "present"
+	})
+	if probe["has_local_key"] != true || probe["can_precheck"] != true || calls != 0 {
+		t.Fatal("claim precheck")
+	}
 	res := r.ClaimToken(raw, false, true, strings.TrimSpace, change)
 	if res["needs_confirm"] != true || res["node_id"] != "42" {
 		t.Fatal("missing confirmation")

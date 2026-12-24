@@ -167,3 +167,35 @@ func TestWizardDeploymentConflictCannotBeForced(t *testing.T) {
 		status = 200
 	}
 }
+
+func TestBindConnectPinsTarget(t *testing.T) {
+	for _, tc := range []struct {
+		cloud, tenant string
+		code, count   int
+	}{{"46", "9001", 502, 0}, {"45", "9002", 400, 2}, {"45", "9001", 200, 8}} {
+		calls := 0
+		binds := 0
+		s := setupWizardMachineTestServer(t, func(_ context.Context, method, path string, body []byte) ([]byte, int, error) {
+			binds++
+			if path != "/api/v1/nodes/45/bind-machine" || method != "POST" {
+				t.Fatal("unexpected binding")
+			}
+			return []byte(`{"success":true,"data":{"node":{"node_id":` + tc.cloud + `}}}`), 200, nil
+		})
+		s.Ops = func(args []string) (any, error) {
+			calls++
+			if calls == 1 && strings.Join(args, " ") != "setup --online --tenant 9001 --node-id 45" {
+				t.Fatal("setup target changed")
+			}
+			if calls == 2 {
+				return opsOut(`{"mode":"online","initialized":true,"active":{"node_id":"45","tenant_id":"` + tc.tenant + `","driver":"gnb"}}`), nil
+			}
+			return opsOut("{}"), nil
+		}
+		rec := httptest.NewRecorder()
+		s.mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/wizard/bind-connect", strings.NewReader(`{"node_id":"45"}`)))
+		if binds != 1 || rec.Code != tc.code || calls != tc.count {
+			t.Fatalf("binds=%d code=%d ops=%d", binds, rec.Code, calls)
+		}
+	}
+}

@@ -55,21 +55,25 @@ type scope struct {
 	gateways                                []string
 }
 
+func readMode(home string) (*domain.ModeFile, error) {
+	if !filepath.IsAbs(home) {
+		return nil, ErrInactive
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "conf", "mode.json"))
+	if err != nil {
+		return nil, err
+	}
+	return domain.DecodeModeFile(raw)
+}
+
 func resolve() (scope, error) {
 	var v scope
 	v.home = os.Getenv("MYNET_HOME")
-	if !filepath.IsAbs(v.home) {
-		return v, ErrInactive
-	}
-	v.cache = utils.VarDirPath()
-	raw, err := os.ReadFile(filepath.Join(v.home, "conf", "mode.json"))
-	if err != nil {
-		return v, ErrInactive
-	}
-	m, err := domain.DecodeModeFile(raw)
+	m, err := readMode(v.home)
 	if err != nil || m.Mode != domain.ModeOnline {
 		return v, ErrInactive
 	}
+	v.cache = utils.VarDirPath()
 	v.node, v.tenant = m.Active.NodeID, m.Active.TenantID
 	v.dir, err = utils.NodeRuntimePath(utils.NodeFormOnline, v.node)
 	if err != nil {
@@ -265,12 +269,12 @@ func (r *Runtime) reconcile() {
 		}
 		// VPN statistics may arrive before the host finishes handing over
 		// control. Keep the signal queued until the lease has been acquired.
-		s.jobs.Go(func(context.Context) { s.jobs.Heartbeats(false, s.beat, s.heartbeat) })
-		_ = ws.Run(s.ctx)
+		s.jobs.RunControl(ws, false, s.beat, s.heartbeat)
 	})
 }
 
 type session struct {
+	bundleError           string // guarded by mu, independent of heartbeat health
 	release               func()
 	scope                 scope
 	cfg                   Config
@@ -292,7 +296,7 @@ func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64) *sessi
 		return err == nil && resolved.equal(v)
 	})
 	return &session{scope: v, cfg: cfg, id: id, ctx: jobs.Context(), jobs: jobs,
-		client:   &nodeHTTPClient{hc: &http.Client{Timeout: 15 * time.Second}},
+		client:   &nodeHTTPClient{current: jobs.Current, hc: &http.Client{Timeout: 15 * time.Second}},
 		requests: make(chan request), refresh: make(chan struct{}, 1), beat: make(chan struct{}, 1), report: make(chan struct{}, 1),
 		state: Status{Generation: generation, Account: v.account, Tenant: v.tenant, Node: v.node, Gateway: v.gateways[0]}}
 }
@@ -311,8 +315,6 @@ func (s *session) signal(ch chan struct{}) {
 	}
 }
 func (s *session) socket() (*transport.Client, error) {
-	cfg := transport.DefaultConfig()
-	cfg.NodeID, cfg.Gateways = s.scope.node, s.scope.gateways
 	refresh := func() { s.signal(s.refresh) }
 	control := lifecycle.Control{
 		Session: s.jobs,
@@ -321,9 +323,7 @@ func (s *session) socket() (*transport.Client, error) {
 		After:   func(context.Context) { s.signal(s.beat) },
 		Changed: refresh,
 	}
-	return transport.New(cfg, transport.Handlers{
-		OnConnect: control.Connected,
-		OnEvent:   control.Event,
+	return control.Socket(s.scope.node, s.scope.gateways, transport.Handlers{
 		OnCommand: func(_ context.Context, req commands.Request) commands.Result {
 			return commands.Result{ID: req.ID, Error: "tunnel lifecycle belongs to the host"}
 		},
@@ -337,6 +337,9 @@ func (r *Runtime) Status() Status {
 	}
 	s.mu.RLock()
 	st := s.state
+	if s.bundleError != "" {
+		st.LastError = s.bundleError
+	}
 	s.mu.RUnlock()
 	ws := s.ws.Status()
 	st.Connected = ws.Connected

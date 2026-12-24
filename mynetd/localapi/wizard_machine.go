@@ -101,6 +101,11 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	connect := r.URL.Path == "/api/v1/wizard/bind-connect"
+	if connect && (body.SeparateFrom != "" || cred.TenantID == "") {
+		writeJSON(w, 400, map[string]any{"success": false, "message": "需要当前网络区和本机身份"})
+		return
+	}
 	mid, commit, ok := s.prepareDeployment(w, body.SeparateFrom)
 	if !ok {
 		return
@@ -119,6 +124,10 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if connect && code >= 200 && code < 300 {
+		writeConnection(w, s.nodeOperations().Deploy(raw, cred.TenantID, nodeID, s.execMynetStd))
+		return
+	}
 	s.finishDeployment(w, code, raw, cred.TenantID, mid, nodeID, commit)
 }
 

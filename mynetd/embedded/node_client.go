@@ -5,15 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
+	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -75,57 +74,18 @@ type nodeSelf struct {
 }
 
 func loadNodeIdentity(dir, nodeID string) (*nodeIdentity, error) {
-	meta, err := keys.LoadNodeMeta(dir)
-	if err != nil || nodeID == "" || meta.NodeID != nodeID || meta.BackPubHex == "" {
-		return nil, ErrInactive
-	}
-	priv, err := keys.LoadNodePrivateKey(dir)
+	_, signer, err := keys.LoadSessionSigner(dir, nodeID, true)
 	if err != nil {
 		return nil, ErrInactive
-	}
-	backPub := strings.TrimSpace(meta.BackPubHex)
-	signer, err := keys.NewNodeFaceSigner(priv, backPub)
-	if err != nil {
-		return nil, fmt.Errorf("init node signer: %w", err)
 	}
 	return &nodeIdentity{nodeID: nodeID, signer: signer}, nil
 }
 
-// relayBaseFromGateway 把网关 URL 归一成 relay HTTP 基址（scheme://host）。
-func relayBaseFromGateway(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if !strings.Contains(s, "://") {
-		s = "https://" + s
-	}
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == "wss" {
-		scheme = "https"
-	} else if scheme == "ws" {
-		scheme = "http"
-	}
-	return scheme + "://" + u.Host
+type nodeHTTPClient struct {
+	hc      *http.Client
+	relay   nodehttp.Client
+	current func() bool
 }
-
-func gatewayRelayBases(gateways []string) []string {
-	var out []string
-	for _, g := range gateways {
-		norm := relayBaseFromGateway(g)
-		if norm == "" {
-			continue
-		}
-		out = append(out, norm+"/v1/relay")
-	}
-	return out
-}
-
-type nodeHTTPClient struct{ hc *http.Client }
 
 func (c *nodeHTTPClient) doSigned(
 	ctx context.Context,
@@ -135,47 +95,15 @@ func (c *nodeHTTPClient) doSigned(
 	sendBody, signBody []byte,
 	extra map[string]string,
 ) (int, http.Header, []byte, error) {
-	bases := gatewayRelayBases(gateways)
-	if len(bases) == 0 {
-		return 0, nil, nil, fmt.Errorf("no gateways configured")
+	bases, err := nodehttp.Bases(gateways)
+	if err != nil {
+		return 0, nil, nil, err
 	}
-	ts := fmt.Sprintf("%d", time.Now().Unix())
-	sig := id.signer.Sign(method, backPath, ts, string(signBody))
-
-	var lastErr error
-	for _, base := range bases {
-		target := base + "?path=" + url.QueryEscape(backPath)
-		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(sendBody))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Node-Id", id.nodeID)
-		req.Header.Set("X-Timestamp", ts)
-		req.Header.Set("X-Node-Signature", sig)
-		for k, v := range extra {
-			req.Header.Set(k, v)
-		}
-		resp, err := c.hc.Do(req)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return 0, nil, nil, err
-			}
-			continue
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-		resp.Body.Close()
-		if len(raw) > 4<<20 {
-			return 0, nil, nil, fmt.Errorf("node response too large")
-		}
-		if readErr != nil {
-			return resp.StatusCode, resp.Header, nil, readErr
-		}
-		return resp.StatusCode, resp.Header, raw, nil
-	}
-	return 0, nil, nil, lastErr
+	code, hdr, raw, _, err := c.relay.Do(ctx, c.hc, bases, nodehttp.Request{
+		Node: id.nodeID, Sign: id.signer.Sign, Current: c.current,
+		Method: method, Path: backPath, Body: sendBody, SignedBody: signBody, Headers: extra,
+	}, true)
+	return code, hdr, raw, err
 }
 
 func encodeNoEscape(v any) ([]byte, error) {

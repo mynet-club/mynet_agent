@@ -1,8 +1,9 @@
 package mynet
 
 import (
-	"encoding/json"
 	"fmt"
+
+	"github.com/mynet-club/mynet_agent/shared/creds"
 )
 
 // loginCredential 用 email/password 登录并把会话写进 credential.json（0600）。
@@ -25,45 +26,12 @@ func loginCredential(email, password, tenant string) (*Credential, error) {
 		return nil, fmt.Errorf("登录失败（HTTP %d）: %v", code, err)
 	}
 
-	// 响应形状：{success, data:{user:{user_id,name,email}, tenant_id, auth_token}}
-	var env struct {
-		Success bool `json:"success"`
-		Data    struct {
-			User struct {
-				UserID interface{} `json:"user_id"`
-				Name   string      `json:"name"`
-				Email  string      `json:"email"`
-			} `json:"user"`
-			TenantID  interface{} `json:"tenant_id"`
-			AuthToken string      `json:"auth_token"`
-			// 后端侧建成真会话后才有这三项（mynet_api f60cf1c）
-			RefreshToken       string `json:"refresh_token"`
-			AuthTokenExpiresIn int    `json:"auth_token_expires_in"`
-			RefreshExpiresIn   int    `json:"refresh_token_expires_in"`
-		} `json:"data"`
-		Message string `json:"message"`
+	cred, msg, err := creds.DecodeLogin(raw, code, "", machineID, DeviceFingerprint)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("解析登录响应失败: %v", err)
-	}
-	if !env.Success || env.Data.AuthToken == "" {
-		return nil, fmt.Errorf("登录未成功: %s", env.Message)
-	}
-
-	cred := &Credential{
-		UserID:    anyToStr(env.Data.User.UserID),
-		UserEmail: env.Data.User.Email,
-		Token:     env.Data.AuthToken,
-		// ⚠️ 这三个字段第一版**漏了**，而「几分钟内跑完一条命令」看不出来
-		//（30 分钟 access token 够用）。真到「上周 login、今天 nodes」时，
-		// 自动续期会拿空 refresh_token 去续 → 死路。
-		RefreshToken:      env.Data.RefreshToken,
-		AuthExpiresAt:     expiryFrom(env.Data.AuthTokenExpiresIn),
-		RefreshExpiresAt:  expiryFrom(env.Data.RefreshExpiresIn),
-		MachineID:         machineID(),
-		DeviceFingerprint: DeviceFingerprint(),
-		TenantID:          anyToStr(env.Data.TenantID),
-		CreatedAt:         nowISO(),
+	if cred == nil {
+		return nil, fmt.Errorf("登录未成功: %s", msg)
 	}
 	if tenant != "" {
 		cred.TenantID = tenant

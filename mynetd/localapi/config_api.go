@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mynet-club/mynet_agent/mynetd/nodes"
 	"github.com/mynet-club/mynet_agent/shared/tunnelstate"
 )
 
@@ -38,40 +39,17 @@ func (s *Server) registerConfigRoutes() {
 // GET /api/v1/config/cloud — 账号下完整的云端设备清单。
 // 分页与 token 续期都由执行器处理；mynetd 只转发结构化结果。
 func (s *Server) handleConfigCloud(w http.ResponseWriter, r *http.Request) {
-	data, err := s.opsJSON([]string{"config", "cloud", "--json"})
+	data, err := nodes.Cloud(s.opsJSON)
 	if err != nil {
 		// 云端会话失效必须 need_login=true，UI 才能引导重新登录（不能吞成 502）。
 		status := http.StatusBadGateway
-		if isAuthExpired(err.Error()) {
+		if nodes.AuthExpired(err.Error()) {
 			status = http.StatusUnauthorized
 		}
 		writeJSON(w, status, map[string]any{"success": false, "message": err.Error(), "need_login": status == http.StatusUnauthorized})
 		return
 	}
-	// 名称本地永久缓存：成功拉到清单就刷新 id→名称（断网/掉登录仍可显示）
-	mergeNodeNames(data)
 	writeJSON(w, 200, map[string]any{"success": true, "data": data})
-}
-
-// isAuthExpired 判定云端登录/续期是否失效。覆盖 CLI 文本嗅探的历史形态
-// （B2：分类靠文本，见 spec/local-api.md），避免 401 被回成 need_login=false。
-func isAuthExpired(msg string) bool {
-	m := strings.ToLower(msg)
-	for _, n := range []string{
-		"need_login",
-		"http 401",
-		"unauthenticated",
-		"refresh_token_invalid",
-		"refresh token",
-		"自动续期失败",
-		"登录已失效",
-		"未登录",
-	} {
-		if strings.Contains(m, n) {
-			return true
-		}
-	}
-	return false
 }
 
 // GET /api/v1/config/identity — 空间名/用户名/节点名
@@ -367,56 +345,31 @@ func (s *Server) handleConfigActive(w http.ResponseWriter, r *http.Request) {
 // 生成目标驱动投影 → 启动目标驱动 → 安装 OS 路由。浏览器只调用本地 URL，
 // 每一步都经 Ops 落到 mynet command。
 func (s *Server) switchConfig(w http.ResponseWriter, useArgv []string) {
-	oldDriver := s.activeDriver()
-	if oldDriver != "" {
-		_, _ = s.Ops([]string{"service", "stop", oldDriver})
+	out := s.nodeOperations().Switch(useArgv)
+	status := 500
+	res := map[string]any{"success": false, "stage": out.Stage}
+	if out.Data != nil {
+		res["data"] = out.Data
 	}
-	m, err := s.opsJSON(useArgv)
-	if err != nil {
-		writeJSON(w, 400, map[string]any{"success": false, "message": err.Error(), "stage": "switch"})
-		return
+	if out.Driver != "" {
+		res["driver"] = out.Driver
 	}
-	if _, err := s.Ops([]string{"apply", "--active"}); err != nil {
-		writeJSON(w, 500, map[string]any{"success": false, "data": m, "message": "配置已切换，但生成运行配置失败: " + err.Error(), "stage": "apply"})
-		return
-	}
-	newDriver := driverFromConfigResult(m)
-	if newDriver == "" {
-		newDriver = s.activeDriver()
-	}
-	if newDriver == "" {
-		newDriver = "gnb"
-	}
-	if _, err := s.Ops([]string{"service", "start", newDriver}); err != nil {
-		writeJSON(w, 500, map[string]any{"success": false, "data": m, "message": "运行配置已生成，但启动失败: " + err.Error(), "stage": "start", "driver": newDriver})
-		return
-	}
-	markTunnelWantDriver(true, newDriver)
-	if _, err := s.Ops([]string{"apply", "--auto"}); err != nil {
-		writeJSON(w, 200, map[string]any{"success": true, "data": m, "warning": "节点已启动，但系统路由未完全应用: " + err.Error(), "stage": "routes", "driver": newDriver})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"success": true, "data": m, "stage": "running", "driver": newDriver})
-}
-
-func driverFromConfigResult(m map[string]any) string {
-	if active, ok := m["active"].(map[string]any); ok {
-		if d, _ := active["driver"].(string); d == "gnb" || d == "wireguard" {
-			return d
+	switch out.Stage {
+	case "started":
+		status = 200
+		res["success"] = true
+		res["stage"] = "running"
+	case "routes":
+		status = 200
+		res["success"] = true
+		res["warning"] = "节点已启动，但系统路由未完全应用: " + redactSecrets(out.Message)
+	default:
+		if out.Invalid {
+			status = 400
 		}
+		res["message"] = redactSecrets(out.Message)
 	}
-	if d, _ := m["driver"].(string); d == "gnb" || d == "wireguard" {
-		return d
-	}
-	return ""
-}
-
-func (s *Server) activeDriver() string {
-	m, err := s.opsJSON([]string{"config", "status", "--json"})
-	if err != nil || m["initialized"] != true {
-		return ""
-	}
-	return driverFromConfigResult(m)
+	writeJSON(w, status, res)
 }
 
 // GET /api/v1/plugins
@@ -449,52 +402,25 @@ func (s *Server) handleConfigApply(w http.ResponseWriter, r *http.Request) {
 		start = *body.Start
 	}
 
-	steps := []map[string]any{{"name": "生成运行配置", "state": "running"}}
-	out, err := s.Ops([]string{"apply", "--active"})
-	if err != nil {
-		msg := err.Error()
-		if m, ok := out.(map[string]any); ok {
-			if se, _ := m["stderr"].(string); strings.TrimSpace(se) != "" {
-				msg = strings.TrimSpace(se)
-			}
-		}
-		steps[0]["state"] = "failed"
-		writeJSON(w, 500, map[string]any{"success": false, "message": msg, "steps": steps})
-		return
+	out := s.nodeOperations().Apply(start)
+	ok := out.Stage == "applied" || out.Stage == "started"
+	status := 200
+	payload := map[string]any{"success": ok, "steps": out.Steps}
+	if out.Stage != "apply" {
+		payload["data"] = out.Applied
 	}
-	steps[0]["state"] = "done"
-	started := ""
-	if start {
-		steps = append(steps, map[string]any{"name": "重启网络连接", "state": "running"})
-		driver := s.activeDriver()
-		if driver == "" {
-			driver = "gnb"
+	if ok || out.Stage == "routes" {
+		started := ""
+		if out.Stage != "applied" {
+			started = fmt.Sprintf("%v", out.Started)
 		}
-		// apply 投影 → service start 隧道 → apply --auto 装 OS 路由
-		if so, err := s.Ops([]string{"service", "start", driver}); err != nil {
-			steps[len(steps)-1]["state"] = "failed"
-			writeJSON(w, 500, map[string]any{
-				"success": false, "data": out, "steps": steps,
-				"message": "运行配置已生成，但网络连接启动失败: " + err.Error(),
-			})
-			return
-		} else {
-			started = fmt.Sprintf("%v", so)
-			steps[len(steps)-1]["state"] = "done"
-			markTunnelWantDriver(true, driver)
-		}
-		steps = append(steps, map[string]any{"name": "应用系统路由和防火墙", "state": "running"})
-		if _, err := s.Ops([]string{"apply", "--auto"}); err != nil {
-			steps[len(steps)-1]["state"] = "failed"
-			writeJSON(w, 500, map[string]any{
-				"success": false, "data": out, "started": started, "steps": steps,
-				"message": "网络已启动，但系统路由或防火墙应用失败: " + err.Error(),
-			})
-			return
-		}
-		steps[len(steps)-1]["state"] = "done"
+		payload["started"] = started
 	}
-	writeJSON(w, 200, map[string]any{"success": true, "data": out, "started": started, "steps": steps})
+	if !ok {
+		status = 500
+		payload["message"] = redactSecrets(out.Message)
+	}
+	writeJSON(w, status, payload)
 }
 
 // markTunnelWant 记录用户意图（启动/停止），供 mynetd 开机恢复。
@@ -518,18 +444,10 @@ func (s *Server) handleConfigPrepare(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]any{"success": false, "message": "POST only"})
 		return
 	}
-	for _, step := range []struct {
-		name string
-		argv []string
-	}{
-		{"keys", []string{"config", "keys", "ensure", "--json"}},
-		{"sync", []string{"config", "keys", "sync", "--connect", "--json"}},
-		{"pull", []string{"config", "pull", "--download-only", "--json"}},
-	} {
-		if _, err := s.opsJSON(step.argv); err != nil {
-			writeJSON(w, 502, map[string]any{"success": false, "stage": step.name, "message": err.Error()})
-			return
-		}
+	out := s.nodeOperations().Prepare()
+	if out.Stage != "" {
+		writeJSON(w, 502, map[string]any{"success": false, "stage": out.Stage, "message": redactSecrets(out.Message)})
+		return
 	}
 	writeJSON(w, 200, map[string]any{"success": true})
 }

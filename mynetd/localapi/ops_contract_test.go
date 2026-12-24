@@ -105,3 +105,33 @@ func TestOpsSecretArgvRejectedBeforeOps(t *testing.T) {
 		t.Fatalf("secret argv should 400: %d", rec.Code)
 	}
 }
+
+func TestNodeStatusDeploymentTarget(t *testing.T) {
+	s := NewServer(Config{Token: "t"})
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{`{"node_id":"2","state":"RUNNING"}`, true},
+		{`{"node_id":"1","state":"RUNNING"}`, false},
+		{`{"state":"RUNNING"}`, false},
+		{`{"node_id":"2","state":"RUNNING","active_node_id":"1"}`, false},
+		{`{"node_id":"2","state":"RUNNING","online":false}`, false},
+		{`{"node_id":2,"online":true}`, true},
+		{`{"node_id":"2","state":"STOPPED","online":true}`, false},
+		{`{"node_id":"2","state":"RUNNING","config_mismatch":true}`, false},
+		{`null`, false},
+	} {
+		s.Ops = func([]string) (any, error) { return opsOut(tc.raw), nil }
+		req := httptest.NewRequest("GET", "/api/v1/node-status?expected_node_id=2", nil)
+		req.Host = "127.0.0.1:8096"
+		rec := httptest.NewRecorder()
+		s.mux.ServeHTTP(rec, req)
+		var response struct {
+			Running *bool `json:"target_running"`
+		}
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &response) != nil || response.Running == nil || *response.Running != tc.want {
+			t.Fatalf("wrong target status for %s", tc.raw)
+		}
+	}
+}

@@ -2,7 +2,8 @@ package localapi
 
 import (
 	"net/http"
-	"strings"
+
+	"github.com/mynet-club/mynet_agent/mynetd/nodes"
 )
 
 // Serialize context/key mutations with connect, including across browser tabs.
@@ -44,80 +45,32 @@ func (s *Server) handleConfigConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]any{"success": false, "message": "POST only"})
 		return
 	}
-	steps := []map[string]any{}
-	reply := func(status int, stage, message string) {
-		payload := map[string]any{"success": status == 200, "stage": stage, "message": redactSecrets(message), "steps": steps, "retryable": status != 200 && status != 400}
-		if strings.Contains(message, "need_login") {
-			status = 401
-			payload["code"] = "need_login"
-			payload["need_login"] = true
-			payload["message"] = "登录已失效，请重新登录后重试"
-		}
-		writeJSON(w, status, payload)
+	writeConnection(w, s.nodeOperations().Connect("", ""))
+}
+
+func (s *Server) nodeOperations() nodes.Operations {
+	run := s.Ops
+	if run == nil {
+		run = defaultExecMynet
 	}
-	m, err := s.opsJSON([]string{"config", "status", "--json"})
-	if err != nil {
-		reply(502, "identity", "读取设备身份失败: "+err.Error())
-		return
+	return nodes.Operations{Query: s.opsJSON, Execute: run, Want: markTunnelWantDriver}
+}
+
+func writeConnection(w http.ResponseWriter, out nodes.Outcome) {
+	status := 502
+	if out.Stage == "started" {
+		status = 200
+	} else if out.Invalid {
+		status = 400
 	}
-	active, _ := m["active"].(map[string]any)
-	driver := driverFromConfigResult(m)
-	nodeID, _ := active["node_id"].(string)
-	if m["initialized"] != true || m["mode"] != "online" || nodeID == "" || driver == "" {
-		reply(400, "identity", "请先登录并选择云端设备，再接入本机")
-		return
+	payload := map[string]any{"success": status == 200, "stage": out.Stage, "message": redactSecrets(out.Message), "steps": out.Steps, "retryable": status == 502}
+	if status == 502 && nodes.AuthExpired(out.Message) {
+		status = 401
+		payload["code"] = "need_login"
+		payload["need_login"] = true
+		payload["message"] = "登录已失效，请重新登录后重试"
 	}
-	for _, step := range []struct {
-		id, name string
-		argv     []string
-	}{
-		{"keys", "准备本机身份", []string{"config", "keys", "ensure", "--json"}},
-		{"sync", "同步公钥与启用设备", []string{"config", "keys", "sync", "--connect", "--json"}},
-		{"pull", "加载网络配置", []string{"config", "pull", "--download-only", "--json"}},
-	} {
-		state := map[string]any{"id": step.id, "name": step.name, "state": "running"}
-		steps = append(steps, state)
-		if _, err := s.opsJSON(step.argv); err != nil {
-			state["state"] = "failed"
-			reply(502, step.id, step.name+"失败: "+err.Error())
-			return
-		}
-		state["state"] = "done"
-	}
-	for _, step := range []struct {
-		id, name string
-		argv     []string
-	}{
-		{"apply", "生成运行配置", []string{"apply", "--active"}},
-		{"start", "启动网络连接", []string{"service", "start", driver}},
-		{"routes", "应用系统路由", []string{"apply", "--auto"}},
-	} {
-		state := map[string]any{"id": step.id, "name": step.name, "state": "running"}
-		steps = append(steps, state)
-		if out, err := s.Ops(step.argv); err != nil {
-			state["state"] = "failed"
-			// A partially started tunnel must not survive a failed connect as a success.
-			if step.id == "start" || step.id == "routes" {
-				cleanup := map[string]any{"id": "cleanup", "name": "停止未完成的连接", "state": "done"}
-				if _, stopErr := s.Ops([]string{"service", "stop", driver}); stopErr != nil {
-					cleanup["state"] = "failed"
-				}
-				steps = append(steps, cleanup)
-				markTunnelWantDriver(false, driver)
-			}
-			message := err.Error()
-			if data, ok := out.(map[string]any); ok {
-				if detail, ok := data["stderr"].(string); ok && strings.TrimSpace(detail) != "" {
-					message = strings.TrimSpace(detail)
-				}
-			}
-			reply(502, step.id, step.name+"失败: "+message)
-			return
-		}
-		state["state"] = "done"
-	}
-	markTunnelWantDriver(true, driver)
-	reply(200, "started", "连接已启动，正在检查实际状态")
+	writeJSON(w, status, payload)
 }
 
 func isContextMutation(argv []string) bool {
