@@ -371,7 +371,7 @@ func (s *Server) withSecurity(next http.Handler) http.Handler {
 			return
 		}
 		// MCP 与系统浏览器回调不需要本机管理凭据。
-		if r.URL.Path != "/mcp" && !strings.HasPrefix(r.URL.Path, "/oauth/") {
+		if r.URL.Path != "/mcp" && r.URL.Path != "/api/v1/utc/actions" && !strings.HasPrefix(r.URL.Path, "/oauth/") {
 			s.ensureToken(w, r)
 		}
 		next.ServeHTTP(w, r)

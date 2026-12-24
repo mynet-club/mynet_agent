@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -59,6 +60,20 @@ func (s *Server) handleUTCActions(w http.ResponseWriter, r *http.Request) {
 		fail(405, "METHOD_NOT_ALLOWED", "仅支持 POST")
 		return
 	}
+	// ensureToken bootstraps the browser session but does not authenticate
+	// a mutation. Require the cookie already present on the incoming request.
+	if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, "http://"+r.Host) {
+		fail(http.StatusForbidden, "UTC_ORIGIN_INVALID", "请从本机管理页面操作")
+		return
+	}
+	s.mu.Lock()
+	token := s.tok
+	s.mu.Unlock()
+	cookie, err := r.Cookie(AuthCookieName)
+	if err != nil || token == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(token)) != 1 {
+		fail(http.StatusUnauthorized, "UTC_LOCAL_AUTH_REQUIRED", "请刷新本机管理页面后重试")
+		return
+	}
 	var a provision.Action
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -73,7 +88,6 @@ func (s *Server) handleUTCActions(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
 	defer cancel()
 	var out provision.Outcome
-	var err error
 	if !s.TryRunExclusive(func() error { out, err = s.UTCAction(ctx, a); return err }) {
 		fail(409, "UTC_BUSY", "配置正在变更，请稍后再试")
 		return

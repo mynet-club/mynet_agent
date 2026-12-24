@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc/endpoint"
 	"github.com/mynet-club/mynet_agent/mynet/utc/enrollment"
@@ -55,6 +56,20 @@ func (h utcActionHost) Intent(peer uint64, on bool) error {
 func (h utcActionHost) Result(peer uint64, state, reason string) error {
 	if !h.current() {
 		return provision.ErrAccount
+	}
+	if state == "" && reason == "" {
+		h.m.pairMu.Lock()
+		defer h.m.pairMu.Unlock()
+		store, err := endpoint.LoadPairIntents(utils.GetMyNetHome())
+		if err != nil {
+			return errors.New("无法核对本机配对意图")
+		}
+		if intent, ok := store.Get(peer); ok && !intent.Enabled() && intent.Reason == provision.RevokePending(h.node) && h.current() {
+			if _, err := store.SetResult(peer, "", "", time.Now().Unix()); err == nil {
+				return nil
+			}
+		}
+		return errors.New("无法确认本机撤销结果")
 	}
 	if err := h.m.SetPairIntentResult(peer, state, reason); err != nil {
 		return errors.New("无法记录配对结果")
@@ -122,12 +137,6 @@ func (m *utcManager) runAction(ctx context.Context, s *localapi.Server, a provis
 	if !active() {
 		return out, provision.ErrAccount
 	}
-	if a.Operation == "enable" && m.Status().Configured {
-		if _, err := m.SetEnabled(true); err != nil {
-			return out, errors.New("无法开启本机 UTC 服务")
-		}
-		return provision.Outcome{Applied: true, Message: "本机 UTC 已开启"}, nil
-	}
 	c, err := s.UTCActionClient(ctx, a.Node, mode.Active.TenantID, active)
 	if err != nil {
 		return out, err
@@ -137,11 +146,53 @@ func (m *utcManager) runAction(ctx context.Context, s *localapi.Server, a provis
 	if err == nil && !c.Current() {
 		return out, provision.ErrAccount
 	}
-	if err == nil && a.Operation == "enable" {
-		if _, err = m.SetEnabled(true); err != nil {
-			return out, errors.New("配置已同步，无法开启本机 UTC 服务")
-		}
-		out.Message = "配置已同步，本机 UTC 已开启"
-	}
 	return out, err
+}
+
+func (h utcActionHost) Configured() bool {
+	if !h.current() {
+		return false
+	}
+	st := h.m.Status()
+	if !st.Configured {
+		return false
+	}
+	// A disabled service may still have the last rendered file on disk.
+	intents, err := endpoint.LoadPairIntents(utils.GetMyNetHome())
+	if err != nil {
+		return false
+	}
+	for _, p := range st.Peers {
+		if intent, ok := intents.Get(p.TransportID); ok && !intent.Enabled() {
+			return false
+		}
+	}
+	return true
+}
+
+func (h utcActionHost) Enable() error {
+	if !h.current() {
+		return provision.ErrAccount
+	}
+	if _, err := h.m.SetEnabled(true); err != nil {
+		return errors.New("无法开启本机 UTC 服务")
+	}
+	return nil
+}
+
+func (h utcActionHost) PendingRevokes() ([]uint64, error) {
+	if !h.current() {
+		return nil, provision.ErrAccount
+	}
+	store, err := endpoint.LoadPairIntents(utils.GetMyNetHome())
+	if err != nil {
+		return nil, errors.New("无法核对本机配对意图")
+	}
+	var ids []uint64
+	for _, intent := range store.List() {
+		if !intent.Enabled() && intent.Reason == provision.RevokePending(h.node) {
+			ids = append(ids, intent.PeerID)
+		}
+	}
+	return ids, nil
 }

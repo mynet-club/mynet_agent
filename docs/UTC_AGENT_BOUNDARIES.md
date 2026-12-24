@@ -25,9 +25,7 @@
 
 ## 沿调用链发现的剩余边界
 
-**优先级一，桌面 GUI 仍掌握业务流程。** mynet_gui/src/pages/local/LocalUtcPage.vue 的 applyPairIntent 通过 src/utils/utcPairAction.ts 先写本地意图，再调用 ensureEnrollment、getClientConfig、createPairApproval 或 listPairApprovals 和 revokePairApproval、setAcceleration，最后由页面决定同步配置还是关闭本地 UTC。这个流程跨越云端和本地两份状态。换节点期间再次读取页面当前节点，无法仅靠一次请求的成功证明多步操作仍属于原节点。OpenWrt 的 rpcd 只转发给本地 API，没有这段 UI 编排。两种宿主操作同名开关时，不能假定结果一致。
-
-建议先在公共 Agent 增加显式的配对操作入口，绑定已验证会话和原节点，区分期望状态、云端受理、投影提交及运行状态。撤销必须使用 API 返回的匹配请求及版本。GUI 和 LuCI 在新入口可用时只提交操作并展示状态。保留原本地意图接口的离线语义，避免旧 GUI 调用一次却触发两次云写。此次未给只读通知客户端增加写权限。
+**桌面业务入口。** 原 GUI 的 utcPairAction 和 utcEnrollment 编排已删除。旧本地意图写入与新 actions 的权限和行为不同，见下文 P6.6。后台通知客户端保持只读。
 
 **优先级二，多节点作用域。** 当前 endpoint.PairIntentPath 仍是单 home 下 conf/local/utc_pairs.json，以对端 ID 为键。单 daemon 的锁消除了并发读改写覆盖，但没有给历史记录增加本机节点归属。后续先核实存量映射和迁移策略，不能把不明归属的旧意图自动套到另一节点。手动配置同步也需在 Agent 侧绑定来源和代次，逐步替换由 UI 携带整份拓扑的方式。
 
@@ -35,7 +33,7 @@
 
 ## API 互操作细节与独立跟踪
 
-PairRequestController::index 返回 items。GUI 的 findApprovedPair 以 pair_id 对 approved 记录分组，再匹配双方 transport，提取记录 id 和 revision。撤销路径参数使用记录 id，提交 expected_revision。没有匹配记录时只报告本地意图已保存。本次只修正这一处反馈，不替原 GUI 自动发起新的授权请求。后续迁移还需处理并发版本冲突、配对完成但本地应用失败、过期 UI 操作及多对端保留。
+PairRequestController::index 返回 items。公共 provision.Client.revoke 按 pair_id 分组核对双方 approved 记录，选择较高 revision 对应的请求 ID，提交 expected_revision。冲突返回失败，由用户刷新后重试。自助路径由 API 判定双方资格并生成批准记录，无独立的 GUI 人工审批步骤。撤销通知可由 outbox 异步补送，API 回执不能证明 Core 已收回租约。
 
 P6.5 三项验收尾项继续以 [冻结回归](EMBEDDED_RUNTIME_P6.md) 为准，分别是同租户第二身份实切、OpenWrt 在线网关和 Windows 下载中换钥缺证。此次源代码复核和隔离测试不改变这些结论。
 
@@ -47,7 +45,7 @@ P6.5 三项验收尾项继续以 [冻结回归](EMBEDDED_RUNTIME_P6.md) 为准�
 
 ## P6.6 显式 UTC 操作
 
-本节取代上文 P6.5 对桌面 GUI 配对编排的现状说明。专家模式和简洁模式的首次开通、配对、撤销与配置同步都通过本机 POST /api/v1/utc/actions。GUI 只提交用户选择，刷新本地状态，不再经页面转送证书、根引用、云端版本或拓扑。未升级的 Agent 需要先升级，不回退执行多步云写。已配置时的本地启停仍支持原本机接口。云端的租户管理、用量查询、手工 transport 登记不属于本机自助开通。
+本节取代上文 P6.5 对桌面 GUI 配对编排的现状说明。专家模式和简洁模式的首次开通、配对、撤销与配置同步都通过本机 POST /api/v1/utc/actions。GUI 只提交用户选择，刷新本地状态，不再经页面转送证书、根引用、云端版本或拓扑。未升级的 Agent 需要先升级，不回退执行多步云写。两页开启都走 enable，关闭保留本机接口，旧客户端仍可使用本地开关。云端的租户管理、用量查询、手工 transport 登记不属于本机自助开通。
 
 | operation | 输入（规范十进制字符串） | 公共 Agent 的行为 |
 |---|---|---|
@@ -64,3 +62,34 @@ P6.5 三项验收尾项继续以 [冻结回归](EMBEDDED_RUNTIME_P6.md) 为准�
 P6.6 隔离回归证据在 /private/tmp/p66utc.L4ia0a。go-cmd-mynetd-final.log 和 go-provision-localapi.log 共 332 个顶层 PASS，跨仓桥接用例默认跳过。GUI 全套 479 项通过，类型检查与独立构建通过。API 内存库 18 项中 17 项通过、1 项对应同一跨仓联调入口。没有线上开通、授权或性能测试。测试阶段每配对额度仅由 API 配置，详见 mynet_api/app/Modules/Utc/PAIR_DEFAULTS.md。
 
 P6.6 跨仓补验（Agent e925b99、API 99ab112、UTC c7551ce）。在 macOS 隔离环境单独运行 TestUTCBridgeLaravel，1 项通过，0 失败、0 跳过。Agent 生成 CSR，Laravel 内存库签发，Agent 安装后通过回环双向 TLS，单对端配置同步、候选地址与证书固定值顺序及 utcd --check 均通过。证据见 /tmp/p66-utc-bridge.oCHA5Z 的 freeze.txt、test.log 和 result.txt。该批从管理器入口验证，未经过 GUI 或 /api/v1/utc/actions，未验证线上配对。临时脚本未启用日志排他创建，未记录既有 share_paths.go 差异摘要，留作单次观测，不复用该脚本。
+
+## P6.6 桌面业务复核
+
+| 操作 | 调用链与权威状态 |
+|---|---|
+| 身份与开通 | LocalUtcPage / ExtremePage → localApi.utcAction → localapi.handleUTCActions（校验已有 HttpOnly 会话 Cookie 和请求携带的 Origin、互斥、75 秒上下文）→ utcManager.runAction → UTCActionClient → provision.Client.Execute。显式 enroll 或按需检查引用，客户端生成 CSR，Laravel client-enroll 签发，InstallEnrollBundle 安装。refs_ready 只反映引用文件就绪。 |
+| 启用 | 已有可用配置也先绑定账号、租户和节点，再由 Execute 选择直接 Enable 或先注册、下载并应用。配置含本地关闭的对端时不得直接重启旧文件。SetEnabled 保存开关并启动或停止宿主管理的执行循环。 |
+| 新增与批准 | onPairIntent → pair → 记录本地意图 → enableAndPair 只设置本机云开关 → PairRequestController::store 复用或新建批准配对 → PairProvisioning::ensure → client-config。未配置时也能选择首个对端。对端开关归对端。 |
+| 同步与删除 | ClientConfigController::show 生成 approved 拓扑。Execute 校验节点和对端，utcActionHost.Apply 排除本地关闭项并保留既有 UDP 映射，syncLocked 原子写入，按本地意图重启。revoke 未命中不停止。确认撤销后在意图文件中按本机节点标注待投影，sync 不重放撤销。空列表还要复查本机无 approved 行才停机，成功后清除标记。普通空同步或缺失 peers 不允许停机。 |
+| 回读 | getUtcStatus 读取开关、配置和管理循环。getUtcPairs → BuildPairViews → classifyPairView 汇合意图、AD 投影、桥与租约。页面按 state=tcp 计数；pending、degraded、revoking 均不计入。确认数据面还需独立的受管路径流量观测。 |
+
+额度属于 API 策略。新配对默认 100 Mbps、10^15 字节，显式额度优先，既有策略不因重试充值。client-config 下发拓扑，不携带额度。策略写入、Core 签发租约、Relay 限速与计量须分段取证，utcd --check 只证明配置可解析。
+
+尚未统一的部分包括 Android Open 的单对端投影、桌面 Apply 的意图过滤与 UDP 映射、后台只增不删策略、旧本地接口。节点标记只约束撤销恢复，不迁移历史意图。云端确认与本地标记写入之间仍有崩溃窗口，同一节点的重复撤销会提示先同步。失败后应先同步。client-config 的 config_version 是格式版本，缺少可校验的拓扑代次与有效期，不能排除所有旧快照。utcManager.running 在启动执行循环后置位，不能证明子进程存活。
+
+### 验收矩阵与收口判断
+
+复用入口为 Agent 仓的 `bash scripts/test_p66_utc_actions.sh`。依赖相邻 GUI 的 Vitest、API 的 PHPUnit、Go 和 UTC 的 bin/macos/utcd，其他本机路径可指定 MYNET_UTCD_CHECK_BINARY。缺依赖或缺具名 PASS 均不算通过。执行证据冻结在 Agent d4dfa05、GUI 585acea 加工作区差异、API 99ab112、UTC c7551ce。d4dfa05 是并行的共享目录变更。
+
+| 场景 | 证据等级与结果 | 仍缺 |
+|---|---|---|
+| 首次和重复开通、同步 | 隔离集成通过。Vitest 使用真实 localApi 和 Axios HTTP 适配器，GET 种 Cookie 后三次 POST。两次 enroll 只发一次 CSR，sync 得到一个对端。真实 Laravel 测试签发与生成配置，临时 HOME 落盘，utcd --check 通过。enabled 和 running 均为 false | 未挂载 Vue 或启动桌面外壳。会话 active 回调、Relay 和本机凭据为夹具，未穿透 runAction 的在线模式选择。Laravel 用 SQLite 内存库，配对由既有测试 recordCorePair 预置，sync 回读该次 PHP 输出 |
+| 启用、重复点击、身份变化 | 模拟通过。已配置重复启用不访问云端，过期会话拒绝，互斥冲突拒绝，迟到配对应答不投影 | 未证明进程启动、请求中停止和完整重启、真实断网或云端 401 续期 |
+| 配对、审批、多对端 | 模拟通过。只开启本节点，检查 provisioned，保留多对端 UDP 映射，排除本地关闭项 | GUI 发起真实 pair、重复配对、已有配对恢复、保留其他配对的单项撤销仍需同一隔离库贯通 |
+| 最后一项撤销 | 隔离 HTTP + 模拟云。无 Cookie 401，有 Cookie 200，记录 ID 和版本由 Agent 选择，管理器 enabled 从 true 到 false 并持久化，重建管理器保持关闭。未命中不误停由单测覆盖 | 进程起始即未运行，未证明终止真实进程或回收租约 |
+| 超时、迟到与恢复 | 模拟通过。撤销成功后下载超时，重复撤销被拦截，旧对端回流和仍有批准记录的空快照都被拒绝。再次 sync 完成停用且未重复云写。另有投影失败返回未应用的断言 | 普通配对写成功后应用失败再恢复、任意非空残缺或过期拓扑尚无完整证据 |
+| 额度、租约和数据面 | 额度为 API 契约与独立回归，未在上述调用中实测默认、显式额度或消耗。真机及线上 BLOCKED | 缺少已确认可恢复的同租户双端业务环境和 Core、Relay 运行观测。无在线授权、限速、租约、计量或数据面结论 |
+
+证据根目录 `/var/folders/fy/391zlg_x2kz6g59nj729sddm0000gn/T/`。p66actions.wo13gZXl/INDEX.md 为最终两项具名桥接，2 PASS、0 FAIL、0 SKIP。p66actions.wLy4SuQM/INDEX.md 为分段回归，其中 Go 原始日志按包为 11、5、5 个顶层 PASS（含一个无关用例，索引只列 13 个重点项），GUI 11 项、类型检查零错误，PHPUnit 合计 13 项跳过 1 项。该批未逐项列出 PHP 名称，不据此推断额度验收。早期撤销夹具初始即关闭，状态变化只采信最终批次。两批不累加。
+
+P6.6 未收口。下一步在隔离 Laravel 中保持同一会话与数据库，走真实 pair-requests 和撤销路由，捕获策略、重复操作和多对端状态；再在可恢复环境单独核对进程、租约和路径流量。P6.5 三项继续独立跟踪。

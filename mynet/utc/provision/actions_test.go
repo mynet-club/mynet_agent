@@ -14,6 +14,9 @@ import (
 )
 
 type actionHostFixture struct {
+	configured   bool
+	enables      int
+	pending      []uint64
 	ready        bool
 	current      bool
 	intents      []string
@@ -32,6 +35,11 @@ func (h *actionHostFixture) Intent(peer uint64, on bool) error {
 	return nil
 }
 func (h *actionHostFixture) Result(peer uint64, state, reason string) error {
+	if reason == RevokePending("101") {
+		h.pending = []uint64{peer}
+	} else if state == "" {
+		h.pending = nil
+	}
 	h.results = append(h.results, fmt.Sprintf("%d:%s:%s", peer, state, reason))
 	return nil
 }
@@ -109,6 +117,9 @@ func TestExecuteRevokeUsesMatchingApprovedRowAndRevision(t *testing.T) {
 	c := actionClient(func(method, path string, body any) ([]byte, int, error) {
 		switch {
 		case method == http.MethodGet && strings.HasPrefix(path, "/api/v1/utc/pair-requests"):
+			if revokePath != "" {
+				return actionReply(map[string]any{"items": []approval{}}), 200, nil
+			}
 			return actionReply(map[string]any{"items": []map[string]any{
 				{"id": 71, "pair_id": 88, "transport_id": "101", "state": "approved", "revision": 4},
 				{"id": 92, "pair_id": 88, "transport_id": "102", "state": "approved", "revision": 4},
@@ -240,5 +251,75 @@ func TestExecuteRejectsInvalidOrStaleIdentityBeforeCloudWrites(t *testing.T) {
 	}
 	if calls != 0 || len(h.intents) != 0 {
 		t.Fatalf("invalid/stale action performed work: calls=%d intents=%v", calls, h.intents)
+	}
+}
+
+func (h *actionHostFixture) Configured() bool                  { return h.configured }
+func (h *actionHostFixture) Enable() error                     { h.enables++; return nil }
+func (h *actionHostFixture) PendingRevokes() ([]uint64, error) { return h.pending, nil }
+
+func TestExecuteConfiguredEnableRequiresSession(t *testing.T) {
+	h := &actionHostFixture{configured: true}
+	c := actionClient(func(string, string, any) ([]byte, int, error) {
+		t.Fatal("configured enable contacted cloud")
+		return nil, 0, nil
+	})
+	a := Action{Node: "101", Operation: "enable"}
+	for i := 0; i < 2; i++ {
+		if out, err := c.Execute(a, h); err != nil || !out.Applied || out.Cloud != "" {
+			t.Fatalf("enable: %+v %v", out, err)
+		}
+	}
+	c.Current = func() bool { return false }
+	if _, err := c.Execute(a, h); !errors.Is(err, ErrAccount) || h.enables != 2 {
+		t.Fatalf("expired session enabled service: %v %+v", err, h)
+	}
+}
+
+func TestExecuteSyncRecoversConfirmedRevokeOnly(t *testing.T) {
+	writes, reads := 0, 0
+	rows := []approval{{71, 88, "101", "approved", 4}, {92, 88, "102", "approved", 4}}
+	c := actionClient(func(method, path string, body any) ([]byte, int, error) {
+		switch {
+		case method == "GET" && strings.HasSuffix(path, "/pair-requests"):
+			return actionReply(map[string]any{"items": rows}), 200, nil
+		case method == "POST" && strings.HasSuffix(path, "/71/revoke"):
+			writes++
+			rows = []approval{{72, 89, "101", "approved", 1}}
+			return actionReply(map[string]any{"item": approval{71, 88, "101", "revoked", 5}}), 200, nil
+		case method == "GET" && strings.Contains(path, "client-config"):
+			reads++
+			if reads == 1 {
+				return nil, 0, context.DeadlineExceeded
+			}
+			cfg := Topology{Node: "101", Transport: "101", Peers: []Peer{}}
+			if reads == 2 {
+				cfg.Peers = []Peer{{ID: 102}}
+			}
+			return actionReply(cfg), 200, nil
+		}
+		t.Fatalf("unexpected %s %s", method, path)
+		return nil, 0, nil
+	})
+	h := &actionHostFixture{ready: true}
+	out, err := c.Execute(Action{Node: "101", Operation: "revoke", Peer: "102"}, h)
+	if err == nil || out.Cloud != "revoked" || out.Applied || len(h.pending) != 1 {
+		t.Fatalf("lost confirmed revocation: %+v %v", out, err)
+	}
+	if _, err := c.Execute(Action{Node: "101", Operation: "revoke", Peer: "102"}, h); err == nil || len(h.intents) != 1 || writes != 1 {
+		t.Fatal("duplicate revoke replaced pending recovery")
+	}
+	sync := Action{Node: "101", Operation: "sync"}
+	for i := 0; i < 2; i++ {
+		if _, err := c.Execute(sync, h); err == nil || h.disables != 0 || len(h.applications) != 0 {
+			t.Fatalf("stale or partial snapshot applied: %+v", h)
+		}
+	}
+	rows = []approval{}
+	if out, err := c.Execute(sync, h); err != nil || !out.Applied || h.disables != 1 || len(h.pending) != 0 {
+		t.Fatalf("recovery: %+v %v %+v", out, err, h)
+	}
+	if _, err := c.Execute(sync, h); err == nil || h.disables != 1 || writes != 1 {
+		t.Fatalf("replayed revoke or unconfirmed stop: writes=%d %+v", writes, h)
 	}
 }
