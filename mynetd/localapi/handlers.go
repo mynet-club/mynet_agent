@@ -126,6 +126,7 @@ func (s *Server) dispatch(w http.ResponseWriter, argv []string) {
 			return
 		}
 		defer s.configMutation.Unlock()
+		defer s.runtimeReads.invalidate()
 	}
 
 	if s.Ops == nil {

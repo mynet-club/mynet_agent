@@ -81,10 +81,7 @@ func (s *Server) handleConfigRuntime(w http.ResponseWriter, r *http.Request) {
 
 // opsJSON 调执行器并解开 stdout 的 JSON 对象。
 func (s *Server) opsJSON(argv []string) (map[string]any, error) {
-	if s.Ops == nil {
-		s.Ops = defaultExecMynet
-	}
-	out, err := s.Ops(argv)
+	out, err := s.readOps(argv)
 	return decodeOpsObject(out, err)
 }
 

@@ -151,13 +151,20 @@ func (s *Server) handleExperienceState(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "GET only"})
 		return
 	}
-	wizard := s.wizardStateData()
-	data := map[string]any{"wizard": wizard}
+	ready := make(chan struct{})
+	var wizard map[string]any
+	go func() { defer close(ready); wizard = s.wizardStateData() }()
+	data := map[string]any{}
 	if node, err := s.opsJSON([]string{"node-status", "--json"}); err == nil {
+		if node != nil && s.MachineID != nil {
+			node["machine_id"] = s.MachineID()
+		}
 		data["node"] = node
 	} else {
 		data["node"] = map[string]any{"state": "UNAVAILABLE", "detail": err.Error()}
 	}
+	<-ready
+	data["wizard"] = wizard
 	data["state"], data["primary_action"] = experienceState(wizard, data["node"])
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": data})
 }
@@ -352,6 +359,13 @@ func (s *Server) wizardStateData() map[string]any {
 	// 运行中的身份以 active profile 为准：mynet.conf 可能残留切换/迁移前的旧 NODE_ID，
 	// 两处不一致时 UI 会「一边成功一边未配置」。
 	if data, err := s.opsJSON([]string{"config", "identity", "--json"}); err == nil && data != nil {
+		identity := map[string]any{}
+		for _, key := range []string{"node_id", "node_name", "tenant_name", "user_email", "driver"} {
+			if value, ok := data[key].(string); ok {
+				identity[key] = value
+			}
+		}
+		st["identity"] = identity
 		if id, _ := data["node_id"].(string); id != "" {
 			st["node_id"] = id
 		}

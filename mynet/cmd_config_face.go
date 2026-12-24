@@ -126,34 +126,6 @@ func fetchRemoteTenantsDirectHTTP(cred *Credential) []remoteTenant {
 }
 
 // pickDefaultTenant 用户裁定：默认租户是 ID 最大的那条。
-// fetchRemoteNodeName 从云端节点清单取显示名（/api/v1/nodes 分页）。
-func fetchRemoteNodeName(cred *Credential, nodeID string) string {
-	if cred == nil || nodeID == "" {
-		return ""
-	}
-	rows, err := allCloudNodes(newBackClientQuick(cred))
-	if err != nil {
-		return ""
-	}
-	for _, it := range rows {
-		m, _ := it.(map[string]any)
-		if m == nil {
-			continue
-		}
-		id := anyToStr(m["node_id"])
-		if id == "" {
-			id = anyToStr(m["id"])
-		}
-		if id != nodeID {
-			continue
-		}
-		if n := firstStr(m, "node_name", "name"); n != "" {
-			return n
-		}
-	}
-	return ""
-}
-
 func pickDefaultTenant(list []remoteTenant) (remoteTenant, bool) {
 	var best remoteTenant
 	found := false
@@ -180,30 +152,6 @@ func normalizeSnowflake(s string) string {
 		return strconv.FormatInt(int64(f), 10)
 	}
 	return s
-}
-
-// rememberTenantName 把云端显示名写回本地 profile，离线也能显示。
-func rememberTenantName(store *config.Store, localKey, name, realID string) {
-	if localKey == "" || name == "" {
-		return
-	}
-	p, err := store.LoadOnlineProfile(localKey)
-	if err != nil || p == nil {
-		return
-	}
-	changed := false
-	if p.TenantName != name {
-		p.TenantName = name
-		changed = true
-	}
-	if realID != "" && p.TenantID != realID && !strings.HasPrefix(p.TenantID, "u_") {
-		// 只有目录键本身就是真实 id 时才改 TenantID 字段；
-		// 目录键是 u_* 合成键时保持不动，避免路径断裂。
-		_ = realID
-	}
-	if changed {
-		_ = store.SaveOnlineProfile(p)
-	}
 }
 
 func configFaceTenants() int {
@@ -764,53 +712,13 @@ func configFaceIdentity() int {
 		if p, err := store.LoadOnlineProfile(m.Active.TenantID); err == nil {
 			out["tenant_name"] = p.TenantName
 			out["node_name"] = p.NodeName
-
-		}
-		// A1：云端节点显示名（如「Mac 笔记本」）—— profile 缺省时补，写回缓存
-		if (out["node_name"] == nil || out["node_name"] == "") && cred != nil && m.Active.NodeID != "" {
-			if n := fetchRemoteNodeName(cred, m.Active.NodeID); n != "" {
-				out["node_name"] = n
-				if p, err := store.LoadOnlineProfile(m.Active.TenantID); err == nil && p.NodeName != n {
-					p.NodeName = n
-					_ = store.SaveOnlineProfile(p)
-				}
-			}
 		}
 	}
-	// ⚠️ 不直连云端补节点名（架构：请求走 WS relay；直连云端 API 违规，
-	// 且网络慢会拖死 wizard/state 30s）。显示名由 localapi 经 relay 补或用本地缓存。
-	// 联网：拉租户列表补名字（本地有缓存 profile 优先，云端补显示名）
-	remote := fetchRemoteTenants(cred)
-	remoteByID := map[string]remoteTenant{}
-	for _, t := range remote {
-		remoteByID[t.ID] = t
-	}
-	remoteDefault, hasDefault := pickDefaultTenant(remote)
-
-	// 迁移残留：本地目录键可能是 `u_<user_id>`，而云端真实 tenant_id 是雪花 ID。
-	// 显示名与 real_tenant_id 一律以云端为准；目录键保持不动（改目录会断路径）。
-	if out["tenant_name"] == nil || out["tenant_name"] == "" {
-		tid, _ := out["tenant_id"].(string)
-		if rt, ok := remoteByID[tid]; ok && rt.Name != "" {
-			out["tenant_name"] = rt.Name
-			out["real_tenant_id"] = rt.ID
-			rememberTenantName(store, tid, rt.Name, rt.ID)
-		} else if hasDefault && remoteDefault.Name != "" {
-			out["tenant_name"] = remoteDefault.Name
-			out["real_tenant_id"] = remoteDefault.ID
-			if tid != "" {
-				rememberTenantName(store, tid, remoteDefault.Name, remoteDefault.ID)
-			}
-			// 只读展示：不写 credential.json。写凭证属登录/显式命令职责。
-		}
-	}
-
 	if list, err := store.ListTenants(); err == nil && len(list) > 0 {
 		type tn struct {
-			ID     string `json:"id"`
-			Name   string `json:"name,omitempty"`
-			Node   string `json:"node_id,omitempty"`
-			RealID string `json:"real_tenant_id,omitempty"`
+			ID   string `json:"id"`
+			Name string `json:"name,omitempty"`
+			Node string `json:"node_id,omitempty"`
 		}
 		var arr []tn
 		for _, id := range list {
@@ -819,37 +727,7 @@ func configFaceIdentity() int {
 				t.Name = p.TenantName
 				t.Node = p.NodeID
 			}
-			if t.Name == "" {
-				if rt, ok := remoteByID[id]; ok {
-					t.Name = rt.Name
-					t.RealID = rt.ID
-				} else if hasDefault {
-					t.Name = remoteDefault.Name
-					t.RealID = remoteDefault.ID
-				}
-			}
 			arr = append(arr, t)
-		}
-		// 云端额外租户（含默认租户）补进列表
-		seen := map[string]bool{}
-		for _, id := range list {
-			seen[id] = true
-		}
-		for _, rt := range remote {
-			if seen[rt.ID] {
-				continue
-			}
-			arr = append(arr, tn{ID: rt.ID, Name: rt.Name, RealID: rt.ID})
-		}
-		out["tenants"] = arr
-	} else if len(remote) > 0 {
-		type tn struct {
-			ID   string `json:"id"`
-			Name string `json:"name,omitempty"`
-		}
-		arr := make([]tn, 0, len(remote))
-		for _, rt := range remote {
-			arr = append(arr, tn{ID: rt.ID, Name: rt.Name})
 		}
 		out["tenants"] = arr
 	}
