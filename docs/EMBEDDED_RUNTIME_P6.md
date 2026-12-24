@@ -110,3 +110,54 @@ Agent 3d5e24a 和 Android 6d53546 已覆盖 Android 生产手动下载、真机�
 - 编译机逐项核对两个公共包的 Go 归档目标，android/arm64、ios/arm64、darwin/arm64、windows/amd64、linux/amd64、linux/mipsle softfloat。四个 daemon 产物分别核对 Mach-O、PE、ELF x86-64 和 ELF MIPS。Android 桥 ELF arm64 和本机 Xcode 无签名 iOS arm64 App、PacketTunnel 均已构建。
 - Android 设备执行独立 embedded 测试二进制，SHA256 d304ada1f47a88d8aeb46b2e7c34fe4a0e3714b7828c3e6b586b8ca09234ab47，8 个顶层用例通过，3 个下载中断子用例均保留原文件、时间及内容。设备临时目录已删除。未更新手机 APK 或替换运行中的 daemon。
 - 下一步优先验证 iPhone 主 App 与扩展并发、挂起及恢复、共享凭据可见性、锁竞争和内存上限，明确跨进程连接归属和同身份重认领代次。桌面补多节点切换与执行器联测，OpenWrt 补固件实机，再推进 P7 DNS 规则与报文路径。六目标构建不代表六端运行验收。
+
+## P6.4 控制面交接与身份隔离（2026-12-24）
+
+### 基线与契约
+
+复核 Agent fcd3b11、iOS ba7e575、Android e45e3fa。P6.3 原始记录的 130 个主机用例及修正端口后的两个桥 4+3 项、Android 独立二进制 8 项与文档一致。原 iOS 端口冲突批次失败，不能计入。旧 Android 制品本体未留存，构建端与设备的 SHA256 日志一致。本轮另行冻结制品。API 0f5668a、GNB 80c00fa 和已核清的 UTC 计数未改。
+
+- 六端复用 bundle.Cache。移动端另共用 embedded.Runtime。四个 daemon 共享 cmd/mynetd 的签名客户端、transport、事件调度和外部 mynet 执行器。设备在线、链路连通和配置投影成功分别判断。API 仍裁决授权，宿主不生成授权，不实现第二套业务规则。
+- 跨进程身份变更须在 projection.lock 内调用 ChangeEpoch。先原子写 changing，再执行变更，最后写 128 位随机代次，即使变更报错也退役旧代。未迁移文件允许首次读取，损坏或中断标记拒绝启动会话，下一次显式身份变更可恢复。绕开此入口的外部写者不受代次保护。会话检查共享状态，下载提交在锁内重查。进程内 generation 只用于原进程回调。
+- PacketTunnel 持有 tunnel.control 时优先运行自动 WS、心跳、上报及下载。App 转为被动，仍可显式同步。共享状态每 2 秒复核。首次双进程实验稳定后单连接，但交接峰值为 2。现由 EnterControl 在连接前登记 App，所有任务退出再撤销；扩展最多等 3 秒，防止挂起或崩溃的 App 永久挡住 VPN。正常交接的双进程回环测试峰值 1，三次接管各一次连接、心跳和拉取。超时接管不能保证旧 TCP 已消失。手动与自动请求也未跨进程合并。8096 独立竞争，不决定控制面归属。
+- 桌面 401 热重载原先能用新节点重签旧载荷，且较慢的重载能覆盖较新的签名对象。现在按原对象核对响应、备选网关与换钥提交。同节点仅无条件无载荷 GET 可重试，写操作及有归属的 bundle 不重放。命令回执取当前签名。发现跨节点时停用原客户端、取消该节点 WS 和心跳上报、拒绝后续执行，须由宿主重启 daemon 并复核绑定。未提供进程内跨节点无缝切换，未保证外部文件变化立刻可见或已启动的子进程即时退出。
+- 启动与推送的配置执行串行。refresh-config 失败后不重载旧投影，下一次成功补拉即使返回 304 也重试投影，成功后 304 不重复执行。入队与释放忙状态共用互斥，避免迟到事件留在无人消费的队列。此恢复只覆盖投影失败，驱动 reload 与路由执行失败仍需单独验证。
+
+### 六端能力矩阵
+
+| 平台 | 公共能力接入 | 本轮编译 | 本轮自动化 | 设备实测及缺口 | 宿主职责与下一步 |
+|---|---|---|---|---|---|
+| Android | Cache、Runtime | arm64 公共包、Go 桥 | Mac 桥 3、手机 10 | Android 17 隔离二进制，未换 APK，未复验生产 VPN | JNI、TUN、socket 保护；补真实多账号 |
+| iOS | Cache、Runtime、共享代次与控制权 | arm64 签名 App 和扩展 | Mac 桥 6，含双进程 | iPhone 13 见下；未换真实账号、未切物理网络 | App Group、NE、8096；补挂起与超时接管 |
+| macOS | Cache、daemon | arm64 | daemon race 44+3、移动公共运行时 10、配置和 UTC 19 | Mac 本机隔离目录及回环，未替换常驻服务 | launchd、网络权限；补真实账号和执行器联测 |
+| Windows | Cache、daemon | amd64 PE | Windows 10 隔离测试，最终 3 项含 5 个签名子例 | 原服务未换，未做在线切换 | SCM、驱动；补服务重启和迟到任务 |
+| Linux | Cache、daemon | amd64 ELF | 编译机隔离测试，最终同 Windows | 未在独立业务机跑 systemd | systemd、路由；补在线联测 |
+| OpenWrt | Cache、daemon | arm64 带 openwrt 标签；mipsle 仅公共包矩阵 | arm64 VM 5 项含 5 个签名子例 | 24.10.1 固件 VM 中替换服务、重启、恢复，非物理路由器，无 WAN | procd、UCI、LuCI；补网关恢复和物理机 |
+
+Windows/Linux 首批各 4 项，后续签名改动仅补测下载中换签、401 和签名转换，不重复累计。Mac 五步模式切换用实际配置存储与被动 Runtime，在同账号换节点、同租户换账号、跨租户再回 A 后拒绝旧代 Sync 和统计。UTC 协调器、撤销补偿和多对端信任为隔离用例，未运行公网拓扑。
+
+OpenWrt 使用原盘只读 backing 和一次性 overlay，仅回环 SSH。procd PID 2560 → 3804 → 3923 → 4113 → 4250（恢复）。新版 RSS 14080–14208 KiB，停后 PID 与 8096 均消失。GNB 进程、路由、规则及网络、DNS、防火墙摘要保持一致。未验证在线 WS、心跳、配置应用、代理流量、整机重启或物理 MIPS。
+
+### 本地证据与复核方法
+
+本轮分模块冻结。移动桥及公共包取第一轮交接修复后的输入，daemon 在随后修改了 backclient、main 和对应测试，重新冻结并补测；随后新增模式切换和等待交接期心跳测试，移动端以 lease 批次为最终输入。版本以各批 inputs、补丁和源码清单为准。本机私有临时目录不会随仓库分发。
+
+- /private/tmp/p64.LQB3rpUo 下 final/{cross,apple,mynet_ios,mynet_android}.log、daemon/{race,linux_run,windows_run}.log、executor/raw.log 与 recovery/{recovered,modes}.log。Windows 初次目录解析被 SSH 提示和 PowerShell XML 干扰，首次未跑用例，复用同 SHA 制品补验并删除临时目录。daemon race 44 项之外，executor 另有 3 项覆盖 WAN 统计、用户断开意图和配置互斥。
+- final/host.log 被协调器批次同名输出覆盖，只能用于其实际记录的 shared/config、utc、endpoint 三包。逐个比对 RUN 与 PASS，19 个顶层、6 个子例。原 embedded 的日志作废，按留存的 embedded.test SHA256 核验后在原包目录重跑该二进制，8 个顶层和 5 个子例。结果均无失败或跳过，不能据此宣称六端全量测试。
+- /private/tmp/p64desk.3tsz8xaR 为最初 Windows/Linux 四项。/private/tmp/p64vm.EpDwjWi0 保存固件 build、isolated、exercise、close 脚本和原始记录。/private/tmp/p64inv.ZsZmg3dO 保存设备盘点、签名和脱敏采样。
+- 后续从被测包目录用 Python 3 调用 scripts/tests/p64_evidence.py，传入测试二进制绝对路径、必跑用例名、--manifest 源码清单和 --sha256 制品摘要。每次新建私有目录，核查每个 RUN 都有对应 PASS 且无 SKIP/FAIL/race、退出码为零、末行 PASS。此工具只校验本次 Go 二进制执行，设备业务和恢复另取证。
+
+
+### iPhone 与移动端最终补测
+
+iPhone 13（iOS 27.0.1）使用匹配 App Group 与 Network Extension 的开发签名，临时 Swift 探针只采样布尔状态、进程、代次、计数与内存。probe/takeover/finished.txt 记录主 App 5410 单独连接，扩展 5418 接管后主 App 被动，主进程退出后扩展继续心跳，重启的 App 5431 未抢 WS。扩展独立时 8096 连续 7 个约 1 秒样本无法连接，之后恢复，符合扩展 10 秒重试策略。探针测的是 TCP 可达性。扩展足迹峰值 13,502,184 字节，主 App 23,889,736 字节，仅代表短测。
+
+初测 VPN 停止在 disconnecting 约 19.94 秒，原定重连未执行，不能计通过。stop/takeover/diag.txt 显示状态队列、Swift socket、主循环与 primary worker 已退出，等待 index worker 未返回。iOS 仅在两个索引 worker 编译单元适配批量发送，收到停止标志后跳过剩余带间隔的发送，保留 worker 退出等待和正常资源回收。未改上游协议或 UTC。主机 C 夹具验证正常发送、停止跳过 1024 次、重启恢复。next/takeover/diag.txt 首停命中取消分支，索引等待约 376 ms，完整停止约 637 ms。重连后第二次命中同一分支，停止约 414 ms，见 next/takeover/diag2.txt。
+
+另查到 VPN 开始事件可在交接完成前唤醒心跳。现由公共 Runtime 获取控制权后启动心跳，等待时保留信号。lease/{host,cross}.log 各 10 个顶层和 5 个下载子例通过，含 TestHeartbeatWaitsForControl 和 TestModeStoreSessionIsolation。lease/mynet_ios.log 复核接管峰值 1。lease/apple.log 与 apple-artifacts 对应未注入探针的签名构建。真实进程采样不能证明服务器从未收到重复请求。
+
+最终 iPhone 批次在 p64inv.ZsZmg3dO/lease。与签名构建共用同 SHA 的 Go、GNB 静态库，仅加入 Swift 观测和启停。App PID 5529 前台→后台→前台，扩展 5532 获锁、App 标记尚在的 3 个样本均未连接、未心跳、未下载，交接后依次 WS、心跳、revision=1。停止约 504 ms，主 App gen3 恢复。9 个观测断言通过，短测扩展峰值 13,764,280 字节。恢复时探针导出文件已不存在，同版本签名备份覆盖安装后主程序 PID 5575、未见扩展。无法逐字节比对设备初始安装包。前后台转换不证明系统长期挂起。
+
+### 收口判断
+
+P6 尚未收口。P6.5 优先验证挂起、网络切换、连续启停与内存压力、跨进程切换凭据；桌面补绑定重建、后台任务退出和多节点执行器的在线验收；OpenWrt 在具备可恢复 WAN 和合法身份的隔离固件环境测试掉线重连、缓存和重启。优先提取 daemon 节点会话退出屏障及投影完成确认，再进入 P7 DNS。iOS UTC 数据面不在本阶段。

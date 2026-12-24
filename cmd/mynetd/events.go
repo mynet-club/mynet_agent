@@ -96,6 +96,9 @@ type eventDispatcher struct {
 
 	// deferredReloadArmed 防止遇锁延迟补跑重复定时。
 	deferredReloadArmed atomic.Bool
+	// Startup runs outside the WS dispatcher. Serialize executor calls too.
+	lifecycleMu      sync.Mutex
+	projectionFailed atomic.Bool
 }
 
 const (
@@ -173,10 +176,10 @@ func (d *eventDispatcher) catchUpBundle() {
 	if ok && d.syncApprovedUTC != nil {
 		d.syncApprovedUTC()
 	}
-	if !ok || status != bundleStatusUpdated {
+	if !ok || (status != bundleStatusUpdated && !d.projectionFailed.Load()) {
 		return
 	}
-	d.logf("event: 重连补拉到新配置（generation 变更），执行落地链")
+	d.logf("event: 重连收到新配置或上次投影失败，执行落地链")
 	d.runExclusive("reconnect", d.runBundleLifecycle)
 }
 
@@ -219,6 +222,8 @@ func (d *eventDispatcher) Handle(name string, data map[string]string) {
 
 // runBundleLifecycle bundle 变更后的完整落地链。
 func (d *eventDispatcher) runBundleLifecycle() {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	// refresh-config 始终跑：写驱动投影是本地幂等写盘，与用户写面无互斥必要。
 	req := commands.Request{Op: commands.OpNodeRefresh}
 	res := commands.Run(d.exec, req, d.nodeID)
@@ -227,7 +232,10 @@ func (d *eventDispatcher) runBundleLifecycle() {
 	} else {
 		d.logf("event: bundle_changed → 刷新驱动配置（node.refresh）失败: %s%s",
 			res.Error, stderrSuffix(res.Stderr))
+		d.projectionFailed.Store(true)
+		return
 	}
+	d.projectionFailed.Store(false)
 
 	// 尊重用户主动断开意图：want_running=false 时只落盘配置投影，不强行拉起隧道。
 	if d.wantRunning != nil && !d.wantRunning() {
@@ -660,11 +668,17 @@ func (d *eventDispatcher) flushPendingResults() {
 // 所以改成「按事件名合并补跑」：同名只记一份，当前动作结束后再跑一次。
 // 合并仍然安全（语义是「去处理」而非「处理 N 次」），但不再丢失「有变化」这个事实。
 func (d *eventDispatcher) runExclusive(name string, fn func()) {
+	d.pendingMu.Lock()
 	if !d.inFlight.CompareAndSwap(false, true) {
-		d.queuePending(name, fn)
+		if d.pending == nil {
+			d.pending = make(map[string]func())
+		}
+		d.pending[name] = fn
+		d.pendingMu.Unlock()
 		d.logf("event: %s 已有动作在跑，合并补跑", name)
 		return
 	}
+	d.pendingMu.Unlock()
 	go func() {
 		fn()
 		for {
@@ -674,26 +688,10 @@ func (d *eventDispatcher) runExclusive(name string, fn func()) {
 				t.fn()
 			}
 			if len(tasks) == 0 {
-				d.inFlight.Store(false)
-				// 置空闲与上一条入队可能交错（它先入队、我们后置空闲），
-				// 那一条就没有人去跑了。再确认一次，非空就重新占位继续。
-				if d.hasPending() && d.inFlight.CompareAndSwap(false, true) {
-					continue
-				}
 				return
 			}
 		}
 	}()
-}
-
-func (d *eventDispatcher) queuePending(name string, fn func()) {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	if d.pending == nil {
-		d.pending = make(map[string]func())
-	}
-	// 同名只留一份：合并的语义是「这个事件类型还需要被处理一次」。
-	d.pending[name] = fn
 }
 
 type pendingTask struct {
@@ -706,6 +704,8 @@ func (d *eventDispatcher) takePending() []pendingTask {
 	d.pendingMu.Lock()
 	defer d.pendingMu.Unlock()
 	if len(d.pending) == 0 {
+		// Release under the same lock as admission, closing the late enqueue gap.
+		d.inFlight.Store(false)
 		return nil
 	}
 	out := make([]pendingTask, 0, len(d.pending))
@@ -715,12 +715,6 @@ func (d *eventDispatcher) takePending() []pendingTask {
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	d.pending = nil
 	return out
-}
-
-func (d *eventDispatcher) hasPending() bool {
-	d.pendingMu.Lock()
-	defer d.pendingMu.Unlock()
-	return len(d.pending) > 0
 }
 
 // stringifyParams 把后端的 params（任意 JSON 值）压成 commands.Request 要的

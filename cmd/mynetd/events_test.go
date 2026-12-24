@@ -841,3 +841,33 @@ func TestPendingCommandIsolation(t *testing.T) {
 		t.Fatalf("unexpected executions: %v", calls)
 	}
 }
+
+func TestProjectionRetryAfter304(t *testing.T) {
+	ex := &recordingExec{}
+	d, _ := newTestDispatcher(func(argv []string) (string, string, error) {
+		out, stderr, err := ex.run(argv)
+		if len(ex.snapshot()) == 1 {
+			return "", "projection failed", errors.New("exit 1")
+		}
+		return out, stderr, err
+	})
+	d.setWantRunning(func() bool { return false })
+	d.setBundleSyncer(fixedSyncer("unchanged"))
+	d.runBundleLifecycle()
+	if len(ex.snapshot()) != 1 || !d.projectionFailed.Load() {
+		t.Fatal("failed refresh not isolated")
+	}
+	d.catchUpBundle()
+	deadline := time.Now().Add(3 * time.Second)
+	for d.inFlight.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if d.inFlight.Load() || d.projectionFailed.Load() || len(ex.snapshot()) != 2 {
+		t.Fatal("304 failed to recover", ex.snapshot())
+	}
+	d.catchUpBundle()
+	if d.inFlight.Load() || len(ex.snapshot()) != 2 {
+		t.Fatal("successful projection retried")
+	}
+	t.Log("refresh failed -> 304 retried refresh -> 304 idle", ex.snapshot())
+}

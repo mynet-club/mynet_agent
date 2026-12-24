@@ -30,7 +30,7 @@ import (
 //  2. 时钟偏差自愈：收到 401 + error_code=TIMESTAMP_SKEW + server_time 时自动校准
 //     clockOffset = server_time - local_time 并立即重试一次；
 //  3. 密钥热重载：连续 2 次非时钟类 401 时重新读取磁盘节点身份（node_priv / back_pub），
-//     若密钥变化则原子替换 signer 并重试；若 node_id 变化则触发回调通知。
+//     同节点换钥仅重试无条件只读请求；跨节点停用客户端并通知宿主。
 type backClient struct {
 	relayBase  string   // 主网关 relay URL（保留字段以兼容既有单测）
 	relayBases []string // 形如 http://127.0.0.1:8097/v1/relay
@@ -150,105 +150,104 @@ func (c *backClient) doSigned(ctx context.Context, method, backPath string, send
 // doSignedFull 发送签名请求，内置：
 //   - 多网关网络错误故障切换
 //   - 401 TIMESTAMP_SKEW 自动时钟偏移校准并重试 1 次
-//   - 连续 2 次非时钟 401 自动热重载磁盘密钥并重试 1 次
+//   - 连续 2 次非时钟 401 热重载密钥，仅对无条件 GET 重试一次
 func (c *backClient) doSignedFull(
 	ctx context.Context,
 	method, backPath string,
 	sendBody, signBody []byte,
 	extraHeaders map[string]string,
 ) (int, http.Header, []byte, error) {
-	code, hdr, raw, err := c.sendOnceWithFailover(ctx, method, backPath, sendBody, signBody, extraHeaders)
-	if err != nil {
-		return code, hdr, raw, err
+	id := c.currentIdentity()
+	send := func() (int, http.Header, []byte, error) {
+		return c.sendOnceWithFailover(ctx, id, method, backPath, sendBody, signBody, extraHeaders)
 	}
-
-	if code >= 200 && code < 400 {
-		c.authFailStreak.Store(0)
-		return code, hdr, raw, nil
-	}
-
-	if code == http.StatusUnauthorized {
-		// 1) 时钟偏差自愈：后端返回 error_code=TIMESTAMP_SKEW + server_time
+	for attempt := 0; ; attempt++ {
+		code, hdr, raw, err := send()
+		if err != nil {
+			return code, hdr, raw, err
+		}
 		var authErr struct {
 			ErrorCode  string `json:"error_code"`
 			ServerTime int64  `json:"server_time"`
 		}
-		if json.Unmarshal(raw, &authErr) == nil && authErr.ErrorCode == "TIMESTAMP_SKEW" && authErr.ServerTime > 0 {
-			offset := authErr.ServerTime - time.Now().Unix()
-			c.clockOffset.Store(offset)
-			logger.Info("检测到节点与服务端时钟偏差，已自动校准并重试",
-				"offset_seconds", offset, "server_time", authErr.ServerTime, "path", backPath)
-			retryCode, retryHdr, retryRaw, retryErr := c.sendOnceWithFailover(ctx, method, backPath, sendBody, signBody, extraHeaders)
-			if retryErr == nil && retryCode >= 200 && retryCode < 400 {
-				c.authFailStreak.Store(0)
-			}
-			return retryCode, retryHdr, retryRaw, retryErr
+		skew := code == http.StatusUnauthorized && json.Unmarshal(raw, &authErr) == nil && authErr.ErrorCode == "TIMESTAMP_SKEW" && authErr.ServerTime > 0
+		c.idMu.RLock()
+		if c.id != id {
+			c.idMu.RUnlock()
+			return 0, nil, nil, fmt.Errorf("node signer changed during request")
 		}
-
-		// 2) 非时钟 401：连续 2 次触发磁盘身份热重载（覆盖换钥/重新 claim 场景）
-		streak := c.authFailStreak.Add(1)
-		if streak >= 2 {
-			if reloaded := c.tryReloadIdentity(); reloaded {
-				retryCode, retryHdr, retryRaw, retryErr := c.sendOnceWithFailover(ctx, method, backPath, sendBody, signBody, extraHeaders)
-				if retryErr == nil && retryCode >= 200 && retryCode < 400 {
-					c.authFailStreak.Store(0)
+		reload := false
+		switch {
+		case code >= 200 && code < 400:
+			c.authFailStreak.Store(0)
+		case attempt == 0 && skew:
+			c.clockOffset.Store(authErr.ServerTime - time.Now().Unix())
+		case attempt == 0 && code == http.StatusUnauthorized:
+			reload = c.authFailStreak.Add(1) >= 2
+		}
+		c.idMu.RUnlock()
+		if attempt == 0 && skew {
+			continue
+		}
+		if reload {
+			next, changed := c.tryReloadIdentity(id)
+			if changed {
+				// Bundle validators and response ownership are tied to the exact signer.
+				if next == nil || method != http.MethodGet || len(sendBody) != 0 || len(extraHeaders) != 0 || ctx.Value(bundleSignerKey{}) != nil {
+					return 0, nil, nil, fmt.Errorf("node signer changed before retry")
 				}
-				return retryCode, retryHdr, retryRaw, retryErr
+				id = next
+				continue
 			}
 		}
+		return code, hdr, raw, nil
 	}
-
-	return code, hdr, raw, nil
 }
 
-// tryReloadIdentity 从磁盘重读节点身份；若签名密钥或节点 ID 发生变化则原子切换并返回 true。
-func (c *backClient) tryReloadIdentity() bool {
+// Only rotate a key within the same node. WS, command and heartbeat bindings
+// belong to the original node until the daemon validates a fresh binding.
+func (c *backClient) tryReloadIdentity(old *nodeIdentity) (*nodeIdentity, bool) {
 	c.idMu.RLock()
-	reloader := c.onReloadIdentity
-	onNodeChanged := c.onNodeIDChanged
-	oldID := c.id
+	load, notify := c.onReloadIdentity, c.onNodeIDChanged
 	c.idMu.RUnlock()
-
-	if reloader == nil {
-		return false
+	if load == nil {
+		return nil, false
 	}
-
-	newID, err := reloader()
-	if err != nil || newID == nil || newID.signer == nil {
+	next, err := load()
+	if err != nil || next == nil || next.signer == nil {
 		logger.Warn("连续 401 后热重载节点身份失败", "err", err)
-		return false
+		return nil, false
 	}
-
-	keyChanged := oldID == nil || oldID.signer == nil || !bytes.Equal(oldID.signer.Shared(), newID.signer.Shared())
-	nodeChanged := oldID != nil && oldID.nodeID != newID.nodeID
-	if !keyChanged && !nodeChanged {
-		return false
+	if next.nodeID == old.nodeID && bytes.Equal(old.signer.Shared(), next.signer.Shared()) {
+		return nil, false
 	}
-
 	c.idMu.Lock()
-	c.id = newID
-	c.idMu.Unlock()
-	c.authFailStreak.Store(0)
-
-	if nodeChanged {
-		logger.Warn("热重载发现本地 node_id 已变更，已更新签名身份",
-			"old_node_id", oldID.nodeID, "new_node_id", newID.nodeID)
-		if onNodeChanged != nil {
-			onNodeChanged(oldID.nodeID, newID.nodeID)
-		}
-	} else {
-		logger.Info("热重载节点面密钥成功，已原子切换 signer", "node_id", newID.nodeID)
+	if c.id != old {
+		c.idMu.Unlock()
+		return nil, true
 	}
-	return true
+	c.authFailStreak.Store(0)
+	if next.nodeID != old.nodeID {
+		c.id = nil
+		c.idMu.Unlock()
+		logger.Warn("节点已变化，停止旧节点通信，需重启 daemon 校验新绑定")
+		if notify != nil {
+			notify(old.nodeID, next.nodeID)
+		}
+		return nil, true
+	}
+	c.id = next
+	c.idMu.Unlock()
+	logger.Info("热重载节点面密钥成功", "node_id", next.nodeID)
+	return next, true
 }
 
 func (c *backClient) sendOnceWithFailover(
-	ctx context.Context,
+	ctx context.Context, id *nodeIdentity,
 	method, backPath string,
 	sendBody, signBody []byte,
 	extraHeaders map[string]string,
 ) (int, http.Header, []byte, error) {
-	id := c.currentIdentity()
 	if expected, ok := ctx.Value(bundleSignerKey{}).(*nodeIdentity); ok && expected != id {
 		return 0, nil, nil, fmt.Errorf("bundle signer changed before request")
 	}
@@ -275,6 +274,9 @@ func (c *backClient) sendOnceWithFailover(
 
 	var lastErr error
 	for attempt := 0; attempt < n; attempt++ {
+		if c.currentIdentity() != id {
+			return 0, nil, nil, fmt.Errorf("node signer changed before request")
+		}
 		idx := (start + attempt) % n
 		base := bases[idx]
 		target := base + "?path=" + url.QueryEscape(backPath)
@@ -309,7 +311,11 @@ func (c *backClient) sendOnceWithFailover(
 			return resp.StatusCode, resp.Header, nil, fmt.Errorf("读响应: %w", readErr)
 		}
 		if attempt > 0 {
-			c.activeIdx.Store(int64(idx))
+			c.idMu.RLock()
+			if c.id == id {
+				c.activeIdx.Store(int64(idx))
+			}
+			c.idMu.RUnlock()
 			logger.Info("节点面 HTTP 已故障切换至备选网关", "relay", base)
 		}
 		return resp.StatusCode, resp.Header, raw, nil

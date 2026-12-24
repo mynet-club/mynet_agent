@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
@@ -327,6 +328,90 @@ func TestReportHeartbeatSurfacesFailure(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), strconv.Itoa(c.code)) {
 				t.Errorf("错误里应带状态码 %d，实际: %v", c.code, err)
+			}
+		})
+	}
+}
+
+func TestSignerTransition(t *testing.T) {
+	makeID := func(node string) *nodeIdentity {
+		priv, _, _, err := keys.GenerateNodeKeys("gnb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := keys.NewNodeFaceSigner(priv, vecBackPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &nodeIdentity{nodeID: node, signer: signer}
+	}
+	for _, scenario := range []string{"rotate", "write", "node", "late", "aba"} {
+		t.Run(scenario, func(t *testing.T) {
+			old, next := makeID("42"), makeID("42")
+			if scenario == "node" {
+				next.nodeID = "43"
+			}
+			c := &backClient{id: old}
+			c.authFailStreak.Store(1)
+			var calls, changes atomic.Int32
+			replace := func(id *nodeIdentity) { c.idMu.Lock(); c.id = id; c.idMu.Unlock() }
+			winner := makeID("42")
+			c.setIdentityReloader(func() (*nodeIdentity, error) {
+				if scenario == "late" {
+					replace(winner)
+				}
+				return next, nil
+			}, func(string, string) { changes.Add(1) })
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if scenario == "aba" {
+					replace(makeID("43"))
+					replace(winner)
+					io.WriteString(w, "stale")
+					return
+				}
+				if n == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if !next.signer.Verify(r.Method, "/test", r.Header.Get("X-Timestamp"), "", r.Header.Get("X-Node-Signature")) {
+					t.Error("retry signer")
+				}
+				io.WriteString(w, "fresh")
+			}))
+			defer srv.Close()
+			c.relayBase = srv.URL
+			c.hc = srv.Client()
+			method := http.MethodGet
+			var body []byte
+			if scenario == "write" || scenario == "node" {
+				method = http.MethodPost
+				body = []byte("old")
+			}
+			_, raw, err := c.do(context.Background(), method, "/test", body)
+			t.Logf("requests=%d nodeChanges=%d responseBytes=%d", calls.Load(), changes.Load(), len(raw))
+			if scenario == "rotate" {
+				if err != nil || string(raw) != "fresh" || calls.Load() != 2 || c.currentIdentity() != next {
+					t.Fatal("rotation failed", err)
+				}
+				return
+			}
+			if err == nil || raw != nil || calls.Load() != 1 {
+				t.Fatal("stale request replayed or returned")
+			}
+			switch scenario {
+			case "write":
+				if c.currentIdentity() != next {
+					t.Fatal("key not rotated")
+				}
+			case "node":
+				if c.currentIdentity() != nil || changes.Load() != 1 {
+					t.Fatal("node not retired")
+				}
+			default:
+				if c.currentIdentity() != winner {
+					t.Fatal("late reload overwrote winner")
+				}
 			}
 		})
 	}

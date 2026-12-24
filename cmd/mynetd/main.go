@@ -439,6 +439,13 @@ func runAgent(ctx context.Context) {
 		// 否则症状是「命令下发了但节点毫无反应」，比直接报错难查得多。
 		tryNodeFace := func() bool {
 			nodeID := overrideID
+			nodeCtx, stopNode := context.WithCancel(ctx)
+			launched := false
+			defer func() {
+				if !launched {
+					stopNode()
+				}
+			}()
 			var (
 				onResult func(context.Context, commands.Result) ([]byte, error)
 				pull     func(context.Context) ([]pendingCommand, error)
@@ -452,9 +459,6 @@ func runAgent(ctx context.Context) {
 				}
 			} else {
 				nodeID = id.nodeID
-				onResult = func(_ context.Context, res commands.Result) ([]byte, error) {
-					return id.encodeResult(res)
-				}
 				// 节点面 HTTP 走 gateway 的 /v1/relay（后端对节点不可达），支持多网关故障切换、时钟校准与密钥热重载
 				if c, err := newBackClientMulti(gateways, id); err != nil {
 					logger.Warn("节点面 HTTP 客户端不可用", "err", err)
@@ -467,7 +471,7 @@ func runAgent(ctx context.Context) {
 					bc = c
 					bc.setIdentityReloader(
 						func() (*nodeIdentity, error) { return loadNodeIdentity("") },
-						func(_, newID string) { hb.setNodeID(newID) },
+						func(_, _ string) { stopNode(); hb.setReporter("", nil); hb.setDeviceInfoReporter(nil) },
 					)
 					pull = func(ctx context.Context) ([]pendingCommand, error) {
 						resp, err := bc.pullPendingCommands(ctx)
@@ -483,7 +487,7 @@ func runAgent(ctx context.Context) {
 							return err
 						}
 						if changed, prev := egressCache.Update(obsIP); changed {
-							logger.Info("观测到节点出网 IP 变化", "node_id", c.currentIdentity().nodeID, "old_ip", prev, "new_ip", obsIP)
+							logger.Info("观测到节点出网 IP 变化", "node_id", nodeID, "old_ip", prev, "new_ip", obsIP)
 						}
 						return nil
 					})
@@ -528,9 +532,15 @@ func runAgent(ctx context.Context) {
 			var cli *transport.Client
 			var report func(context.Context, commands.Result) error
 			if id != nil {
-				nodeIdent := id
+				onResult = func(_ context.Context, res commands.Result) ([]byte, error) {
+					current := bc.currentIdentity()
+					if current == nil || current.nodeID != nodeID {
+						return nil, context.Canceled
+					}
+					return current.encodeResult(res)
+				}
 				report = func(_ context.Context, res commands.Result) error {
-					frame, err := nodeIdent.encodeResult(res)
+					frame, err := onResult(nodeCtx, res)
 					if err != nil {
 						return err
 					}
@@ -541,7 +551,13 @@ func runAgent(ctx context.Context) {
 				}
 			}
 
-			dispatcher := newEventDispatcher(nodeID, execStd, pull, report)
+			boundExec := func(argv []string) (string, string, error) {
+				if err := nodeCtx.Err(); err != nil {
+					return "", "", err
+				}
+				return execStd(argv)
+			}
+			dispatcher := newEventDispatcher(nodeID, boundExec, pull, report)
 			if !*flagOnce {
 				dispatcher.syncApprovedUTC = func() { utcMgr.refreshApproved(api, nodeID) }
 			}
@@ -573,7 +589,7 @@ func runAgent(ctx context.Context) {
 				done := bundlePullDone
 				go func() {
 					defer close(done)
-					ctx, cancel := context.WithTimeout(ctx, bundleSyncTimeout)
+					ctx, cancel := context.WithTimeout(nodeCtx, bundleSyncTimeout)
 					defer cancel()
 					status, err := store.Sync(ctx, client.fetchBundle)
 					if err != nil {
@@ -603,7 +619,7 @@ func runAgent(ctx context.Context) {
 				NodeID:   nodeID,
 			}, transport.Handlers{
 				OnCommand: func(_ context.Context, req commands.Request) commands.Result {
-					return commands.Run(execStd, req, nodeID)
+					return commands.Run(boundExec, req, nodeID)
 				},
 				// 每次连上（含重连）先补发断线期间未上报的命令结果，再补拉 bundle 与待执行命令：
 				// 断线窗口里后端推的事件不会补发，这是 WS 链路唯一的追平机会。
@@ -626,7 +642,8 @@ func runAgent(ctx context.Context) {
 			if bc != nil {
 				close(bindingReady)
 			}
-			go func() { _ = cli.Run(ctx) }()
+			launched = true
+			go func() { defer stopNode(); _ = cli.Run(nodeCtx) }()
 			return true
 		}
 		if !tryNodeFace() && !*flagOnce {
@@ -823,15 +840,6 @@ func (h *heartbeatLoop) setReporter(nodeID string, f func(context.Context, []byt
 	defer h.mu.Unlock()
 	h.nodeID = nodeID
 	h.reporter = f
-}
-
-// setNodeID 在磁盘身份热重载发现 node_id 变更时更新心跳载荷中的 node_id。
-func (h *heartbeatLoop) setNodeID(nodeID string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if strings.TrimSpace(nodeID) != "" {
-		h.nodeID = nodeID
-	}
 }
 
 // setDeviceInfoReporter 绑上节点面开机 deviceinfo 上报通道（DH+HMAC，无需用户 JWT）。

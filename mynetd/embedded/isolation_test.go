@@ -201,3 +201,45 @@ func TestLateHeartbeatCannotPublishAfterStop(t *testing.T) {
 		t.Fatal("retired heartbeat published")
 	}
 }
+
+func TestHeartbeatWaitsForControl(t *testing.T) {
+	testHome(t, "42", "t")
+	beats := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("path") != heartbeatPath {
+			http.NotFound(w, req)
+			return
+		}
+		beats <- struct{}{}
+		fmt.Fprint(w, "{}")
+	}))
+	defer srv.Close()
+	t.Setenv("MYNET_GATEWAYS", srv.URL)
+	entered, grant, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var r Runtime
+	err := r.Start(Config{Apply: func() error { return nil }, EnterControl: func(ctx context.Context) (func(), error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-grant:
+			return func() { close(released) }, nil
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+	awaitSignal(t, entered)
+	r.UpdateVPN(r.Status().Generation, VPNStats{Running: true})
+	select {
+	case <-beats:
+		t.Fatal("sent heartbeat before acquiring control")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(grant)
+	awaitSignal(t, beats)
+	r.Stop()
+	awaitSignal(t, released)
+	t.Log("VPN start queued until grant, lease released after Stop")
+}

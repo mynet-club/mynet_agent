@@ -25,7 +25,7 @@ import (
 // a temporary Agent home. The old response is valid even for the new account
 // in the same-node case, so node validation alone cannot make this pass.
 func TestRetireDuringDownload(t *testing.T) {
-	for _, action := range []string{"account", "node", "stop"} {
+	for _, action := range []string{"account", "node", "stop", "reclaim", "aba"} {
 		t.Run(action, func(t *testing.T) {
 			home := testHome(t, "42", "t")
 			login := func(user string) error {
@@ -88,6 +88,11 @@ func TestRetireDuringDownload(t *testing.T) {
 			path := filepath.Join(utils.VarDirPath(), "bundle.json")
 			var r Runtime
 			cfg := Config{Apply: func() error { applies.Add(1); return nil }}
+			epoch := filepath.Join(home, "var", "identity.epoch")
+			shared := action == "aba" || action == "reclaim"
+			if shared {
+				cfg.Shared = func() (SharedState, error) { v, e := ReadEpoch(epoch); return SharedState{Epoch: v, Passive: true}, e }
+			}
 			if e := r.Start(cfg); e != nil {
 				t.Fatal(e)
 			}
@@ -120,6 +125,16 @@ func TestRetireDuringDownload(t *testing.T) {
 				if r.Status().Generation != 0 {
 					t.Fatal("still active")
 				}
+			} else if shared {
+				if action == "aba" {
+					if e := ChangeEpoch(epoch, func() error { return login("b") }); e != nil {
+						t.Fatal(e)
+					}
+				}
+				if e := ChangeEpoch(epoch, func() error { return login("a") }); e != nil {
+					t.Fatal(e)
+				}
+				resume()
 			} else if e := r.Change(func() error {
 				if action == "account" {
 					return login(user)
@@ -159,6 +174,11 @@ func TestRetireDuringDownload(t *testing.T) {
 				if e := r.Start(cfg); e != nil {
 					t.Fatal(e)
 				}
+			}
+			if shared {
+				r.life.Lock()
+				r.reconcile()
+				r.life.Unlock()
 			}
 			st := r.Status()
 			if st.Account != user || st.Node != node || st.Generation <= old || st.BundleRevision != 0 {

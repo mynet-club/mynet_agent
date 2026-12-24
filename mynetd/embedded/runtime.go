@@ -25,6 +25,10 @@ import (
 var ErrInactive = errors.New("no current embedded node session")
 
 type Config struct {
+	// EnterControl coordinates automatic workers across processes. It must
+	// respect cancellation. Release is called after all session jobs exit.
+	EnterControl                    func(context.Context) (release func(), err error)
+	Shared                          func() (SharedState, error)
 	DeviceName, Platform, Interface string
 	// Apply is synchronous. It must not reenter lifecycle operations.
 	Apply func() error
@@ -44,6 +48,7 @@ type Status struct {
 }
 
 type scope struct {
+	shared                                  SharedState
 	home, cache, account, tenant, node, dir string
 	gateways                                []string
 }
@@ -85,7 +90,7 @@ func resolve() (scope, error) {
 }
 
 func (v scope) equal(o scope) bool {
-	return v.home == o.home && v.cache == o.cache && v.account == o.account && v.tenant == o.tenant && v.node == o.node && v.dir == o.dir && slices.Equal(v.gateways, o.gateways)
+	return v.shared == o.shared && v.home == o.home && v.cache == o.cache && v.account == o.account && v.tenant == o.tenant && v.node == o.node && v.dir == o.dir && slices.Equal(v.gateways, o.gateways)
 }
 
 // Runtime is reusable after Stop. Only lifecycle calls take life. Session
@@ -123,6 +128,9 @@ func (r *Runtime) Start(cfg Config) error {
 func (r *Runtime) watch(ctx context.Context, done chan struct{}) {
 	defer close(done)
 	delay := 5 * time.Second
+	if r.cfg.Shared != nil {
+		delay = 2 * time.Second
+	}
 	t := time.NewTimer(delay)
 	defer t.Stop()
 	for {
@@ -141,6 +149,9 @@ func (r *Runtime) watch(ctx context.Context, done chan struct{}) {
 				}
 				r.life.Unlock()
 			}
+			if r.cfg.Shared != nil {
+				delay = 2 * time.Second
+			}
 			t.Reset(delay)
 		}
 	}
@@ -150,6 +161,9 @@ func (r *Runtime) retire() {
 	if old := r.active.Swap(nil); old != nil {
 		old.cancel()
 		old.jobs.Wait()
+		if old.release != nil {
+			old.release()
+		}
 		// Join a host stats update that passed the generation check before detach.
 		old.mu.Lock()
 		old.mu.Unlock()
@@ -192,8 +206,21 @@ func (r *Runtime) ChangeGeneration(change func() error) (uint64, error) {
 	return 0, err
 }
 
-func (r *Runtime) reconcile() {
+func (cfg Config) resolve() (scope, error) {
+	if cfg.Shared == nil {
+		return resolve()
+	}
+	state, err := cfg.Shared()
+	if err != nil {
+		return scope{}, err
+	}
 	v, err := resolve()
+	v.shared = state
+	return v, err
+}
+
+func (r *Runtime) reconcile() {
+	v, err := r.cfg.resolve()
 	old := r.active.Load()
 	if err == nil && old != nil && old.ctx.Err() == nil && old.scope.equal(v) {
 		return
@@ -218,14 +245,38 @@ func (r *Runtime) reconcile() {
 		return
 	}
 	s.ws = ws
-	s.jobs.Add(3)
+	if v.shared.Passive {
+		s.jobs.Add(1)
+		r.active.Store(s)
+		go func() { defer s.jobs.Done(); s.bundles() }()
+		return
+	}
+	s.jobs.Add(2)
 	r.active.Store(s)
-	go func() { defer s.jobs.Done(); defer s.cancel(); _ = ws.Run(s.ctx) }()
+	go func() {
+		defer s.jobs.Done()
+		defer s.cancel()
+		if s.cfg.EnterControl != nil {
+			release, err := s.cfg.EnterControl(s.ctx)
+			if err != nil {
+				return
+			}
+			s.release = release
+			if !s.current() {
+				return
+			}
+		}
+		// VPN statistics may arrive before the host finishes handing over
+		// control. Keep the signal queued until the lease has been acquired.
+		s.jobs.Add(1)
+		go func() { defer s.jobs.Done(); s.heartbeats() }()
+		_ = ws.Run(s.ctx)
+	}()
 	go func() { defer s.jobs.Done(); s.bundles() }()
-	go func() { defer s.jobs.Done(); s.heartbeats() }()
 }
 
 type session struct {
+	release               func()
 	scope                 scope
 	cfg                   Config
 	id                    *nodeIdentity
@@ -252,7 +303,7 @@ func (s *session) current() bool {
 	if s.ctx.Err() != nil {
 		return false
 	}
-	v, err := resolve()
+	v, err := s.cfg.resolve()
 	if err != nil || !v.equal(s.scope) {
 		s.cancel()
 		return false
