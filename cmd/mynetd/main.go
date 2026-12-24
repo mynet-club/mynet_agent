@@ -14,12 +14,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/mynetd/lifecycle"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -316,6 +318,60 @@ func runAgent(ctx context.Context) {
 	api.RemoteMonitorGet = remoteCommandsAllowed
 	api.RemoteMonitorSet = setRemoteCommandsAllowed
 
+	// Publish callbacks once, before serving requests. A captured endpoint
+	// stays tied to its own node group through shutdown.
+	type endpoint struct {
+		jobs   *lifecycle.Tasks
+		client *backClient
+		result func(string, bool, string, string)
+	}
+	var active atomic.Pointer[endpoint]
+	api.CaptureProxyWriteback = func() (localapi.ProxyWritebackFunc, func() bool) {
+		ep := active.Load()
+		sameMode := utils.PinMode()
+		current := func() bool { return active.Load() == ep && sameMode() && (ep == nil || ep.client.inScope()) }
+		if ep == nil {
+			return nil, current
+		}
+		return func(policy domain.ProxyPolicy, revision int64) (rev int64, err error) {
+			if !current() || !ep.jobs.Do(func(ctx context.Context) {
+				var raw []byte
+				raw, err = json.Marshal(policy)
+				if err != nil {
+					return
+				}
+				var m map[string]any
+				if err = json.Unmarshal(raw, &m); err != nil {
+					return
+				}
+				rev, err = ep.client.writeProxyConfig(ctx, m, revision)
+			}) {
+				return 0, context.Canceled
+			}
+			return
+		}, current
+	}
+	api.CaptureShareStatus = func() func(bool, bool, string) error {
+		ep := active.Load()
+		if ep == nil {
+			return nil
+		}
+		return func(running, allowFriends bool, shareName string) (err error) {
+			if !ep.jobs.Do(func(parent context.Context) {
+				ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+				defer cancel()
+				err = ep.client.reportShareStatus(ctx, running, allowFriends, shareName)
+			}) {
+				return context.Canceled
+			}
+			return
+		}
+	}
+	api.OnResult = func(id string, ok bool, message, source string) {
+		if ep := active.Load(); ep != nil {
+			ep.jobs.Do(func(context.Context) { ep.result(id, ok, message, source) })
+		}
+	}
 	if err := api.Start(); err != nil {
 		logger.Error("localapi 启动失败", "err", err)
 		os.Exit(1)
@@ -352,49 +408,6 @@ func runAgent(ctx context.Context) {
 		}
 	}()
 
-	// 双轨/回写：即使未设 MYNET_GATEWAYS，也按 conf/agent.json 装配 ProxyWriteback，
-	// 否则 WebUI 改 proxy 永远 dirty（回写回调为 nil）。
-	// U3：网关走统一回退链（env → conf/gateways.json → agent.json），不再只认环境变量。
-	if api.ProxyWriteback == nil {
-		if id, idErr := loadNodeIdentity(""); idErr == nil {
-			gwURL := ""
-			if gl, _, gwErr := utils.ResolveGateways(); gwErr == nil && len(gl) > 0 {
-				gwURL = gl[0]
-			}
-			if gwURL != "" {
-				if c, cErr := newBackClient(gwURL, id); cErr == nil {
-					api.ProxyWriteback = func(policy domain.ProxyPolicy, revision int64) (int64, error) {
-						raw, err := json.Marshal(policy)
-						if err != nil {
-							return 0, err
-						}
-						var m map[string]any
-						if err := json.Unmarshal(raw, &m); err != nil {
-							return 0, err
-						}
-						return c.writeProxyConfig(context.Background(), m, revision)
-					}
-					api.ShareStatusWriteback = func(running, allowFriends bool, shareName string) error {
-						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-						defer cancel()
-						if err := c.reportShareStatus(ctx, running, allowFriends, shareName); err != nil {
-							logger.Warn("上报本机共享状态失败（心跳将兜底同步）", "err", err)
-							return err
-						}
-						return nil
-					}
-					logger.Info("proxy 回写已装配", "gw", gwURL)
-				} else {
-					logger.Warn("proxy 回写未装配：backClient", "err", cErr)
-				}
-			} else {
-				logger.Warn("proxy 回写未装配：网关未配置（见 ResolveGateways 回退链）")
-			}
-		} else {
-			logger.Warn("proxy 回写未装配：无节点身份", "err", idErr)
-		}
-	}
-
 	if *flagConsole {
 		// D-12：平台态经 gateway /v1/relay；无 WS、无驱动密钥
 		<-ctx.Done()
@@ -413,22 +426,12 @@ func runAgent(ctx context.Context) {
 		defer gwDNSMgr.Stop()
 	}
 
-	// S3-1：心跳组装 + 命令分派 + WS 长连接。
-	// ops 用 execMynetStd（直接给 stdout 字符串），省掉在 beat 里再拆 map。
-	// ⚠️ 这里只**创建**不启动 —— 启动放在下面节点面客户端装配完之后，
-	// 否则 `--once`（专门用来调试上报的模式）会在 reporter 还没绑上时就跑完，
-	// 表现为「采了但没上报」，而这恰恰是最难查的一种静默失败。
-	hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
-
-	// 启动拉取 bundle 的完成信号，给 `-once` 与启动隧道恢复协调顺序用。
-	var bundlePullDone chan struct{}
-	bindingReady := make(chan struct{})
-
+	daemon := lifecycle.New(ctx)
+	defer daemon.Stop()
 	// WS → gateway（C-3 只带 X-Node-Id）。
 	// U3：回退链 env → conf/gateways.json → agent.json；都没有则**指因跳过**，不静默。
 	if gateways, gwSrc, gwErr := utils.RequireGateways(); gwErr == nil {
 		logger.Info("网关已解析", "source", gwSrc, "gateways", gateways)
-		overrideID := os.Getenv("MYNET_NODE_ID")
 
 		// tryNodeFace —— 节点面装配 + transport 启动。mynetd 可能**先于
 		// mynet node claim** 启动（服务开机自启 vs 之后装机）：一次性放弃会让
@@ -438,14 +441,20 @@ func runAgent(ctx context.Context) {
 		// 拉取待执行命令也要签名。读不到 keys/ 时**明确告警**而不是静默降级——
 		// 否则症状是「命令下发了但节点毫无反应」，比直接报错难查得多。
 		tryNodeFace := func() bool {
-			nodeID := overrideID
-			nodeCtx, stopNode := context.WithCancel(ctx)
-			launched := false
-			defer func() {
-				if !launched {
-					stopNode()
+			var nodeID string
+			jobs := lifecycle.New(daemon.Context())
+			defer func() { jobs.Stop(); egressCache.reset() }()
+			nodeCtx := jobs.Context()
+			config.MigrateLegacyModeFile(utils.GetMyNetHome())
+			currentMode := utils.PinMode()
+			current := func() bool {
+				if !currentMode() {
+					jobs.Cancel()
 				}
-			}()
+				return nodeCtx.Err() == nil
+			}
+			hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
+			var bundlePullDone chan struct{}
 			var (
 				onResult func(context.Context, commands.Result) ([]byte, error)
 				pull     func(context.Context) ([]pendingCommand, error)
@@ -454,9 +463,7 @@ func runAgent(ctx context.Context) {
 			id, idErr := loadNodeIdentity("")
 			if idErr != nil {
 				logger.Warn("节点面未就绪，命令拉取与结果上报都不可用", "err", idErr)
-				if nodeID == "" {
-					return false // 无 NodeID 起不了 transport —— 交给外层重试
-				}
+				return false
 			} else {
 				nodeID = id.nodeID
 				// 节点面 HTTP 走 gateway 的 /v1/relay（后端对节点不可达），支持多网关故障切换、时钟校准与密钥热重载
@@ -464,14 +471,19 @@ func runAgent(ctx context.Context) {
 					logger.Warn("节点面 HTTP 客户端不可用", "err", err)
 					return false
 				} else {
-					if !c.bindingMatches(ctx, creds.MachineID()) {
+					c.currentScope = current
+					form, selected := utils.ActiveNodeInfo()
+					if form == utils.NodeFormOnline && selected != nodeID {
+						return false
+					}
+					if !c.bindingMatches(nodeCtx, creds.MachineID()) || !current() {
 						logger.Warn("未确认本机配置绑定，暂停自动连接，等待重试")
 						return false
 					}
 					bc = c
 					bc.setIdentityReloader(
 						func() (*nodeIdentity, error) { return loadNodeIdentity("") },
-						func(_, _ string) { stopNode(); hb.setReporter("", nil); hb.setDeviceInfoReporter(nil) },
+						func(_, _ string) { jobs.Cancel() },
 					)
 					pull = func(ctx context.Context) ([]pendingCommand, error) {
 						resp, err := bc.pullPendingCommands(ctx)
@@ -486,6 +498,9 @@ func runAgent(ctx context.Context) {
 						if err != nil {
 							return err
 						}
+						if !current() {
+							return context.Canceled
+						}
 						if changed, prev := egressCache.Update(obsIP); changed {
 							logger.Info("观测到节点出网 IP 变化", "node_id", nodeID, "old_ip", prev, "new_ip", obsIP)
 						}
@@ -497,32 +512,14 @@ func runAgent(ctx context.Context) {
 						if err != nil {
 							return err
 						}
+						if !current() {
+							return context.Canceled
+						}
 						if obsIP != "" {
 							_, _ = egressCache.Update(obsIP)
 						}
 						return nil
 					})
-					// T8：WebUI 改 proxy 后回写云端权威（同一签名通路）
-					api.ProxyWriteback = func(policy domain.ProxyPolicy, revision int64) (int64, error) {
-						raw, err := json.Marshal(policy)
-						if err != nil {
-							return 0, err
-						}
-						var m map[string]any
-						if err := json.Unmarshal(raw, &m); err != nil {
-							return 0, err
-						}
-						return c.writeProxyConfig(context.Background(), m, revision)
-					}
-					api.ShareStatusWriteback = func(running, allowFriends bool, shareName string) error {
-						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-						defer cancel()
-						if err := c.reportShareStatus(ctx, running, allowFriends, shareName); err != nil {
-							logger.Warn("上报本机共享状态失败（心跳将兜底同步）", "err", err)
-							return err
-						}
-						return nil
-					}
 				}
 				logger.Info("节点面签名就绪", "node_id", id.nodeID, "keys", "conf/**/keys")
 			}
@@ -552,32 +549,31 @@ func runAgent(ctx context.Context) {
 			}
 
 			boundExec := func(argv []string) (string, string, error) {
-				if err := nodeCtx.Err(); err != nil {
-					return "", "", err
+				if !current() {
+					return "", "", context.Canceled
 				}
 				return execStd(argv)
 			}
+			hb.ops = boundExec
 			dispatcher := newEventDispatcher(nodeID, boundExec, pull, report)
+			dispatcher.jobs = jobs
 			if !*flagOnce {
-				dispatcher.syncApprovedUTC = func() { utcMgr.refreshApproved(api, nodeID) }
+				dispatcher.syncApprovedUTC = func() { utcMgr.refreshApproved(nodeCtx, api, nodeID) }
 			}
 			// bundle_changed / command_queued 与 connect/config 写面互斥。
 			dispatcher.setConfigExclusive(api.TryRunExclusive)
 			dispatcher.setDriverRunning(func() bool {
-				_, _, err := execStd([]string{"service", "status"})
+				_, _, err := boundExec([]string{"service", "status"})
 				return err == nil
 			})
 			dispatcher.setWantRunning(currentWantRunning)
 			dispatcher.onLifecycleDone = hb.invalidateMetrics
 
-			// E-4：Lua 经 /api/v1/command-result 回报的结果，必须接到 report
-			// 才能经 WS 上报后端。此前这里没接，结果进了 mynetd 就被丢掉。
-			api.OnResult = localResultReporter(report)
-
+			var store *bundleStore
 			// bundle 拉取（V1-10①）：mynetd 负责**拉并落盘**，执行器 mynet 只负责读。
 			// 两边路径口径都是 shared.VarDir()，见 bundle.go 的注释。
 			if bc != nil {
-				store := newBundleStore(bc)
+				store = newBundleStore(bc)
 				client := bc
 				dispatcher.setBundleSyncer(func(ctx context.Context) (string, error) {
 					return store.Sync(ctx, client.fetchBundle)
@@ -586,8 +582,73 @@ func runAgent(ctx context.Context) {
 				// 在那之前跑任何 refresh-* 都是「读 bundle 失败: no such file」。
 				// 放 goroutine：拉取失败不该拖住 daemon 启动（后端暂时不可达是常态）。
 				bundlePullDone = make(chan struct{})
+			}
+			var err error
+			cli, err = transport.New(transport.Config{
+				Gateways: gateways,
+				NodeID:   nodeID,
+			}, transport.Handlers{
+				OnCommand: func(_ context.Context, req commands.Request) commands.Result {
+					var result commands.Result
+					jobs.Do(func(context.Context) { result = commands.Run(boundExec, req, nodeID) })
+					return result
+				},
+				// 每次连上（含重连）先补发断线期间未上报的命令结果，再补拉 bundle 与待执行命令：
+				// 断线窗口里后端推的事件不会补发，这是 WS 链路唯一的追平机会。
+				OnConnect: func(conn context.Context) {
+					jobs.Do(func(parent context.Context) {
+						linked, cancel := context.WithCancel(parent)
+						defer cancel()
+						stop := context.AfterFunc(conn, cancel)
+						defer stop()
+						if conn.Err() != nil {
+							return
+						}
+						dispatcher.flushPendingResults()
+						dispatcher.catchUpContext(linked)
+						if linked.Err() == nil {
+							dispatcher.runCommandPull("ws_reconnect")
+						}
+					})
+				},
+				OnEvent:  dispatcher.Handle,
+				OnResult: onResult,
+			}, func(f string, a ...any) { logger.Info(fmt.Sprintf(f, a...)) })
+			if err != nil {
+				logger.Error("transport 启动失败", "err", err)
+				return false
+			}
+			if !current() {
+				return false
+			}
+			cli.SetDialer(transport.WebSocketDialer)
+			gwCliMu.Lock()
+			gwCli = cli
+			gwCliMu.Unlock()
+			defer func() {
+				jobs.Cancel()
+				active.Store(nil)
+				gwCliMu.Lock()
+				gwCli = nil
+				gwCliMu.Unlock()
+			}()
+			jobs.Go(func(ctx context.Context) {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for current() {
+					select {
+					case <-ticker.C:
+					case <-ctx.Done():
+						return
+					}
+				}
+			})
+			startupOK := false
+			if bc != nil {
+				active.Store(&endpoint{jobs, bc, localResultReporter(report)})
+				client := bc
 				done := bundlePullDone
-				go func() {
+				if !jobs.Go(func(context.Context) {
 					defer close(done)
 					ctx, cancel := context.WithTimeout(nodeCtx, bundleSyncTimeout)
 					defer cancel()
@@ -609,47 +670,107 @@ func runAgent(ctx context.Context) {
 					// 让它顺手起隧道/改内核路由会污染被测机器的状态。
 					if !*flagOnce {
 						dispatcher.runBundleLifecycle()
+						startupOK = !dispatcher.projectionFailed.Load()
 					}
-				}()
+				}) {
+					close(done)
+				}
 			}
 
-			var err error
-			cli, err = transport.New(transport.Config{
-				Gateways: gateways,
-				NodeID:   nodeID,
-			}, transport.Handlers{
-				OnCommand: func(_ context.Context, req commands.Request) commands.Result {
-					return commands.Run(boundExec, req, nodeID)
-				},
-				// 每次连上（含重连）先补发断线期间未上报的命令结果，再补拉 bundle 与待执行命令：
-				// 断线窗口里后端推的事件不会补发，这是 WS 链路唯一的追平机会。
-				OnConnect: func(context.Context) {
-					dispatcher.flushPendingResults()
-					dispatcher.catchUpBundle()
-					dispatcher.runCommandPull("ws_reconnect")
-				},
-				OnEvent:  dispatcher.Handle,
-				OnResult: onResult,
-			}, func(f string, a ...any) { logger.Info(fmt.Sprintf(f, a...)) })
-			if err != nil {
-				logger.Error("transport 启动失败", "err", err)
-				return false
+			if *flagOnce {
+				hb.beat(nodeCtx)
+				if bundlePullDone != nil {
+					select {
+					case <-bundlePullDone:
+					case <-nodeCtx.Done():
+					}
+				}
+				return true
 			}
-			gwCliMu.Lock()
-			gwCli = cli
-			gwCliMu.Unlock()
-			cli.SetDialer(transport.WebSocketDialer)
+			jobs.Go(hb.run)
+			// 监听本机出口网卡/IP 变更（如 Wi-Fi ↔ 手机热点切换），防抖冷却后触发 gnb 重探测与路由刷新。
+			netWatcher := newNetChangeWatcher(func(oldIPs, newIPs []string) {
+				logger.Info("检测到本机出口 IP 变更，触发驱动重探测与路由刷新", "old_ips", oldIPs, "new_ips", newIPs)
+				ok := api.TryRunExclusive(func() error {
+					if !currentWantRunning() {
+						logger.Info("网络变更重探测跳过：用户当前处于断开态（want_running=false）")
+						return nil
+					}
+					for _, op := range []string{commands.OpServiceReload, commands.OpRouteUpdate} {
+						argv, planned := commands.Plan(commands.Request{Op: op}, "")
+						if !planned {
+							logger.Warn("网络变更重探测命令规划失败", "op", op)
+							continue
+						}
+						if _, _, err := boundExec(argv); err != nil {
+							logger.Warn("网络变更重探测执行失败", "op", op, "argv", argv, "err", err)
+						} else {
+							logger.Info("网络变更重探测执行成功", "op", op)
+						}
+					}
+					hb.invalidateMetrics()
+					return nil
+				})
+				if !ok {
+					logger.Info("网络变更重探测让路：当前存在并发配置写操作")
+				}
+			})
+			jobs.Go(netWatcher.run)
+
 			if bc != nil {
-				close(bindingReady)
+				jobs.Go(func(ctx context.Context) {
+					select {
+					case <-bundlePullDone:
+					case <-ctx.Done():
+						return
+					}
+					if !startupOK || !current() {
+						return
+					}
+					ok := api.TryRunExclusive(func() error {
+						if !current() {
+							return context.Canceled
+						}
+						restoreTunnelIfNeeded(
+							func(drv string) bool {
+								_, _, err := boundExec([]string{"service", "status", drv})
+								return err == nil // status 退出码 0 = 在跑
+							},
+							func(drv string) error {
+								_, _, err := boundExec([]string{"service", "start", drv})
+								if err == nil {
+									hb.invalidateMetrics()
+								}
+								return err
+							},
+						)
+						return nil
+					})
+					if !ok {
+						logger.Comp("mynetd").Info("跳过启动隧道恢复：有配置写入正在进行，以用户操作为准")
+					}
+
+				})
 			}
-			launched = true
-			go func() { defer stopNode(); _ = cli.Run(nodeCtx) }()
+			_ = cli.Run(nodeCtx)
 			return true
 		}
-		if !tryNodeFace() && !*flagOnce {
-			// 身份稍后才出现（claim 在启动后执行）——后台重试直到装配成功。
-			go retryNodeFace(ctx, 15*time.Second, tryNodeFace, func(f string, a ...any) {
-				logger.Info(fmt.Sprintf(f, a...))
+		// Never start the next node until all work admitted by the old one has exited.
+		if *flagOnce {
+			tryNodeFace()
+		} else {
+			daemon.Go(func(ctx context.Context) {
+				for ctx.Err() == nil {
+					delay := 15 * time.Second
+					if tryNodeFace() {
+						delay = time.Second
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(delay):
+					}
+				}
 			})
 		}
 	} else {
@@ -659,104 +780,10 @@ func runAgent(ctx context.Context) {
 			"处置", "export MYNET_GATEWAYS=... 或写 $MYNET_HOME/conf/gateways.json 或 conf/agent.json")
 	}
 
-	// 启动心跳。放在节点面客户端装配**之后**（理由见上面 hb 创建处）：
-	// reporter 绑好了再跑，`--once` 才能真的验到上报。
 	if *flagOnce {
-		hb.beat(ctx)
-		// ⚠️ 必须等启动拉取结束再退出。启动拉取跑在 goroutine 里（上面），
-		// 而 -once 做完心跳就 return —— 于是它可能在拉取完成前就退出。
-		// 实测：同一条命令在两台机器上，一台 var/bundle.json 落盘了、
-		// 另一台 var/ 全空，**两边退出码都是 0、日志里都没有错误** ——
-		// 纯粹的静默失败，而 -once 恰恰是验收脚本用来当一次性探针的。
-		// scripts/e2e/bundle_pull.sh 此前靠 `-once` 后 `sleep 1` 糊这个竞态，
-		// 且它的 `before == after` 分支在「拉取根本没发生」时也会判过。
-		if bundlePullDone != nil {
-			select {
-			case <-bundlePullDone:
-			case <-time.After(bundleSyncTimeout):
-				logger.Warn("--once: 等启动拉取超时，bundle 可能未落盘")
-			}
-		}
-		// --once 的语义是「只探测一次心跳就退出」（见上面 flag 的说明）。
-		// 此前它 beat 完仍会掉到 <-ctx.Done() 常驻不退，与说明不符 ——
-		// 做全链路验证时只能 sleep + kill，脚本里没法当一次性探针用。
-		// return 会触发 defer cancel()，WS 与 localapi 随之收尾。
 		_ = api.Close()
 		return
 	}
-	go hb.run(ctx)
-
-	// 监听本机出口网卡/IP 变更（如 Wi-Fi ↔ 手机热点切换），防抖冷却后触发 gnb 重探测与路由刷新。
-	netWatcher := newNetChangeWatcher(func(oldIPs, newIPs []string) {
-		logger.Info("检测到本机出口 IP 变更，触发驱动重探测与路由刷新", "old_ips", oldIPs, "new_ips", newIPs)
-		ok := api.TryRunExclusive(func() error {
-			if !currentWantRunning() {
-				logger.Info("网络变更重探测跳过：用户当前处于断开态（want_running=false）")
-				return nil
-			}
-			for _, op := range []string{commands.OpServiceReload, commands.OpRouteUpdate} {
-				argv, planned := commands.Plan(commands.Request{Op: op}, "")
-				if !planned {
-					logger.Warn("网络变更重探测命令规划失败", "op", op)
-					continue
-				}
-				if _, err := execMynet(argv); err != nil {
-					logger.Warn("网络变更重探测执行失败", "op", op, "argv", argv, "err", err)
-				} else {
-					logger.Info("网络变更重探测执行成功", "op", op)
-				}
-			}
-			hb.invalidateMetrics()
-			return nil
-		})
-		if !ok {
-			logger.Info("网络变更重探测让路：当前存在并发配置写操作")
-		}
-	})
-	go netWatcher.run(ctx)
-
-	// 随 mynetd 恢复隧道：按启停意图（shared/tunnelstate）+ agent.json 开关。
-	// 判活（已在跑）问执行器 `mynet service status` 退出码，mynetd 不做 pid/kill -0（B2）。
-	go func() {
-		select {
-		case <-bindingReady:
-		case <-ctx.Done():
-			return
-		}
-		// 先等启动 bundle 拉取完成（上限 10s），避免与启动 runBundleLifecycle 撞车。
-		if bundlePullDone != nil {
-			select {
-			case <-bundlePullDone:
-			case <-time.After(10 * time.Second):
-			case <-ctx.Done():
-				return
-			}
-		} else {
-			time.Sleep(2 * time.Second)
-		}
-		// 启动恢复也是**写节点状态**（拉起 gnb|wg），必须与 HTTP 写面互斥：
-		// 否则它与 LuCI/面板的 config 写并发时会同抢驱动 → 双 gnb 一类问题（O7 并发护序）。
-		// 尽力而为：拿不到锁（用户正在写）就跳过，以用户操作为准。
-		ok := api.TryRunExclusive(func() error {
-			restoreTunnelIfNeeded(
-				func(drv string) bool {
-					_, err := execMynet([]string{"service", "status", drv})
-					return err == nil // status 退出码 0 = 在跑
-				},
-				func(drv string) error {
-					_, err := execMynet([]string{"service", "start", drv})
-					if err == nil {
-						hb.invalidateMetrics()
-					}
-					return err
-				},
-			)
-			return nil
-		})
-		if !ok {
-			logger.Comp("mynetd").Info("跳过启动隧道恢复：有配置写入正在进行，以用户操作为准")
-		}
-	}()
 
 	<-ctx.Done()
 	// 意图不在此覆写：want_running 只由启停动作（执行器 service / localapi 命令面）产生。

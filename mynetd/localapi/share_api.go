@@ -193,8 +193,13 @@ func (s *Server) shareConfigPath() string {
 	return filepath.Join(dir, "share.json")
 }
 
-func (s *Server) notifyShareStatus(validated map[string]any) {
-	cb := s.ShareStatusWriteback
+func (s *Server) shareReporter() func(bool, bool, string) error {
+	if s.CaptureShareStatus != nil {
+		return s.CaptureShareStatus()
+	}
+	return s.ShareStatusWriteback
+}
+func notifyShareStatus(cb func(bool, bool, string) error, validated map[string]any) {
 	if cb == nil || validated == nil {
 		return
 	}
@@ -298,6 +303,7 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 			argv = append(argv, "--allow-friends", fmt.Sprintf("%t", *body.AllowFriends))
 		}
 		if s.Ops != nil {
+			reportShare := s.shareReporter()
 			out, err := s.Ops(argv)
 			if err != nil {
 				writeShareOpsError(w, "config", out, "SHARE_CONFIG_FAILED", "保存共享目录配置失败")
@@ -313,7 +319,7 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 				writeShareOpsError(w, "config", nil, "SHARE_INVALID_OUTPUT", "共享目录配置缺少必要字段")
 				return
 			}
-			s.notifyShareStatus(validated)
+			notifyShareStatus(reportShare, validated)
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 			return
 		}
@@ -393,6 +399,7 @@ func (s *Server) handleShareServe(w http.ResponseWriter, r *http.Request) {
 	if vip != "" {
 		argv = append(argv, "--vip", vip)
 	}
+	reportShare := s.shareReporter()
 	out, err := s.Ops(argv)
 	if err != nil {
 		writeShareOpsError(w, "serve", out, "SHARE_SERVE_FAILED", "操作共享服务失败")
@@ -408,7 +415,7 @@ func (s *Server) handleShareServe(w http.ResponseWriter, r *http.Request) {
 		writeShareOpsError(w, "serve", nil, "SHARE_INVALID_OUTPUT", "共享服务返回缺少必要字段")
 		return
 	}
-	s.notifyShareStatus(validated)
+	notifyShareStatus(reportShare, validated)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": validated})
 }
 

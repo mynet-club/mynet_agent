@@ -48,7 +48,7 @@ func (s *bundleStore) Sync(ctx context.Context, fetch bundle.Fetch) (string, err
 	target := bundle.Target{Node: id.nodeID, Path: s.path, Mode: 0600,
 		LockProjection: func(context.Context) (func(), error) {
 			s.client.idMu.RLock()
-			if s.client.id != id {
+			if !s.client.inScope() || s.client.id != id {
 				s.client.idMu.RUnlock()
 				return nil, fmt.Errorf("bundle identity changed")
 			}
@@ -56,7 +56,7 @@ func (s *bundleStore) Sync(ctx context.Context, fetch bundle.Fetch) (string, err
 			return s.client.idMu.RUnlock, nil
 		},
 		Check: func() error {
-			if !locked && s.client.currentIdentity() != id {
+			if !s.client.inScope() || !locked && s.client.currentIdentity() != id {
 				return fmt.Errorf("bundle identity changed")
 			}
 			return nil

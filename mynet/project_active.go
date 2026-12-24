@@ -11,6 +11,7 @@ package mynet
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/mynetd/bundle"
 	"os"
 	"path/filepath"
 	"sort"
@@ -96,13 +97,11 @@ func applyOnline(store *config.Store, src string, mode *domain.ModeFile, dry boo
 	if env.Gnb == nil && env.WireGuard == nil {
 		return fmt.Errorf("bundle 无驱动 intent")
 	}
-	if mode.Active.NodeID != "" && env.Node.ID != "" && mode.Active.NodeID != env.Node.ID {
-		// 以 bundle 为准校正 active（拉包后的节点才是真身份），
-		// 并继续投影 —— 否则「启动失败」会卡在不一致上。
-		fmt.Printf("⚠ active.node_id=%s 与 bundle.node.id=%s 不一致，以 bundle 为准\n",
-			mode.Active.NodeID, env.Node.ID)
-		mode.Active.NodeID = env.Node.ID
-		store.SaveMode(mode)
+	if mode.Active.NodeID == "" {
+		return fmt.Errorf("online active.node_id 为空")
+	}
+	if err := bundle.CheckNode(env, mode.Active.NodeID); err != nil {
+		return err
 	}
 
 	// wireguard 投影（A-5）：WriteIntent → /etc/wireguard/<iface>.conf

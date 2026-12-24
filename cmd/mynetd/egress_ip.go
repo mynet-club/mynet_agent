@@ -93,3 +93,10 @@ func collectLocalNonLoopbackIPs() []string {
 	}
 	return out
 }
+
+// Called after the previous node's reporters have exited.
+func (c *egressIPCache) reset() {
+	c.mu.Lock()
+	c.ip = ""
+	c.mu.Unlock()
+}

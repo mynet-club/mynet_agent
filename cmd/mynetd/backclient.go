@@ -32,9 +32,10 @@ import (
 //  3. 密钥热重载：连续 2 次非时钟类 401 时重新读取磁盘节点身份（node_priv / back_pub），
 //     同节点换钥仅重试无条件只读请求；跨节点停用客户端并通知宿主。
 type backClient struct {
-	relayBase  string   // 主网关 relay URL（保留字段以兼容既有单测）
-	relayBases []string // 形如 http://127.0.0.1:8097/v1/relay
-	activeIdx  atomic.Int64
+	currentScope func() bool // immutable, installed before publication
+	relayBase    string      // 主网关 relay URL（保留字段以兼容既有单测）
+	relayBases   []string    // 形如 http://127.0.0.1:8097/v1/relay
+	activeIdx    atomic.Int64
 
 	idMu sync.RWMutex
 	id   *nodeIdentity
@@ -125,7 +126,12 @@ func (c *backClient) setIdentityReloader(reloader func() (*nodeIdentity, error),
 	c.onNodeIDChanged = onNodeIDChanged
 }
 
+func (c *backClient) inScope() bool { return c.currentScope == nil || c.currentScope() }
+
 func (c *backClient) currentIdentity() *nodeIdentity {
+	if !c.inScope() {
+		return nil
+	}
 	c.idMu.RLock()
 	defer c.idMu.RUnlock()
 	return c.id
@@ -163,6 +169,9 @@ func (c *backClient) doSignedFull(
 	}
 	for attempt := 0; ; attempt++ {
 		code, hdr, raw, err := send()
+		if !c.inScope() || ctx.Err() != nil {
+			return 0, nil, nil, context.Canceled
+		}
 		if err != nil {
 			return code, hdr, raw, err
 		}

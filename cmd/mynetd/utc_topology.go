@@ -14,11 +14,11 @@ import (
 
 // A bundle notification only triggers an authenticated read. Never register,
 // enable, remove peers or override a local opt-out in the background.
-func (m *utcManager) refreshApproved(api *localapi.Server, node string) {
+func (m *utcManager) refreshApproved(parent context.Context, api *localapi.Server, node string) {
 	if !canRefreshUTC(m.Status()) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(m.parent, 10*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	client, ok := api.UTCClient(ctx, node, func() bool {
 		form, current := utils.ActiveNodeInfo()
@@ -42,7 +42,7 @@ func (m *utcManager) refreshApproved(api *localapi.Server, node string) {
 		return
 	}
 	req, changed := approvedAdditions(m.Status(), cfg, active, intents)
-	if changed && client.Current() {
+	if changed && ctx.Err() == nil && client.Current() {
 		if _, err := m.syncLocked(req); err != nil {
 			logger.Warn("UTC 自动同步失败，等待下次配置通知")
 		}

@@ -114,6 +114,18 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
+	writeback := s.ProxyWriteback
+	var current func() bool
+	if s.CaptureProxyWriteback != nil {
+		writeback, current = s.CaptureProxyWriteback()
+	}
+	stale := func() bool {
+		if current == nil || current() {
+			return false
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "message": "节点已切换，请重新读取代理配置"})
+		return true
+	}
 	var body struct {
 		Policy json.RawMessage `json:"policy"`
 	}
@@ -145,6 +157,9 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 执行器是另一个进程，必须先保存新意图，否则 proxy apply 读到上一版开关。
+	if stale() {
+		return
+	}
 	if err := s.saveProxyState(dir, st); err != nil {
 		writeJSON(w, 500, map[string]any{"success": false, "message": err.Error()})
 		return
@@ -159,9 +174,15 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1) 本地生效：执行器 plugin apply（mynetd 只派发，不自己动系统）
+	if stale() {
+		return
+	}
 	if s.Ops != nil {
 		if _, err := s.Ops([]string{"plugin", "apply", "proxy"}); err != nil {
 			// 本地生效失败也要留下状态（intent 已记），但要报出来
+			if stale() {
+				return
+			}
 			st.MarkWritebackFail(err, now)
 			_ = s.saveProxyState(dir, st)
 			writeJSON(w, 500, map[string]any{
@@ -178,8 +199,14 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 	// bundle/reload 才落地（2026-10-11 实测的时通时断来源之一）。
 	// ⚠️ 派发 `proxy apply`：开/关代理只该动它自己那套（fwmark 规则 + table 200 +
 	// 打标集合），**不碰 OS 路由/防火墙/接口** —— 那是另一关注点，重刷多余且会惊动路由面。
+	if stale() {
+		return
+	}
 	if s.Ops != nil {
 		if _, err := s.Ops([]string{"proxy", "apply"}); err != nil {
+			if stale() {
+				return
+			}
 			st.MarkWritebackFail(err, now)
 			_ = s.saveProxyState(dir, st)
 			writeJSON(w, 500, map[string]any{
@@ -190,14 +217,23 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if stale() {
+		return
+	}
 	if s.OnGatewayDNSChanged != nil {
 		s.OnGatewayDNSChanged()
 	}
 
 	// 2) 回写云端（失败不回滚）。LocalOnly = 仅本机 proxy，故意不推云端。
-	if s.ProxyWriteback != nil && !p.LocalOnly {
-		rev, err := s.ProxyWriteback(st.Local.Policy, st.Local.Revision)
+	if stale() {
+		return
+	}
+	if writeback != nil && !p.LocalOnly {
+		rev, err := writeback(st.Local.Policy, st.Local.Revision)
 		if err != nil {
+			if stale() {
+				return
+			}
 			st.MarkWritebackFail(err, time.Now())
 			_ = s.saveProxyState(dir, st)
 			writeJSON(w, 200, map[string]any{
@@ -216,6 +252,9 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 		st.MarkWritebackOK(rev, time.Now())
 	}
 
+	if stale() {
+		return
+	}
 	if err := s.saveProxyState(dir, st); err != nil {
 		writeJSON(w, 500, map[string]any{"success": false, "message": err.Error()})
 		return

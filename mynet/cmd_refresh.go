@@ -3,6 +3,7 @@ package mynet
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/mynetd/bundle"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,24 +32,40 @@ import (
 // 「改了后端但本地还是旧的」九成是忘了 pull，不是 refresh 坏了。
 func cmdRefresh(args []string) int {
 	what := strings.TrimPrefix(args0(args), "refresh-")
-	rest := args
-	auto := false
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--auto" {
-			auto = true
-			rest = append(args[:i], args[i+1:]...)
-			break
+	current := utils.PinMode()
+	expected := ""
+	for i, arg := range args {
+		if arg != "--node-id" && !strings.HasPrefix(arg, "--node-id=") {
+			continue
+		}
+		if expected != "" {
+			return 2
+		}
+		if arg == "--node-id" {
+			if i+1 >= len(args) {
+				return 2
+			}
+			expected = args[i+1]
+		} else {
+			expected = strings.TrimPrefix(arg, "--node-id=")
+		}
+		if expected == "" || strings.HasPrefix(expected, "-") {
+			return 2
 		}
 	}
-	_ = auto
-	_ = rest
-
 	env, err := loadBundleEnvelope()
+	if err == nil {
+		err = bundle.CheckNode(env, expected)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "refresh-%s: 读 bundle 失败: %v\n", what, err)
 		return 1
 	}
 
+	if !current() {
+		fmt.Fprintln(os.Stderr, "活动节点已切换")
+		return 1
+	}
 	switch what {
 	case "routes":
 		return refreshRoutes(env)
@@ -81,7 +98,19 @@ func loadBundleEnvelope() (*domain.BundleEnvelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	return domain.DecodeBundleEnvelope(raw)
+	env, err := domain.DecodeBundleEnvelope(raw)
+	if err != nil {
+		return nil, err
+	}
+	if form, node := utils.ActiveNodeInfo(); form == utils.NodeFormOnline {
+		if node == "" {
+			return nil, fmt.Errorf("online active.node_id 为空")
+		}
+		if err := bundle.CheckNode(env, node); err != nil {
+			return nil, err
+		}
+	}
+	return env, nil
 }
 
 func varDir() string {

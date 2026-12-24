@@ -44,8 +44,8 @@ func Validate(raw []byte, expectedNode string) error {
 	if strings.TrimSpace(env.Node.ID) == "" {
 		return fmt.Errorf("node.id 为空（schema required）")
 	}
-	if expectedNode != "" && (env.Node.ID != expectedNode || (env.Gnb != nil && env.Gnb.Identity.NodeID != "" && env.Gnb.Identity.NodeID != expectedNode)) {
-		return fmt.Errorf("bundle identity mismatch")
+	if err := CheckNode(env, expectedNode); err != nil {
+		return err
 	}
 	switch env.Driver {
 	case domain.VPNDriverType("gnb"), domain.VPNDriverType("wireguard"):
@@ -88,6 +88,14 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
+	}
+	return nil
+}
+
+// CheckNode guards both downloaded and already cached envelopes.
+func CheckNode(env *domain.BundleEnvelope, expected string) error {
+	if env == nil || strings.TrimSpace(env.Node.ID) == "" || (expected != "" && env.Node.ID != expected) || (env.Gnb != nil && env.Gnb.Identity.NodeID != "" && env.Gnb.Identity.NodeID != env.Node.ID) {
+		return fmt.Errorf("bundle identity mismatch")
 	}
 	return nil
 }

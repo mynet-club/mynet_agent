@@ -3,6 +3,7 @@ package mynet
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/mynetd/bundle"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -535,6 +536,7 @@ func bundleDownloadPath(nodeID string, force bool) string {
 	return p
 }
 func downloadBundleOutputWithForce(c *backClient, nodeID string, verbose, force bool) int {
+	current := utils.PinMode()
 	raw, code, err := c.doJSON("GET", bundleDownloadPath(nodeID, force), nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "下载配置失败（HTTP %d）: %v\n", code, err)
@@ -555,7 +557,15 @@ func downloadBundleOutputWithForce(c *backClient, nodeID string, verbose, force 
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := os.WriteFile(path, envelope, 0o644); err != nil {
+	if err := bundle.Validate(envelope, nodeID); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if !current() {
+		fmt.Fprintln(os.Stderr, "下载期间活动配置发生变化")
+		return 1
+	}
+	if err := bundle.WriteAtomic(path, envelope, 0o600); err != nil {
 		fmt.Fprintln(os.Stderr, "写 bundle.json 失败:", err)
 		return 1
 	}

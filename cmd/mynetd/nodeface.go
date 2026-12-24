@@ -56,9 +56,10 @@ func nodeKeysDir() (string, error) {
 		home = "."
 	}
 	nodeID := ""
-	space := filepath.Join(home, "conf", "local")
+	conf := filepath.Dir(utils.ModeFilePath())
+	space := filepath.Join(conf, "local")
 	config.MigrateLegacyModeFile(home) // 老节点：HOME 根的 mode.json 一次性搬进 conf/
-	if raw, err := os.ReadFile(filepath.Join(home, "conf", "mode.json")); err == nil {
+	if raw, err := os.ReadFile(utils.ModeFilePath()); err == nil {
 		var mode struct {
 			Mode   string `json:"mode"`
 			Active struct {
@@ -66,12 +67,18 @@ func nodeKeysDir() (string, error) {
 				NodeID   string `json:"node_id"`
 			} `json:"active"`
 		}
-		if json.Unmarshal(raw, &mode) == nil {
-			nodeID = mode.Active.NodeID
-			if mode.Mode == "online" && mode.Active.TenantID != "" {
-				space = filepath.Join(home, "conf", "online", mode.Active.TenantID)
-			}
+		if json.Unmarshal(raw, &mode) != nil || (mode.Mode != "online" && mode.Mode != "local") {
+			return "", fmt.Errorf("invalid active mode")
 		}
+		nodeID = mode.Active.NodeID
+		if mode.Mode == "online" {
+			if mode.Active.TenantID == "" || nodeID == "" {
+				return "", fmt.Errorf("incomplete online identity")
+			}
+			space = filepath.Join(conf, "online", mode.Active.TenantID)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
 	return utils.ResolveKeysDir(space, nodeID), nil
 }
@@ -102,21 +109,12 @@ func loadNodeIdentity(_ string) (*nodeIdentity, error) {
 			backPub = meta.BackPubHex
 		}
 	}
+	_, active := utils.ActiveNodeInfo()
 	if nodeID == "" {
-		// 退回 mode.json 的 active.node_id
-		if home := os.Getenv("MYNET_HOME"); home != "" {
-			config.MigrateLegacyModeFile(home)
-			if raw, err := os.ReadFile(filepath.Join(home, "conf", "mode.json")); err == nil {
-				var m struct {
-					Active struct {
-						NodeID string `json:"node_id"`
-					} `json:"active"`
-				}
-				if json.Unmarshal(raw, &m) == nil {
-					nodeID = m.Active.NodeID
-				}
-			}
-		}
+		nodeID = active
+	}
+	if active != "" && active != nodeID {
+		return nil, fmt.Errorf("active node and key metadata disagree")
 	}
 
 	var missing []string

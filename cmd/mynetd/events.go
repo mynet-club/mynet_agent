@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynetd/commands"
+	"github.com/mynet-club/mynet_agent/mynetd/lifecycle"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
@@ -47,6 +48,8 @@ var eventToOp = map[string]string{
 // （跨驱动路由互相污染）。同一时刻只允许一个在跑，后来的直接丢弃并记日志：
 // 事件语义是「有变化，去刷新」，不是「刷新 N 次」，合并是安全的。
 type eventDispatcher struct {
+	jobs     *lifecycle.Tasks
+	initJobs sync.Once
 	exec     func(argv []string) (string, string, error)
 	nodeID   string
 	inFlight atomic.Bool
@@ -141,16 +144,34 @@ func (d *eventDispatcher) setBundleSyncer(fn func(ctx context.Context) (string, 
 	d.syncBundle = fn
 }
 
+// Production dispatchers receive a node group before publication. Tests that
+// construct a standalone dispatcher get an independent lifetime.
+func (d *eventDispatcher) tasks() *lifecycle.Tasks {
+	d.initJobs.Do(func() {
+		if d.jobs == nil {
+			d.jobs = lifecycle.New(context.Background())
+		}
+	})
+	return d.jobs
+}
+
 // pullBundle 拉一次 bundle。返回 (结果标记, 是否该继续跑刷新) ——
 // false 表示**不该继续**：因为没有新配置可读，跑下去只会把「读 bundle 失败」
 // 当成刷新失败报出来，那会把「上游没拉到」和「本地刷新坏了」两种故障混成一条日志。
 func (d *eventDispatcher) pullBundle(name string) (string, bool) {
+	return d.pullBundleContext(d.tasks().Context(), name)
+}
+
+func (d *eventDispatcher) pullBundleContext(parent context.Context, name string) (string, bool) {
+	if parent.Err() != nil {
+		return "", false
+	}
 	if d.syncBundle == nil {
 		d.logf("event: %s —— bundle 拉取链未装配（未配 MYNET_GATEWAYS 或节点面密钥未就绪），"+
 			"只能沿用本地已有的 var/bundle.json", name)
 		return "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), bundleSyncTimeout)
+	ctx, cancel := context.WithTimeout(parent, bundleSyncTimeout)
 	defer cancel()
 
 	status, err := d.syncBundle(ctx)
@@ -168,11 +189,18 @@ func (d *eventDispatcher) pullBundle(name string) (string, bool) {
 // 重启、背压判死）期间后端广播的 bundle_changed **不会补发**。以前说「心跳会
 // 兜住」，但心跳只做采集上报、根本不拉 bundle —— 于是「错过一次推送」实际等于
 // 「配置永久滞后，直到进程重启」。现在每次连上都对一次 ETag：
-//   - 304（unchanged）→ 什么都不做，不重载驱动（避免无谓的隧道抖动）
+//   - 304（unchanged）→ 仅补偿未完成的投影，不重载驱动（避免无谓的隧道抖动）
 //   - updated         → 走完整落地链 runBundleLifecycle
 //   - 拉取失败        → 只记日志，下次重连再试
 func (d *eventDispatcher) catchUpBundle() {
-	status, ok := d.pullBundle("ws 连接建立")
+	d.catchUpContext(d.tasks().Context())
+}
+
+func (d *eventDispatcher) catchUpContext(ctx context.Context) {
+	status, ok := d.pullBundleContext(ctx, "ws 连接建立")
+	if ctx.Err() != nil {
+		return
+	}
 	if ok && d.syncApprovedUTC != nil {
 		d.syncApprovedUTC()
 	}
@@ -224,92 +252,85 @@ func (d *eventDispatcher) Handle(name string, data map[string]string) {
 func (d *eventDispatcher) runBundleLifecycle() {
 	d.lifecycleMu.Lock()
 	defer d.lifecycleMu.Unlock()
-	// refresh-config 始终跑：写驱动投影是本地幂等写盘，与用户写面无互斥必要。
-	req := commands.Request{Op: commands.OpNodeRefresh}
-	res := commands.Run(d.exec, req, d.nodeID)
-	if res.OK {
-		d.logf("event: bundle_changed → 刷新驱动配置（node.refresh）成功")
-	} else {
-		d.logf("event: bundle_changed → 刷新驱动配置（node.refresh）失败: %s%s",
-			res.Error, stderrSuffix(res.Stderr))
-		d.projectionFailed.Store(true)
+	if d.tasks().Context().Err() != nil {
 		return
-	}
-	d.projectionFailed.Store(false)
-
-	// 尊重用户主动断开意图：want_running=false 时只落盘配置投影，不强行拉起隧道。
-	if d.wantRunning != nil && !d.wantRunning() {
-		d.logf("event: bundle_changed → 用户当前处于断开态（want_running=false），已更新配置投影，跳过 reload")
-		return
-	}
-
-	// 指纹：与「上次成功 reload 时」比。refresh-config 已写完新投影，
-	// 若驱动配置与密钥（含 ed25519/*.public 与 security/*.{private,public}）均未变，
-	// 说明 bundle 只动了 status/OS 路由等元数据 —— 再 Stop+Start 会把好端端的隧道打断。
-	fp := driverConfFingerprint()
-	if fp != "" && fp == lastReloadFingerprint() && d.driverLikelyRunning() {
-		d.logf("event: bundle_changed → 驱动配置未变，跳过 reload（保留当前隧道）")
-		// 路由仍刷：bundle 可能只动了 OS 路由段。
-		d.runLifecycleStep("装内核路由", commands.OpRouteUpdate)
-		return
-	}
-
-	steps := []struct {
-		label string
-		op    string
-	}{
-		{"重载驱动", commands.OpServiceReload},
-		{"装内核路由", commands.OpRouteUpdate},
 	}
 	run := func() error {
-		for _, s := range steps {
-			req := commands.Request{Op: s.op}
-			res := commands.Run(d.exec, req, d.nodeID)
-			if res.OK {
-				d.logf("event: bundle_changed → %s（%s）成功", s.label, s.op)
-				if s.op == commands.OpServiceReload {
-					recordReloadFingerprint(fp)
-					if d.onLifecycleDone != nil {
-						d.onLifecycleDone()
-					}
-				}
-				continue
-			}
-			d.logf("event: bundle_changed → %s（%s）失败: %s%s",
-				s.label, s.op, res.Error, stderrSuffix(res.Stderr))
-		}
+		d.projectionFailed.Store(!d.applyBundle())
 		return nil
 	}
-	// 与 connect/config 写面互斥：拿不到锁说明用户正在启停/改配置，
-	// 事件侧先让路并安排一次短延迟补跑（合并去抖），防止配置永久滞后。
-	if d.tryConfigExclusive != nil {
-		if !d.tryConfigExclusive(run) {
-			d.logf("event: bundle_changed → 有配置操作进行中，%s 后延迟补跑 reload/route", deferredReloadDelay)
-			d.scheduleDeferredReload()
-		}
+	if d.tryConfigExclusive == nil {
+		_ = run()
 		return
 	}
-	_ = run()
+	if !d.tryConfigExclusive(run) {
+		d.projectionFailed.Store(true)
+		d.logf("event: 配置写入中，%s 后补跑配置投影", deferredReloadDelay)
+		d.scheduleDeferredReload()
+	}
+}
+
+// A cached download does not imply that every projection step succeeded.
+func (d *eventDispatcher) applyBundle() bool {
+	if !d.runLifecycleStep("刷新驱动配置", commands.OpNodeRefresh) {
+		return false
+	}
+	if d.wantRunning != nil && !d.wantRunning() {
+		d.logf("event: want_running=false，跳过 reload")
+		return true
+	}
+	fp := driverConfFingerprint()
+	if fp != "" && fp == lastReloadFingerprint() && d.driverLikelyRunning() {
+		d.logf("event: 驱动配置未变，跳过 reload")
+	} else {
+		if !d.runLifecycleStep("重载驱动", commands.OpServiceReload) {
+			return false
+		}
+		recordReloadFingerprint(fp)
+		if d.onLifecycleDone != nil {
+			d.onLifecycleDone()
+		}
+	}
+	return d.runLifecycleStep("装内核路由", commands.OpRouteUpdate)
 }
 
 func (d *eventDispatcher) scheduleDeferredReload() {
 	if !d.deferredReloadArmed.CompareAndSwap(false, true) {
 		return
 	}
-	time.AfterFunc(deferredReloadDelay, func() {
+	if !d.tasks().Go(func(ctx context.Context) {
+
+		timer := time.NewTimer(deferredReloadDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			d.deferredReloadArmed.Store(false)
+			return
+		case <-timer.C:
+			d.deferredReloadArmed.Store(false)
+			d.runExclusive("deferred_reload", func() {
+				if d.projectionFailed.Load() {
+					d.runBundleLifecycle()
+				}
+			})
+		}
+	}) {
 		d.deferredReloadArmed.Store(false)
-		d.runExclusive("bundle_changed", d.runBundleLifecycle)
-	})
+	}
 }
 
 // runLifecycleStep 单步执行（跳过 reload 时刷路由用）。
-func (d *eventDispatcher) runLifecycleStep(label, op string) {
+func (d *eventDispatcher) runLifecycleStep(label, op string) bool {
+	if d.tasks().Context().Err() != nil {
+		return false
+	}
 	res := commands.Run(d.exec, commands.Request{Op: op}, d.nodeID)
 	if res.OK {
 		d.logf("event: bundle_changed → %s（%s）成功", label, op)
-		return
+		return true
 	}
 	d.logf("event: bundle_changed → %s（%s）失败: %s%s", label, op, res.Error, stderrSuffix(res.Stderr))
+	return false
 }
 
 // driverConfFingerprint 驱动投影指纹（node.conf/route.conf/address.conf/proxy.conf +
@@ -430,10 +451,13 @@ func (d *eventDispatcher) runCommandPull(commandID string) {
 	}
 
 	d.runExclusive("command_queued", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), commandPullTimeout)
+		ctx, cancel := context.WithTimeout(d.tasks().Context(), commandPullTimeout)
 		defer cancel()
 
 		for i := 0; i < maxCommandsPerEvent; i++ {
+			if ctx.Err() != nil {
+				return
+			}
 			batch, err := d.pull(ctx)
 			if err != nil {
 				d.logf("event: 拉取待执行命令失败: %v", err)
@@ -448,6 +472,9 @@ func (d *eventDispatcher) runCommandPull(commandID string) {
 			}
 
 			for _, cmd := range batch {
+				if ctx.Err() != nil {
+					return
+				}
 				d.executeOne(ctx, cmd)
 			}
 		}
@@ -635,7 +662,7 @@ func (d *eventDispatcher) flushPendingResults() {
 	d.failedResults = nil
 	d.failedResultsMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(d.tasks().Context(), 30*time.Second)
 	defer cancel()
 
 	var remaining []commands.Result
@@ -668,30 +695,39 @@ func (d *eventDispatcher) flushPendingResults() {
 // 所以改成「按事件名合并补跑」：同名只记一份，当前动作结束后再跑一次。
 // 合并仍然安全（语义是「去处理」而非「处理 N 次」），但不再丢失「有变化」这个事实。
 func (d *eventDispatcher) runExclusive(name string, fn func()) {
+	jobs := d.tasks()
 	d.pendingMu.Lock()
-	if !d.inFlight.CompareAndSwap(false, true) {
+	defer d.pendingMu.Unlock()
+	if jobs.Context().Err() != nil {
+		return
+	}
+	if d.inFlight.Load() {
 		if d.pending == nil {
 			d.pending = make(map[string]func())
 		}
 		d.pending[name] = fn
-		d.pendingMu.Unlock()
-		d.logf("event: %s 已有动作在跑，合并补跑", name)
+		d.logf("event: %s 合并补跑", name)
 		return
 	}
-	d.pendingMu.Unlock()
-	go func() {
-		fn()
+	d.inFlight.Store(true)
+	if !jobs.Go(func(ctx context.Context) {
+		if ctx.Err() == nil {
+			fn()
+		}
 		for {
-			// 守卫仍在手上时取空队列：期间新到的事件只会入队，不会并发跑。
 			tasks := d.takePending()
-			for _, t := range tasks {
-				t.fn()
-			}
 			if len(tasks) == 0 {
 				return
 			}
+			for _, t := range tasks {
+				if ctx.Err() == nil {
+					t.fn()
+				}
+			}
 		}
-	}()
+	}) {
+		d.inFlight.Store(false)
+	}
 }
 
 type pendingTask struct {
@@ -703,6 +739,9 @@ type pendingTask struct {
 func (d *eventDispatcher) takePending() []pendingTask {
 	d.pendingMu.Lock()
 	defer d.pendingMu.Unlock()
+	if d.tasks().Context().Err() != nil {
+		d.pending = nil
+	}
 	if len(d.pending) == 0 {
 		// Release under the same lock as admission, closing the late enqueue gap.
 		d.inFlight.Store(false)

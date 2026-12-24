@@ -60,9 +60,12 @@ type Server struct {
 	// 为的是让「口令不进 argv」这条安全性质**可测**，而不是靠肉眼看代码确认。
 	ExecStdin func(argv []string, stdin string) (map[string]any, error)
 	// ProxyWriteback 本地改 proxy 后回写云端（node-face → gateway → 后端）。
-	ProxyWriteback ProxyWritebackFunc
+	ProxyWriteback        ProxyWritebackFunc
+	CaptureProxyWriteback func() (ProxyWritebackFunc, func() bool)
 	// ShareStatusWriteback 本机共享目录启停或配置变更后异步上报云端（node-face → gateway → 后端）。
 	ShareStatusWriteback func(running, allowFriends bool, shareName string) error
+	// CaptureShareStatus pins the current session before starting a local operation.
+	CaptureShareStatus func() func(bool, bool, string) error
 	// Proxy 意图读写 / 插件投影（组合根注入，localapi 不 import shared/config / mynet —— B2）
 	ProxyLoad       ProxyIntentLoader
 	ProxySave       ProxyIntentSaver
