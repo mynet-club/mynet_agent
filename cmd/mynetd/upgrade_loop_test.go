@@ -194,12 +194,13 @@ func TestUpgradeManager_StatusPopulatesV2PackagesAndBundleVersion(t *testing.T) 
 		t.Fatal(err)
 	}
 	if err := upgrade.SaveInstallReceiptV2(v2Root, upgrade.InstallReceiptV2{
-		Schema:        2,
-		Edition:       "mynet",
-		InstallMode:   "macos-pkg",
-		Owner:         "mynet-updater",
-		Generation:    "gen-rc16",
-		NativeVersion: "v0.5.0-rc.16",
+		Schema:           2,
+		Edition:          "mynet",
+		InstallMode:      "macos-pkg",
+		Owner:            "mynet-updater",
+		Generation:       "gen-rc16",
+		NativeVersion:    "v0.5.0-rc.14",
+		EffectiveVersion: "0.5.0-rc.16",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +248,7 @@ func TestUpgradeManager_StatusPopulatesV2PackagesAndBundleVersion(t *testing.T) 
 	}
 	mgr.clientHello = nil
 	rows := mgr.Status().ManifestComponents
-	if len(rows) != len(want) || rows[0].Name != "desktop_shell" || rows[0].ActualVersion != "0.5.0-rc.16" {
+	if len(rows) != len(want) || rows[0].Name != "desktop_shell" || rows[0].ActualVersion != "0.5.0-rc.14" {
 		t.Fatalf("after daemon restart: %+v", rows)
 	}
 	for _, edition := range []string{"mynet-lite", "mynet-cli"} {

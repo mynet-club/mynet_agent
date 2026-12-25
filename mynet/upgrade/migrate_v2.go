@@ -21,7 +21,8 @@ type InstallReceiptV2 struct {
 	Owner              string          `json:"owner"`
 	Target             PackageTargetV2 `json:"target"`
 	Generation         string          `json:"generation,omitempty"`
-	NativeVersion      string          `json:"native_version,omitempty"`
+	NativeVersion      string          `json:"native_version,omitempty"`    // Last applied native installer, unchanged by online upgrades.
+	EffectiveVersion   string          `json:"effective_version,omitempty"` // Active mynet-agent version. Prefer for display over NativeVersion.
 	MigratedFromLegacy bool            `json:"migrated_from_legacy,omitempty"`
 	LegacyBackupDir    string          `json:"legacy_backup_dir,omitempty"`
 	UpdatedAt          time.Time       `json:"updated_at"`
@@ -303,6 +304,7 @@ func (e ExecutorV2) MigrateFromLegacy(files []string, key string) (tx Transactio
 		Owner:              owner,
 		Target:             e.Target,
 		Generation:         next.ID,
+		EffectiveVersion:   next.Packages["mynet-agent"].Version,
 		MigratedFromLegacy: layout.IsLegacy,
 		UpdatedAt:          time.Now().UTC(),
 	}

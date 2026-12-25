@@ -114,6 +114,7 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 		nativeVer := opts.String("native-version", "", "native installer version")
 		installMode := opts.String("install-mode", "", "install mode recorded in receipt")
 		owner := opts.String("owner", "", "ownership label (native-installer|opkg|apk)")
+		strictOlder := opts.Bool("reject-older", executor.Target.OS != "darwin", "reject an older bundle even when the active generation is valid")
 		allowDowngrade := opts.Bool("allow-downgrade", false, "explicitly allow downgrading newer packages")
 		if err := opts.Parse(args[1:]); err != nil || opts.NArg() != 0 || *dir == "" {
 			return tx, errors.New("native-apply requires --from-dir")
@@ -124,6 +125,7 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 		}
 		return executor.ApplyNativeBundle(files, *key, upgrade.NativeApplyOptionsV2{
 			AllowDowngrade: *allowDowngrade,
+			RejectOlder:    *strictOlder,
 			Edition:        *edition,
 			NativeVersion:  *nativeVer,
 			InstallMode:    *installMode,

@@ -1,8 +1,10 @@
 package upgrade
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -102,7 +104,7 @@ func TestNativeBundlePreservesNewerCompatiblePackageAndBlocksDowngrade(t *testin
 		buildSingleSignedPkgV2(t, priv, target, "gnb", "1.6.9"),
 		buildSingleSignedPkgV2(t, priv, target, "mynet-updater", "1.0.0"),
 	}
-	if _, err := e.ApplyNativeBundle(olderInstaller, "native-downgrade", NativeApplyOptionsV2{}); err == nil {
+	if _, err := e.ApplyNativeBundle(olderInstaller, "native-downgrade", NativeApplyOptionsV2{RejectOlder: true}); err == nil || !strings.Contains(err.Error(), "downgrade blocked") {
 		t.Fatal("expected older native installer downgrade to be blocked")
 	}
 	afterBlocked, err := LoadGenerationV2(root)
@@ -131,5 +133,57 @@ func TestNativeBundlePreservesNewerCompatiblePackageAndBlocksDowngrade(t *testin
 	rbTarget, err := os.Readlink(filepath.Join(root, "current"))
 	if err != nil || rbTarget != filepath.Join("generations", rbGen.ID) {
 		t.Fatalf("current symlink after rollback=%q err=%v want %q", rbTarget, err, filepath.Join("generations", rbGen.ID))
+	}
+}
+
+func TestNativePreserveAndOnlineReceiptV2(t *testing.T) {
+	pub, priv, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}
+	e := ExecutorV2{Root: t.TempDir(), State: t.TempDir(), Target: target, Keys: []string{pub}, Runtime: &testRuntimeV2{}}
+	pkg := func(name, version string) string { return buildSingleSignedPkgV2(t, priv, target, name, version) }
+	initial := []string{pkg("mynet-agent", "0.5.0"), pkg("gnb", "1.7.0"), pkg("mynet-updater", "1.0.0")}
+	if _, err := e.ApplyNativeBundle(initial, "initial", NativeApplyOptionsV2{NativeVersion: "v0.5.0"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := LoadInstallReceiptV2(e.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.Apply([]string{pkg("mynet-agent", "0.5.1")}, nil, nil, "online")
+	if err != nil || tx.Phase != "COMMITTED" {
+		t.Fatalf("online apply: %+v %v", tx, err)
+	}
+	active, err := LoadGenerationV2(e.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := LoadInstallReceiptV2(e.Root)
+	if err != nil || r.Generation != active.ID || active.ID != tx.Next || r.EffectiveVersion != "0.5.1" || r.NativeVersion != "v0.5.0" || r.Owner != before.Owner || !r.UpdatedAt.After(before.UpdatedAt) {
+		t.Fatalf("receipt %+v, active %+v, err %v", r, active, err)
+	}
+	older := []string{pkg("gnb", "1.6.9")}
+	for _, key := range []string{"preserve", "preserve", "repeat"} {
+		tx, err := e.ApplyNativeBundle(older, key, NativeApplyOptionsV2{NativeVersion: "v0.4.0"})
+		if err != nil || tx.Phase != "COMMITTED" || tx.Next != active.ID || tx.Old != active.ID || tx.Reason != "preserved newer installed packages [gnb]; no downgrade applied" {
+			t.Fatalf("preserve: %+v %v", tx, err)
+		}
+		got, err := LoadGenerationV2(e.Root)
+		if err != nil || got.ID != active.ID || got.Packages["gnb"].Version != "1.7.0" {
+			t.Fatalf("active changed: %+v %v", got, err)
+		}
+		receipt, err := LoadInstallReceiptV2(e.Root)
+		if err != nil || receipt.NativeVersion != r.NativeVersion || !receipt.UpdatedAt.Equal(r.UpdatedAt) {
+			t.Fatalf("receipt changed: %+v %v", receipt, err)
+		}
+	}
+	manifest := filepath.Join(ReleaseDirV2(e.Root, "gnb", active.Packages["gnb"].BuildID), PackageManifestFilenameV2)
+	if err := os.Remove(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if tx, err := e.ApplyNativeBundle(older, "corrupt", NativeApplyOptionsV2{}); err == nil || !errors.Is(err, os.ErrNotExist) || tx.Phase != "FAILED" {
+		t.Fatalf("corrupt preserve: %+v %v", tx, err)
 	}
 }

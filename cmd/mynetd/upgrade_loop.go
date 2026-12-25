@@ -260,14 +260,14 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 		if v2Root == "" {
 			v2Root = upgrade.InstallRootV2()
 		}
-		v2Comps, v2NativeVer, v2InstallMode := buildV2ComponentStatuses(v2Root, helloCopy)
+		v2Comps, v2ProductVer, v2InstallMode := buildV2ComponentStatuses(v2Root, helloCopy)
 		if len(v2Comps) > 0 {
 			manifestComps = v2Comps
 			manifestLoaded = true
 			manifestAligned = true
 		}
-		if v2NativeVer != "" {
-			installedProdVer = v2NativeVer
+		if v2ProductVer != "" {
+			installedProdVer = v2ProductVer
 		}
 		if v2InstallMode != "" {
 			installMode = v2InstallMode
@@ -364,7 +364,15 @@ func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello) ([]loca
 			Delivery:      "v2",
 		})
 	}
-	return rows, nativeVer, installMode
+	productVer := strings.TrimPrefix(strings.TrimSpace(receipt.EffectiveVersion), "v")
+	if productVer == "" || receipt.Generation != gen.ID {
+		// Older receipts may still point to the original installer generation.
+		productVer = strings.TrimPrefix(strings.TrimSpace(gen.Packages["mynet-agent"].Version), "v")
+	}
+	if productVer == "" {
+		productVer = nativeVer
+	}
+	return rows, productVer, installMode
 }
 
 // CheckNow 立即执行一次只读版本检查（不落盘替换）。

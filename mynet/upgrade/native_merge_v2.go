@@ -12,6 +12,7 @@ import (
 // Windows NSIS .exe) applies bundled signed v2 packages onto an existing host.
 type NativeApplyOptionsV2 struct {
 	AllowDowngrade bool
+	RejectOlder    bool // Fail a preserve-only install unless downgrade was explicitly allowed.
 	Edition        string
 	NativeVersion  string
 	InstallMode    string
@@ -117,23 +118,22 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 	}
 
 	if len(changed) == 0 {
-		if len(preservedNewer) > 0 {
-			// Nothing in the older installer is newer than what is already installed;
-			// verify the existing generation is still valid and refuse silent downgrade.
-			if err = e.validate(old); err != nil {
-				return tx, err
-			}
-			return tx, fmt.Errorf("installer is older than installed packages (%v); downgrade blocked", preservedNewer)
-		}
-		// A new native package revision can carry the identical signed bundle.
 		if err = e.validate(old); err != nil {
 			return tx, err
 		}
 		tx.Next = old.ID
-		if err = e.saveNativeReceipt(old, opts); err != nil {
+		if len(preservedNewer) > 0 {
+			if opts.RejectOlder {
+				return tx, fmt.Errorf("installer is older than installed packages (%v); downgrade blocked", preservedNewer)
+			}
+			// Keep the original installer provenance when nothing was applied.
+			tx.Reason = fmt.Sprintf("preserved newer installed packages %v; no downgrade applied", preservedNewer)
+		} else if err = e.saveNativeReceipt(old, opts); err != nil {
 			return tx, err
 		}
-		err = e.record(&tx, "COMMITTED")
+		if err = e.record(&tx, "COMMITTED"); err == nil {
+			err = e.finalize(tx)
+		}
 		return tx, err
 	}
 
@@ -190,13 +190,14 @@ func (e ExecutorV2) saveNativeReceipt(next GenerationV2, opts NativeApplyOptions
 		owner = "native-installer"
 	}
 	return SaveInstallReceiptV2(e.Root, InstallReceiptV2{
-		Schema:        2,
-		Edition:       edition,
-		InstallMode:   installMode,
-		Owner:         owner,
-		Target:        e.Target,
-		Generation:    next.ID,
-		NativeVersion: opts.NativeVersion,
-		UpdatedAt:     time.Now().UTC(),
+		Schema:           2,
+		Edition:          edition,
+		InstallMode:      installMode,
+		Owner:            owner,
+		Target:           e.Target,
+		Generation:       next.ID,
+		NativeVersion:    opts.NativeVersion,
+		EffectiveVersion: next.Packages["mynet-agent"].Version,
+		UpdatedAt:        time.Now().UTC(),
 	})
 }

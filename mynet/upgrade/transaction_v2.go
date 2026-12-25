@@ -271,6 +271,25 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 }
 func randomID() []byte { b := make([]byte, 12); rand.Read(b); return b }
 func (e ExecutorV2) finalize(tx TransactionV2) error {
+	// Also runs on recovery after a crash between COMMITTED and receipt refresh.
+	// Never invent ownership for installations without a receipt.
+	r, err := LoadInstallReceiptV2(e.Root)
+	if err != nil {
+		return fmt.Errorf("load install receipt: %w", err)
+	}
+	if r.Schema != 0 || r.Generation != "" {
+		active, err := LoadGenerationV2(e.Root)
+		if err != nil {
+			return err
+		}
+		version := active.Packages["mynet-agent"].Version
+		if active.ID == tx.Next && (r.Generation != active.ID || r.EffectiveVersion != version) {
+			r.Generation, r.EffectiveVersion, r.UpdatedAt = active.ID, version, time.Now().UTC()
+			if err := SaveInstallReceiptV2(e.Root, r); err != nil {
+				return fmt.Errorf("refresh committed install receipt: %w", err)
+			}
+		}
+	}
 	if tx.Old == "" || tx.Old == tx.Next {
 		return nil
 	}
