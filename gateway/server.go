@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,8 +29,9 @@ const VerifiedHeader = "X-Node-Verified"
 
 // Conn 是一条已接受的节点 WS 连接的状态。
 type Conn struct {
-	NodeID    string
-	Connected time.Time
+	notifyVersion atomic.Pointer[string]
+	NodeID        string
+	Connected     time.Time
 	// Verified 是否已被后端验证过至少一次（C-4）
 	Verified bool
 	// send 是下行帧队列，由 ws.go 的 writeLoop 排空。
@@ -149,11 +151,12 @@ func (r *Registry) watchNode(ctx context.Context, target *Conn) {
 				// 确认目标连接仍是它（可能已被新连接顶替）
 				r.mu.RLock()
 				cur := r.conns[target.NodeID]
+				verified := target.Verified
 				r.mu.RUnlock()
 				if cur != target {
 					return
 				}
-				if !target.Verified {
+				if !verified {
 					continue // C-5：未置位不推
 				}
 				select {
@@ -249,15 +252,21 @@ func (r *Registry) Count() int {
 // 原实现只查本地 conns，所以节点连 A 时后端通知 B 一律 404 ——
 // 判据里那句「现在必 404」就是这么来的。
 func (r *Registry) Notify(ctx context.Context, nodeID, event string, data map[string]string) error {
-	payload, _ := json.Marshal(map[string]any{"event": event, "data": data})
+	frame := map[string]any{"event": event, "data": data}
+	if event == "notify" {
+		// Only an opaque hint. The signed node heartbeat delivers the actual inbox.
+		frame = map[string]any{"t": "notify", "notify": map[string]string{"latest_cursor": data["version"]}}
+	}
+	payload, _ := json.Marshal(frame)
 
 	r.mu.RLock()
 	c, ok := r.conns[nodeID]
 	ps := r.presence
+	verified := ok && c.Verified
 	r.mu.RUnlock()
 
 	if ok {
-		if !c.Verified {
+		if !verified {
 			return errNotVerified
 		}
 		select {

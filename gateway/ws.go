@@ -83,7 +83,7 @@ func (s *Server) handleNodeConnect(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		s.handleNodeFrame(ctx, conn, nodeID, raw)
+		s.handleNodeFrame(ctx, conn, c, raw)
 	}
 }
 
@@ -96,6 +96,15 @@ func (s *Server) writeLoop(ctx context.Context, conn *websocket.Conn, c *Conn) {
 		case <-ctx.Done():
 			return
 		case payload := <-c.send:
+			var hint struct {
+				T      string `json:"t"`
+				Notify struct {
+					Cursor string `json:"latest_cursor"`
+				} `json:"notify"`
+			}
+			if json.Unmarshal(payload, &hint) == nil && hint.T == "notify" && hint.Notify.Cursor != "" {
+				c.notifyVersion.Store(&hint.Notify.Cursor)
+			}
 			wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := conn.Write(wctx, websocket.MessageText, payload)
 			cancel()
@@ -112,7 +121,8 @@ func (s *Server) writeLoop(ctx context.Context, conn *websocket.Conn, c *Conn) {
 // handleNodeFrame 处理节点上行帧。
 //
 // 两类：ping（保活）与 result（命令执行结果，转发给后端）。
-func (s *Server) handleNodeFrame(ctx context.Context, conn *websocket.Conn, nodeID string, raw []byte) {
+func (s *Server) handleNodeFrame(ctx context.Context, conn *websocket.Conn, c *Conn, raw []byte) {
+	nodeID := c.NodeID
 	var probe struct {
 		T string `json:"t"`
 	}
@@ -123,14 +133,19 @@ func (s *Server) handleNodeFrame(ctx context.Context, conn *websocket.Conn, node
 
 	switch probe.T {
 	case "ping":
-		s.writePong(ctx, conn, nodeID)
+		s.writePong(ctx, conn, c)
 	case "result":
 		s.forwardNodeResult(ctx, nodeID, raw)
 	}
 }
 
-func (s *Server) writePong(ctx context.Context, conn *websocket.Conn, nodeID string) {
-	pong, _ := json.Marshal(map[string]string{"t": "pong", "node_id": nodeID})
+func (s *Server) writePong(ctx context.Context, conn *websocket.Conn, c *Conn) {
+	nodeID := c.NodeID
+	version := ""
+	if v := c.notifyVersion.Load(); v != nil {
+		version = *v
+	}
+	pong, _ := json.Marshal(map[string]any{"t": "pong", "node_id": nodeID, "notify": map[string]string{"latest_cursor": version}})
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	if err := conn.Write(wctx, websocket.MessageText, pong); err != nil {

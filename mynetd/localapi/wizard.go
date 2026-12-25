@@ -165,6 +165,7 @@ func (s *Server) handleExperienceState(w http.ResponseWriter, r *http.Request) {
 	}
 	<-ready
 	data["wizard"] = wizard
+	data["notify"] = s.notifications.snapshot(wizard, data["node"])
 	data["state"], data["primary_action"] = experienceState(wizard, data["node"])
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": data})
 }

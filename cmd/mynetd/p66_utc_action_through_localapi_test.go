@@ -951,13 +951,6 @@ func p66Gate(ctx context.Context, dir, name string, limit time.Duration) bool {
 }
 
 func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEdge string) (*p66PairLaravel, error) {
-	readFD3, writeFD3, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 190*time.Second)
-	cmd := exec.CommandContext(cmdCtx, phpunit, "--filter", "test_agent_pair_jsonl_bridge_keeps_one_database_and_session", "app/Modules/Utc/tests/Feature/P66PairActionBridgeTest.php")
-	cmd.Dir = apiRoot
 	db := ":memory:"
 	if dir := os.Getenv("MYNET_P66_RUNTIME"); dir != "" {
 		st, err := os.Lstat(dir)
@@ -973,6 +966,13 @@ func startP66PairLaravel(ctx context.Context, apiRoot, home, phpunit, loopbackEd
 			return nil, err
 		}
 	}
+	readFD3, writeFD3, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 190*time.Second)
+	cmd := exec.CommandContext(cmdCtx, phpunit, "--filter", "test_agent_pair_jsonl_bridge_keeps_one_database_and_session", "app/Modules/Utc/tests/Feature/P66PairActionBridgeTest.php")
+	cmd.Dir = apiRoot
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home, "APP_ENV=testing", "APP_CONFIG_CACHE=" + filepath.Join(home, "config.php"), "DB_CONNECTION=sqlite", "DB_DATABASE=" + db, "DB_URL=", "UTC_P66_PAIR_BRIDGE=1", "MYNET_P66_LOOPBACK_EDGE=" + loopbackEdge}
 	for _, key := range []string{"MYNET_P66_RUNTIME", "MYNET_P66_EDGE_INVENTORY", "MYNET_P66_CONTROL", "MYNET_P66_CORE_ADMIN_ADDR", "MYNET_P66_CORE_ADMIN_CA",
 		"MYNET_P66_CORE_ADMIN_CERT", "MYNET_P66_CORE_ADMIN_KEY",

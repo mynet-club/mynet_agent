@@ -42,6 +42,7 @@ type Config struct {
 }
 
 type Server struct {
+	notifications         notificationCache
 	xfer                  xferService
 	runtimeReads          runtimeReads
 	desktopLogins         sync.Map // 一次性 state -> *desktopLogin；不落盘

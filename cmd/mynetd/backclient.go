@@ -30,6 +30,7 @@ import (
 //  3. 密钥热重载：连续 2 次非时钟类 401 时重新读取磁盘节点身份（node_priv / back_pub），
 //     同节点换钥仅重试无条件只读请求；跨节点停用客户端并通知宿主。
 type backClient struct {
+	onNotify     func(json.RawMessage)
 	currentScope func() bool // immutable, installed before publication
 	relayBase    string      // 主网关 relay URL（保留字段以兼容既有单测）
 	relayBases   []string    // 形如 http://127.0.0.1:8097/v1/relay
@@ -223,9 +224,12 @@ func (c *backClient) reportHeartbeatWithObserved(ctx context.Context, sendBody, 
 		return "", fmt.Errorf("心跳上报返回 %d: %s", code, truncateBytes(raw, 300))
 	}
 	var resp struct {
-		ObservedIP string `json:"observed_ip"`
+		ObservedIP string          `json:"observed_ip"`
+		Notify     json.RawMessage `json:"notify"`
 	}
-	_ = json.Unmarshal(raw, &resp)
+	if json.Unmarshal(raw, &resp) == nil && c.onNotify != nil && c.inScope() {
+		c.onNotify(resp.Notify)
+	}
 	return strings.TrimSpace(resp.ObservedIP), nil
 }
 

@@ -77,7 +77,7 @@ func WebSocketDialer(ctx context.Context, c *Client) error {
 			// 不属于业务帧，不能喂给 HandleFrame——否则每次 ping 都会刷一条
 			// 「无法识别的帧」的错误日志，把真问题淹掉。
 			lastAlive.Store(time.Now().UnixNano())
-			if isPong(raw) {
+			if c.handleNotificationControl(raw) {
 				continue
 			}
 			reply, err := c.HandleFrame(readCtx, raw)
@@ -121,6 +121,23 @@ func WebSocketDialer(ctx context.Context, c *Client) error {
 			}
 		}
 	}
+}
+
+// A WS cursor only wakes reconciliation. Never install a business payload from WS.
+func (c *Client) handleNotificationControl(raw []byte) bool {
+	var frame struct {
+		T      string `json:"t"`
+		Notify struct {
+			LatestCursor string `json:"latest_cursor"`
+		} `json:"notify"`
+	}
+	if json.Unmarshal(raw, &frame) != nil || (frame.T != "notify" && frame.T != "pong") {
+		return false
+	}
+	if v := frame.Notify.LatestCursor; v != "" && len(v) <= 128 && c.handlers.OnEvent != nil {
+		c.handlers.OnEvent("notify", map[string]string{"version": v})
+	}
+	return true
 }
 
 // isPong 判断是否为网关的 pong 控制帧（gateway/ws.go 的 writePong 发

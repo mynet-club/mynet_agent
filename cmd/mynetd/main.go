@@ -446,6 +446,7 @@ func runAgent(ctx context.Context) {
 			nodeCtx := jobs.Context()
 			current := session.Current
 			hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
+			inbox := newInboxWake()
 			var bundlePullDone <-chan struct{}
 			var (
 				onResult func(context.Context, commands.Result) ([]byte, error)
@@ -464,6 +465,7 @@ func runAgent(ctx context.Context) {
 					return false
 				} else {
 					c.currentScope = current
+					c.onNotify = func(raw json.RawMessage) { api.UpdateNotifications(id.nodeID, raw, current) }
 					form, selected := utils.ActiveNodeInfo()
 					if form == utils.NodeFormOnline && selected != nodeID {
 						return false
@@ -573,11 +575,11 @@ func runAgent(ctx context.Context) {
 			}
 			control := lifecycle.Control{
 				Session: session,
-				Before:  func(context.Context) { dispatcher.flushPendingResults() },
+				Before:  func(context.Context) { inbox.signal(); dispatcher.flushPendingResults() },
 				Refresh: dispatcher.catchUpContext,
 				After:   func(context.Context) { dispatcher.runCommandPull("ws_reconnect") },
 				Changed: func() { dispatcher.Handle("bundle_changed", nil) },
-				Other:   dispatcher.Handle,
+				Other:   inbox.events(dispatcher.Handle),
 			}
 			var err error
 			cli, err = control.Socket(nodeID, gateways, transport.Handlers{
@@ -722,7 +724,7 @@ func runAgent(ctx context.Context) {
 
 				})
 			}
-			session.RunControl(cli, true, nil, hb.beat)
+			session.RunControl(cli, true, inbox.wake, hb.beat)
 			return true
 		}
 		// Never start the next node until all work admitted by the old one has exited.
