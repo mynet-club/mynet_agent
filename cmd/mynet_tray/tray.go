@@ -125,6 +125,7 @@ type App struct {
 	mPanel            *systray.MenuItem
 	mCloudNodes       *systray.MenuItem
 	mDiag             *systray.MenuItem
+	mUIMode           *systray.MenuItem
 	mAuto             *systray.MenuItem
 	mQuit             *systray.MenuItem
 
@@ -158,6 +159,8 @@ type App struct {
 	noticeUntil            time.Time
 	accelInterrupted       bool
 	accelSyncInFlight      atomic.Bool
+	uiModeSyncInFlight     atomic.Bool
+	uiMode                 string
 	cloudLoggedIn          bool
 	accelActiveExitID      string
 	accelCapabilityBlocked string
@@ -178,6 +181,7 @@ type App struct {
 	pushedCopyIP  string
 	pushedPeers   string
 	pushedTraffic string
+	pushedUIMode  string
 
 	// renderFn 渲染出口替身；nil = 生产路径 snapshot + push。
 	// 存在的唯一理由是 systray 的 darwin 腿为无条件 cgo 调用
@@ -202,6 +206,7 @@ type view struct {
 	refreshEnabled bool
 	overlayIP      string // 空 = 隐藏「复制虚拟 IP」
 	autoTitle      string
+	uiMode         string
 	icon           iconKind
 }
 
@@ -286,10 +291,13 @@ func (a *App) onReady() {
 
 	// 初值不写「登录时启动」：此刻还没查过真实状态，未勾选会被读成「已关闭」，
 	// 是个未经验证的结论（D10）。bootSequence 的 syncAutoMenu 会立刻替换。
+	initLayout := menuLayoutForUIMode(uiModeLite)
+	a.mUIMode = systray.AddMenuItem(initLayout.ModeSwitchTitle, initLayout.ModeSwitchTooltip)
 	a.mAuto = systray.AddMenuItem(autoTitleUnknown, "登录后自动拉起托盘")
 	systray.AddSeparator()
 	// 「退出应用」= 断隧道 + 停本机服务（2026-10-28 用户裁定：普通用户退出=退出应用）。
 	a.mQuit = systray.AddMenuItem("退出应用", "断开隧道并退出本机服务（mynetd）")
+	a.applyUIModeMenu(initLayout)
 
 	// 启动序：先 mynetd（本机 API），再按上次意图决定是否起节点
 	go a.bootSequence()
@@ -342,6 +350,7 @@ func (a *App) bootSequence() {
 	a.syncAutoMenu()
 	// 加速菜单初值：仅本机服务在线才探（离线时 HTTP 必失败，还多打一发请求）。
 	if p.Up {
+		a.syncUIMode()
 		a.syncAccelMenu()
 	}
 }
@@ -503,7 +512,7 @@ func ensureDaemon() {
 
 func (a *App) clickLoop() {
 	// 测试可只构造部分菜单项；nil 的 ClickedCh 永不就绪，select 自然跳过。
-	var accelOn, accelDom, refreshCh, cloudNodesCh <-chan struct{}
+	var accelOn, accelDom, refreshCh, cloudNodesCh, uiModeCh <-chan struct{}
 	if a.mAccelOn != nil {
 		accelOn = a.mAccelOn.ClickedCh
 	}
@@ -515,6 +524,9 @@ func (a *App) clickLoop() {
 	}
 	if a.mCloudNodes != nil {
 		cloudNodesCh = a.mCloudNodes.ClickedCh
+	}
+	if a.mUIMode != nil {
+		uiModeCh = a.mUIMode.ClickedCh
 	}
 	for i, slot := range a.mAccelDeviceSlots {
 		if slot == nil {
@@ -542,6 +554,8 @@ func (a *App) clickLoop() {
 			a.openCloudNodes()
 		case <-a.mDiag.ClickedCh:
 			a.openDiag()
+		case <-uiModeCh:
+			go a.toggleUIMode()
 		case <-a.mAuto.ClickedCh:
 			a.toggleAutoStart()
 		case <-accelOn:
@@ -756,6 +770,12 @@ func (a *App) refreshOnce() {
 			a.syncAccelMenu()
 		}()
 	}
+	if p.Up && a.uiModeSyncInFlight.CompareAndSwap(false, true) {
+		go func() {
+			defer a.uiModeSyncInFlight.Store(false)
+			a.syncUIMode()
+		}()
+	}
 }
 
 // render 刷新界面。测试用 renderFn 换掉出口（见 App.renderFn 注释）。
@@ -791,6 +811,7 @@ func (a *App) snapshot() view {
 		refreshEnabled: refreshEnabled,
 		overlayIP:      a.overlayIP,
 		autoTitle:      autoTitle,
+		uiMode:         normalizeTrayUIMode(a.uiMode),
 		icon:           iconKindFor(st),
 	}
 }
@@ -883,6 +904,49 @@ func (a *App) acceptTrafficLine(line string) bool {
 	return true
 }
 
+func (a *App) acceptUIMode(mode string) bool {
+	a.renderMu.Lock()
+	defer a.renderMu.Unlock()
+	if mode == a.pushedUIMode {
+		return false
+	}
+	a.pushedUIMode = mode
+	return true
+}
+
+func (a *App) applyUIModeMenu(layout uiMenuLayout) {
+	if a.mPanel != nil {
+		a.mPanel.SetTitle(layout.PanelTitle)
+		a.mPanel.SetTooltip(layout.PanelTooltip)
+	}
+	if a.mUIMode != nil {
+		a.mUIMode.SetTitle(layout.ModeSwitchTitle)
+		a.mUIMode.SetTooltip(layout.ModeSwitchTooltip)
+	}
+	setMenuVisible(a.mRefreshRoutes, layout.ShowRefreshRoutes)
+	setMenuVisible(a.mCloudNodes, layout.ShowCloudNodes)
+	setMenuVisible(a.mDiag, layout.ShowDiag)
+	setMenuVisible(a.mAccelDNS, layout.ShowAccelAdvanced)
+	setMenuVisible(a.mAccelDom, layout.ShowAccelAdvanced)
+	if !layout.ShowPeers && a.mPeers != nil {
+		a.mPeers.Hide()
+	}
+	if !layout.ShowTraffic && a.mTraffic != nil {
+		a.mTraffic.Hide()
+	}
+}
+
+func setMenuVisible(item *systray.MenuItem, visible bool) {
+	if item == nil {
+		return
+	}
+	if visible {
+		item.Show()
+	} else {
+		item.Hide()
+	}
+}
+
 // push 把快照推给 systray。**mu 锁外**执行：darwin 腿是无条件 cgo，会派发到
 // 主线程，压在状态锁里等于让所有状态读写等一次 UI 往返。
 func (a *App) push(v view) {
@@ -896,8 +960,18 @@ func (a *App) push(v view) {
 	a.mAuto.SetTitle(v.autoTitle)
 	systray.SetTooltip(v.tooltip)
 
+	layout := menuLayoutForUIMode(v.uiMode)
+	if a.acceptUIMode(layout.Mode) {
+		a.applyUIModeMenu(layout)
+		// 模式切换时重置 peers/traffic 缓存，确保切回专家模式能立刻展示。
+		a.renderMu.Lock()
+		a.pushedPeers = ""
+		a.pushedTraffic = ""
+		a.renderMu.Unlock()
+	}
+
 	if a.mPeers != nil && a.acceptPeersLine(v.peersLine) {
-		if v.peersLine == "" {
+		if !layout.ShowPeers || v.peersLine == "" {
 			a.mPeers.Hide()
 		} else {
 			a.mPeers.SetTitle(v.peersLine)
@@ -905,7 +979,7 @@ func (a *App) push(v view) {
 		}
 	}
 	if a.mTraffic != nil && a.acceptTrafficLine(v.trafficLine) {
-		if v.trafficLine == "" {
+		if !layout.ShowTraffic || v.trafficLine == "" {
 			a.mTraffic.Hide()
 		} else {
 			a.mTraffic.SetTitle(v.trafficLine)
@@ -998,7 +1072,7 @@ func (a *App) statusTextLocked() (title, tooltip string) {
 	return title, tooltip
 }
 
-func (a *App) openPanel()      { a.openURL(PanelURL(a.base)) }
+func (a *App) openPanel()      { a.openURL(PanelURLForMode(a.base, a.currentUIMode())) }
 func (a *App) openCloudNodes() { a.openURL(CloudNodesURL(a.base)) }
 
 // onUserRefreshRoutes 托盘快捷刷新路由，成败均经 notice 上屏。

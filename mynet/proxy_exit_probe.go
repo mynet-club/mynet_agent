@@ -402,3 +402,95 @@ func FormatExitProbeStatus(res ExitProbeResult, ok bool) string {
 		" age_ms=" + strconv.FormatInt(age, 10) +
 		" fails=" + strconv.Itoa(res.ConsecutiveFails)
 }
+
+// MultiExitProbeEntry 多出口单节点健康与权重视图（对齐 gnb_proxy.c 的 order 升序降层 + 同层 weight 加权语义）。
+type MultiExitProbeEntry struct {
+	ExitProbeResult
+	Weight               int     `json:"weight"`
+	Order                int     `json:"order"`
+	Enabled              bool    `json:"enabled"`
+	ActiveTier           bool    `json:"active_tier"`
+	EffectiveWeightShare float64 `json:"effective_weight_share"`
+}
+
+// MultiExitProbeSummary 多出口探测聚合视图，用于 GW/专家态诊断与稳定性验证。
+type MultiExitProbeSummary struct {
+	At              time.Time             `json:"at"`
+	ActiveOrder     int                   `json:"active_order"`
+	HasActiveExit   bool                  `json:"has_active_exit"`
+	TotalConfigured int                   `json:"total_configured"`
+	TotalReachable  int                   `json:"total_reachable"`
+	Entries         []MultiExitProbeEntry `json:"entries"`
+}
+
+// ProbeMultiExits 探测所有已配置出口，并按 gnb_proxy.c 同口径计算当前生效层级与有效权重占比。
+func ProbeMultiExits(exits []domain.ProxyExit, now time.Time) MultiExitProbeSummary {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	summary := MultiExitProbeSummary{
+		At:              now.UTC(),
+		ActiveOrder:     -1,
+		TotalConfigured: len(exits),
+		Entries:         make([]MultiExitProbeEntry, 0, len(exits)),
+	}
+	for _, e := range exits {
+		w := e.Weight
+		if w <= 0 {
+			w = 10
+		}
+		if w > 10000 {
+			w = 10000
+		}
+		order := e.Order
+		if order < 0 {
+			order = 0
+		}
+		entry := MultiExitProbeEntry{
+			Weight:  w,
+			Order:   order,
+			Enabled: e.Enabled,
+		}
+		if e.Enabled {
+			entry.ExitProbeResult = probeExitOnce(strings.TrimSpace(e.NodeID), strings.TrimSpace(e.Via), now)
+			if entry.Reachable {
+				summary.TotalReachable++
+				if !summary.HasActiveExit || order < summary.ActiveOrder {
+					summary.HasActiveExit = true
+					summary.ActiveOrder = order
+				}
+			}
+		} else {
+			entry.ExitProbeResult = ExitProbeResult{
+				NodeID: strings.TrimSpace(e.NodeID),
+				Target: strings.TrimSpace(e.Via),
+				Driver: "none",
+				Method: "none",
+				AgeMs:  -1,
+				Error:  "disabled",
+				At:     now.UTC(),
+			}
+		}
+		summary.Entries = append(summary.Entries, entry)
+	}
+	if !summary.HasActiveExit {
+		return summary
+	}
+	totalActiveWeight := 0
+	for i := range summary.Entries {
+		e := &summary.Entries[i]
+		if e.Enabled && e.Reachable && e.Order == summary.ActiveOrder {
+			e.ActiveTier = true
+			totalActiveWeight += e.Weight
+		}
+	}
+	if totalActiveWeight > 0 {
+		for i := range summary.Entries {
+			e := &summary.Entries[i]
+			if e.ActiveTier {
+				e.EffectiveWeightShare = float64(e.Weight) / float64(totalActiveWeight)
+			}
+		}
+	}
+	return summary
+}

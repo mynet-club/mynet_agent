@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -663,28 +664,26 @@ func forwardDNSQuery(upstream string, query []byte, timeout time.Duration) ([]by
 		}
 		addr = ip
 	}
-	return exchangeUDP(net.JoinHostPort(addr, port), query, deadline)
+	target := net.JoinHostPort(addr, port)
+	ans, err := exchangeUDP(target, query, deadline)
+	if err != nil {
+		return nil, err
+	}
+	// TC（截断位）置位时自动回退 DNS-over-TCP，保障大应答不丢失。
+	if len(ans) >= 12 && ans[2]&0x02 != 0 && time.Until(deadline) > 50*time.Millisecond {
+		if tcpAns, terr := exchangeTCP(target, query, deadline); terr == nil {
+			return tcpAns, nil
+		}
+	}
+	return ans, nil
 }
 
-// forwardDoHQuery 通过 RFC 8484 POST 发送 DNS wire 报文，使用 bootstrap 解析 DoH 主机名以防环路。
+// forwardDoHQuery 通过 RFC 8484 POST 发送 DNS wire 报文，复用持久 HTTP/2 连接池。
 func forwardDoHQuery(endpoint string, query []byte, timeout time.Duration) ([]byte, error) {
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			h, p, err := net.SplitHostPort(addr)
-			if err == nil && net.ParseIP(h) == nil {
-				if ip := bootstrapResolveA(h, timeout); ip != "" {
-					addr = net.JoinHostPort(ip, p)
-				} else {
-					return nil, fmt.Errorf("bootstrap failed for %s", h)
-				}
-			}
-			d := &net.Dialer{Timeout: timeout}
-			return d.DialContext(ctx, network, addr)
-		},
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: timeout, Transport: transport}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(query))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	client := &http.Client{Timeout: timeout, Transport: defaultDNSTransportPool.getTransport()}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(query))
 	if err != nil {
 		return nil, err
 	}
@@ -817,21 +816,47 @@ const (
 	dnsCacheDefaultTTL = 30 * time.Second
 	dnsCacheMaxTTL     = 300 * time.Second
 	dnsCacheMaxEntries = 4096
+	// dnsCacheStaleGrace 过期后宽限窗口（RFC 8767 Serve-Stale）：上游全失败时返回陈旧记录并给短 TTL。
+	dnsCacheStaleGrace = 5 * time.Minute
+	dnsStaleReplyTTL   = 5
 )
 
 type dnsCacheEntry struct {
-	resp    []byte
-	expires time.Time
-	stored  time.Time
+	resp      []byte
+	expires   time.Time
+	stored    time.Time
+	ttl       time.Duration
+	lastUsed  time.Time
+	staleTill time.Time
 }
 
 type dnsRespCache struct {
-	mu      sync.Mutex
-	entries map[string]dnsCacheEntry
+	mu         sync.Mutex
+	entries    map[string]dnsCacheEntry
+	hits       atomic.Uint64
+	misses     atomic.Uint64
+	staleHits  atomic.Uint64
+	prefetches atomic.Uint64
 }
 
 func newDNSRespCache() *dnsRespCache {
 	return &dnsRespCache{entries: map[string]dnsCacheEntry{}}
+}
+
+func (c *dnsRespCache) stats() dnsCacheStats {
+	if c == nil {
+		return dnsCacheStats{}
+	}
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return dnsCacheStats{
+		Entries:    n,
+		Hits:       c.hits.Load(),
+		Misses:     c.misses.Load(),
+		StaleHits:  c.staleHits.Load(),
+		Prefetches: c.prefetches.Load(),
+	}
 }
 
 // key 查询缓存键（qname 归一化 + qtype）。
@@ -846,27 +871,53 @@ func (c *dnsRespCache) get(key string, queryID uint16) []byte {
 }
 
 func (c *dnsRespCache) getWithExpiry(key string, queryID uint16) ([]byte, time.Time) {
+	resp, exp, _, _ := c.getState(key, queryID)
+	return resp, exp
+}
+
+// getState 返回新鲜命中；若已过期但在宽限期内返回 stale（供 Serve-Stale 兜底），同时标出临期热点以触发异步预取。
+func (c *dnsRespCache) getState(key string, queryID uint16) (fresh []byte, expires time.Time, stale []byte, nearExpiry bool) {
 	if c == nil {
-		return nil, time.Time{}
+		return nil, time.Time{}, nil, false
 	}
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || time.Now().After(e.expires) {
-		if ok {
-			delete(c.entries, key)
+	if !ok {
+		c.misses.Add(1)
+		return nil, time.Time{}, nil, false
+	}
+	if !now.After(e.expires) {
+		e.lastUsed = now
+		c.entries[key] = e
+		c.hits.Add(1)
+		out := append([]byte{}, e.resp...)
+		if len(out) >= 2 {
+			binary.BigEndian.PutUint16(out[0:2], queryID)
+			ageDNSResponse(out, uint32(now.Sub(e.stored)/time.Second))
 		}
-		return nil, time.Time{}
+		rem := e.expires.Sub(now)
+		if e.ttl >= 15*time.Second && rem > 0 && rem*5 <= e.ttl {
+			nearExpiry = true
+		}
+		return out, e.expires, nil, nearExpiry
 	}
-	out := append([]byte{}, e.resp...)
-	if len(out) >= 2 {
-		binary.BigEndian.PutUint16(out[0:2], queryID)
-		ageDNSResponse(out, uint32(time.Since(e.stored)/time.Second))
+	if !e.staleTill.IsZero() && !now.After(e.staleTill) {
+		c.misses.Add(1)
+		out := append([]byte{}, e.resp...)
+		if len(out) >= 2 {
+			binary.BigEndian.PutUint16(out[0:2], queryID)
+			limitDNSResponseTTL(out, dnsStaleReplyTTL)
+		}
+		return nil, time.Time{}, out, false
 	}
-	return out, e.expires
+	delete(c.entries, key)
+	c.misses.Add(1)
+	return nil, time.Time{}, nil, false
 }
 
-// put 写入应答；ttl<=0 用默认。超容量时清掉已过期项，仍满则丢弃新增。
+// put 写入应答；ttl<=0 用默认。超容量时先清彻底过期项，再按最久未用淘汰。
 func (c *dnsRespCache) put(key string, resp []byte, ttl time.Duration) {
 	if c == nil || len(resp) < 12 {
 		return
@@ -877,23 +928,36 @@ func (c *dnsRespCache) put(key string, resp []byte, ttl time.Duration) {
 	if ttl > dnsCacheMaxTTL {
 		ttl = dnsCacheMaxTTL
 	}
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= dnsCacheMaxEntries {
-		now := time.Now()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= dnsCacheMaxEntries {
 		for k, e := range c.entries {
-			if now.After(e.expires) {
+			if now.After(e.staleTill) {
 				delete(c.entries, k)
 			}
 		}
 		if len(c.entries) >= dnsCacheMaxEntries {
-			return
+			var oldestKey string
+			var oldestTime time.Time
+			for k, e := range c.entries {
+				if oldestKey == "" || e.lastUsed.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = e.lastUsed
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
 		}
 	}
 	c.entries[key] = dnsCacheEntry{
-		resp:    append([]byte{}, resp...),
-		expires: time.Now().Add(ttl),
-		stored:  time.Now(),
+		resp:      append([]byte{}, resp...),
+		expires:   now.Add(ttl),
+		stored:    now,
+		ttl:       ttl,
+		lastUsed:  now,
+		staleTill: now.Add(ttl + dnsCacheStaleGrace),
 	}
 }
 
@@ -989,6 +1053,8 @@ type dnsHookServer struct {
 	baselineSteady    time.Duration
 	baselineRetryBase time.Duration
 	baselineRetryCap  time.Duration
+	// 多路竞速延迟（零值 = dnsDefaultHedgeDelay）；测试可注入。
+	hedgeDelay time.Duration
 }
 
 func (s *dnsHookServer) refresh(fresh *dnsHookRules, now time.Time) error {
@@ -1021,6 +1087,7 @@ func (s *dnsHookServer) refresh(fresh *dnsHookRules, now time.Time) error {
 	if changed || tun != s.bound || idx != s.boundIndex {
 		s.boundIndex = idx
 		s.pool.reset()
+		defaultDNSTransportPool.Reset()
 		hookLogf("binding tun=%s peers=%v", tun, fresh.peers)
 		s.bound = tun
 	}
@@ -1109,7 +1176,7 @@ func serveDNSHook(server *dnsHookServer, listen string, done <-chan struct{}) er
 		}()
 	}
 	workers.Add(1)
-	go func() { defer workers.Done(); warmUpstreamIPs(rules.foreign, rules.domestic) }()
+	go func() { defer workers.Done(); warmDNSHookUpstreams(ctx, rules.foreign, rules.domestic) }()
 	// 云端清单：失败降级（沿用缓存清单）+ 退避重试，成功后立即热更新规则。
 	workers.Add(1)
 	go func() {
@@ -1224,10 +1291,21 @@ func (s *dnsHookServer) answer(query []byte) []byte {
 }
 
 func (s *dnsHookServer) resolve(qname, key string, query []byte) []byte {
-	answer, expires := s.cache.getWithExpiry(key, binary.BigEndian.Uint16(query[:2]))
+	answer, expires, stale, nearExpiry := s.cache.getState(key, binary.BigEndian.Uint16(query[:2]))
 	cached := answer != nil
+	servedStale := false
 	if answer == nil {
 		answer = s.lookup(qname, query)
+		if answer == nil && stale != nil {
+			// Serve-Stale（RFC 8767）：上游全失败时降级返回宽限期内的陈旧缓存（短 TTL）。
+			answer = stale
+			expires = time.Now().Add(dnsStaleReplyTTL * time.Second)
+			cached = true
+			servedStale = true
+			if s.cache != nil {
+				s.cache.staleHits.Add(1)
+			}
+		}
 	}
 	if answer == nil {
 		return dnsFailure(query)
@@ -1239,10 +1317,8 @@ func (s *dnsHookServer) resolve(qname, key string, query []byte) []byte {
 	// 路由钉扎本身脱离短 DNS TTL，改用长期租约（pcPinLeaseTTL）。
 	ttl := limitDNSResponseTTL(answer, uint32(dnsCacheMaxTTL/time.Second))
 	ips := extractDNSAnswerAIDs(answer)
-	if !s.rules.shouldPin(qname) {
-		return answer
-	}
-	if s.rules.shouldPin(qname) {
+	shouldPin := s.rules.shouldPin(qname)
+	if shouldPin {
 		if len(ips) > 0 {
 			tun := s.tun()
 			if tun == "" {
@@ -1267,10 +1343,32 @@ func (s *dnsHookServer) resolve(qname, key string, query []byte) []byte {
 			ttl = limitDNSResponseTTL(answer, uint32(remaining))
 		}
 	}
-	if !cached && ttl > 0 && answer[3]&15 == 0 && answer[2]&2 == 0 {
+	// 无论代理域名还是直连域名，有效非截断应答一律写入缓存（修复此前直连域名跳过缓存的缺陷）。
+	if !cached && !servedStale && ttl > 0 && answer[3]&15 == 0 && answer[2]&2 == 0 {
 		s.cache.put(key, answer, ttl)
 	}
+	if nearExpiry && !servedStale && s.cache != nil {
+		s.triggerPrefetch(qname, key, query)
+	}
 	return answer
+}
+
+// triggerPrefetch 临期热点域名后台异步预取，不阻塞当前查询响应。
+func (s *dnsHookServer) triggerPrefetch(qname, key string, query []byte) {
+	qCopy := append([]byte(nil), query...)
+	s.cache.prefetches.Add(1)
+	go func() {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+		ans := s.lookup(qname, qCopy)
+		if ans == nil || s.rules.block.blockedAlias(ans) {
+			return
+		}
+		ttl := limitDNSResponseTTL(ans, uint32(dnsCacheMaxTTL/time.Second))
+		if ttl > 0 && ans[3]&15 == 0 && ans[2]&2 == 0 {
+			s.cache.put(key, ans, ttl)
+		}
+	}()
 }
 
 func dnsFailure(query []byte) []byte {
@@ -1816,7 +1914,7 @@ func dnsHookStatus(asJSON bool) int {
 		if json.Unmarshal(raw, &h) != nil || h.PID != pid || !alive || routesOnly {
 			h = hookHealth{}
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"pid": pid, "alive": alive, "active": active, "state": state, "routes_only": routesOnly, "tun": liveHookTunDevice(), "bound_tun": h.Tun, "upstreams": h.Upstreams, "updated_unix": h.Updated, "last_error": pins.LastError}); err != nil {
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"pid": pid, "alive": alive, "active": active, "state": state, "routes_only": routesOnly, "tun": liveHookTunDevice(), "bound_tun": h.Tun, "upstreams": h.Upstreams, "cache": h.Cache, "hedged_wins": h.HedgedWins, "updated_unix": h.Updated, "last_error": pins.LastError}); err != nil {
 			return 1
 		}
 		return 0

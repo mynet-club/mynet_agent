@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/driver"
+	"github.com/mynet-club/mynet_agent/shared/domain"
 )
 
 func setupExitProbeHome(t *testing.T) {
@@ -227,5 +228,41 @@ func TestFormatExitProbeStatusGnb(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Fatalf("状态行缺 %q: %s", want, line)
 		}
+	}
+}
+
+func TestProbeMultiExitsActiveTierAndWeightShare(t *testing.T) {
+	setupExitProbeHome(t)
+	now := time.Unix(1700000100, 0)
+	gnbExitPeerLinks = func(string) map[int64]driver.PeerLink {
+		return map[int64]driver.PeerLink{
+			1001: {NodeID: 1001, Overlay: "10.0.0.1", Link: "direct", LatencyMs: 5.0, LastPing: now.Add(-5 * time.Second)},
+			1002: {NodeID: 1002, Overlay: "10.0.0.2", Link: "direct", LatencyMs: 8.0, LastPing: now.Add(-4 * time.Second)},
+			1003: {NodeID: 1003, Overlay: "10.0.0.3", Link: "offline", LatencyMs: 0, LastPing: now.Add(-120 * time.Second)},
+			1004: {NodeID: 1004, Overlay: "10.0.0.4", Link: "relay", LatencyMs: 25.0, LastPing: now.Add(-3 * time.Second)},
+		}
+	}
+	exits := []domain.ProxyExit{
+		{NodeID: "1001", Via: "10.0.0.1", Weight: 70, Order: 1, Enabled: true},
+		{NodeID: "1002", Via: "10.0.0.2", Weight: 30, Order: 1, Enabled: true},
+		{NodeID: "1003", Via: "10.0.0.3", Weight: 50, Order: 0, Enabled: true}, // 离线，order=0 不生效
+		{NodeID: "1004", Via: "10.0.0.4", Weight: 10, Order: 2, Enabled: true}, // 备用层
+		{NodeID: "1005", Via: "10.0.0.5", Weight: 10, Order: 0, Enabled: false},
+	}
+	sum := ProbeMultiExits(exits, now)
+	if !sum.HasActiveExit || sum.ActiveOrder != 1 {
+		t.Fatalf("expected active order=1, got has=%v order=%d", sum.HasActiveExit, sum.ActiveOrder)
+	}
+	if sum.TotalReachable != 3 || sum.TotalConfigured != 5 {
+		t.Fatalf("counts mismatch: %+v", sum)
+	}
+	if !sum.Entries[0].ActiveTier || sum.Entries[0].EffectiveWeightShare < 0.699 || sum.Entries[0].EffectiveWeightShare > 0.701 {
+		t.Fatalf("entry 0 share mismatch: %+v", sum.Entries[0])
+	}
+	if !sum.Entries[1].ActiveTier || sum.Entries[1].EffectiveWeightShare < 0.299 || sum.Entries[1].EffectiveWeightShare > 0.301 {
+		t.Fatalf("entry 1 share mismatch: %+v", sum.Entries[1])
+	}
+	if sum.Entries[2].ActiveTier || sum.Entries[3].ActiveTier || sum.Entries[4].ActiveTier {
+		t.Fatalf("unexpected active tier flags: %+v", sum.Entries)
 	}
 }

@@ -191,6 +191,7 @@ func (s *Server) routes() {
 	s.registerShareRoutes()              // M3：本机共享文件夹配置/启停/挂载
 	s.registerRemoteDesktopRoutes()      // M4：本机远程桌面状态/临时放行/原生拉起
 	s.registerUpgradeRoutes()            // M2：全组件静默安全升级状态/巡检/策略配置
+	s.registerUIModeRoutes()             // 托盘 ↔ GUI 模式同步（极速模式 vs 专家模式）
 	// 退出不占 configMutation：用户要关应用时必须能出去，不能被在途配置操作 409。
 	s.mux.HandleFunc("/api/v1/daemon/quit", s.handleDaemonQuit)
 	if hasWebUI {
