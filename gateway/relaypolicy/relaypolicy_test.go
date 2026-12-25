@@ -102,3 +102,23 @@ func TestExtremePairingAndPeerSessionPaths(t *testing.T) {
 		t.Fatal("pairing admin path must stay denied")
 	}
 }
+
+func TestAccelerationDevicesPaths(t *testing.T) {
+	if !IsAllowed("/api/v1/acceleration/devices") {
+		t.Fatal("/api/v1/acceleration/devices should be allowed")
+	}
+	if !IsAllowed("/api/v1/acceleration/devices?consumer_node_id=1001&include_offline=1") {
+		t.Fatal("/api/v1/acceleration/devices with query should be allowed")
+	}
+	for _, denied := range []string{
+		"/api/v1/acceleration",
+		"/api/v1/acceleration/install",
+		"/api/v1/acceleration/apply",
+		"/api/v1/acceleration/device",
+		"/api/v1/acceleration/admin/debug",
+	} {
+		if IsAllowed(denied) {
+			t.Fatalf("%s must stay denied", denied)
+		}
+	}
+}

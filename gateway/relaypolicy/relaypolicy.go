@@ -50,6 +50,8 @@ var AllowedPathPrefixes = []string{
 	// 极致版：好友一次性配对码（/api/v1/pairing/*）与跨设备会话信令（/api/v1/peer-sessions/*）
 	"/api/v1/pairing",
 	"/api/v1/peer-sessions",
+	// AI 加速：仅放行权威可选加速设备只读接口，禁止放行 /install /apply /device 等写接口
+	"/api/v1/acceleration/devices",
 	// C 端 AI 流式通道（Node SSE 引擎，/ai-stream/chat 等；/admin 仍被 deniedFragments 拦截）
 	"/ai-stream/",
 }

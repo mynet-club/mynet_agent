@@ -150,8 +150,8 @@ func TestMCPActionRegistryProjectionAndActionsList(t *testing.T) {
 }
 
 func TestMCPActionResolutionLegacyAndCanonicalPaths(t *testing.T) {
-	t.Setenv("MYNET_HOME", t.TempDir())
 	s := NewServer(Config{})
+	wireAllowedCloudAccel(t, s)
 
 	var capturedArgv []string
 	s.Ops = func(argv []string) (any, error) {

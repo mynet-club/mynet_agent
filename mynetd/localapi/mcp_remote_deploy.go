@@ -266,16 +266,16 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 	defs := []mcpToolDef{
 		{
 			Name:        "get_gateway_proxy",
-			Description: "读取本机旁路网关代理分流策略（role / region / policy / exits / dirty 状态，只读）。",
+			Description: "读取本机旁路网关 AI 加速策略（role / region / policy / exits / dirty 状态，只读）。",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			Name:        "set_gateway_proxy",
-			Description: "配置并应用本机旁路网关代理分流策略（双控写意图 → 自动回写云端 → 自动执行 mynet proxy apply）。破坏性操作：需传 confirm=true。",
+			Description: "配置并应用本机旁路网关 AI 加速策略（双控写意图 → 自动回写云端 → 自动执行 mynet proxy apply）。破坏性操作：需传 confirm=true。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"enabled": map[string]any{"type": "boolean", "description": "是否启用旁路网关透明代理分流"},
+					"enabled": map[string]any{"type": "boolean", "description": "是否启用旁路网关透明 AI 加速"},
 					"role": map[string]any{
 						"type":        "string",
 						"enum":        []string{"client", "server", "both"},
@@ -294,7 +294,7 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 					"exit_node_ids": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "出口节点 ID 列表（纯数字，如 [\"4997342800601732\"]）",
+						"description": "加速设备 ID 列表（纯数字，如 [\"4997342800601732\"]）",
 					},
 					"confirm": map[string]any{"type": "boolean", "description": "二次确认开关，必须为 true 才会写入并生效"},
 				},
@@ -343,7 +343,7 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 					},
 					"exit_node_id": map[string]any{
 						"type":        "string",
-						"description": "可选：开启旁路网关透明分流时使用的出口节点 ID（纯数字）",
+						"description": "可选：开启旁路网关透明 AI 加速时使用的加速设备 ID（纯数字）",
 					},
 					"region": map[string]any{
 						"type":        "string",

@@ -20,8 +20,8 @@ const (
 	mcpMutatePerMin          = 20
 	mcpServerInstructions    = "MyNet 本机服务严格遵循以下安全与合规红线：" +
 		"1) 严禁读取、索取、输出或外传任何节点私钥、PEM 密钥、密码或 Token；" +
-		"2) 严禁讨论或辅助任何翻墙、梯子、GFW、科学上网或绕过网络监管的内容，本产品仅提供合规私有加密组网与面向学习及 AI 研发场景的域名加速；" +
-		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 域名加速与网络排障，拒绝无关话题与越权操作；" +
+		"2) 严禁讨论或辅助任何翻墙、梯子、GFW、科学上网或绕过网络监管的内容，本产品仅提供合规私有加密组网与面向学习及 AI 研发场景的 AI 加速；" +
+		"3) 仅用于 MyNet 设备管理、共享目录、学习/AI 加速与网络排障，拒绝无关话题与越权操作；" +
 		"4) 向用户回复时一律使用工具的短中文名（title），不要暴露底层英文函数名；" +
 		"5) 远程安装、设置网关或破坏性变更前必须先收集完整信息并完成只读机器检查，由用户确认后再执行，严禁拷贝本机 credential.json。"
 )
@@ -85,8 +85,8 @@ type mcpToolDef struct {
 // mcpToolShortTitles 为全部工具定义统一短中文名（对外展示与描述组织均使用短中文名，不向用户暴露英文函数名）。
 var mcpToolShortTitles = map[string]string{
 	"get_local_status":                "查看本机状态",
-	"get_local_acceleration_status":   "查看域名加速状态",
-	"set_local_acceleration":          "开关本机域名加速",
+	"get_local_acceleration_status":   "查看 AI 加速状态",
+	"set_local_acceleration":          "开关本机 AI 加速",
 	"get_local_utc_relay_status":      "查看个人加密中转状态",
 	"set_local_utc_relay":             "启停个人加密中转",
 	"get_local_remote_monitor_policy": "查看远程指令策略",

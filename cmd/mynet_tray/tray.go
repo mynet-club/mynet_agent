@@ -112,18 +112,21 @@ type App struct {
 	mToggle        *systray.MenuItem
 	mRefreshRoutes *systray.MenuItem
 	mCopyIP        *systray.MenuItem
-	// 加速子菜单：开启加速（dns-hook）/ DNS 状态 / 管理域名（→ 面板）。
-	// 域名白名单在 WebUI 管理（支持 `*.example.com` 通配）；托盘只负责开关与入口。
-	mAccel      *systray.MenuItem
-	mAccelOn    *systray.MenuItem
-	mAccelDNS   *systray.MenuItem
-	mAccelDom   *systray.MenuItem
-	mAccelNode  *systray.MenuItem
-	mPanel      *systray.MenuItem
-	mCloudNodes *systray.MenuItem
-	mDiag       *systray.MenuItem
-	mAuto       *systray.MenuItem
-	mQuit       *systray.MenuItem
+	// 加速子菜单：开启加速（dns-hook）/ 快速切换加速设备 / DNS 状态 / 管理域名（→ 面板）。
+	// 域名白名单在 WebUI 管理（支持 `*.example.com` 通配）；托盘只负责开关、快速切换权威加速设备与入口。
+	mAccel            *systray.MenuItem
+	mAccelOn          *systray.MenuItem
+	mAccelSwitch      *systray.MenuItem
+	mAccelSwitchEmpty *systray.MenuItem
+	mAccelDeviceSlots []*systray.MenuItem
+	mAccelDNS         *systray.MenuItem
+	mAccelDom         *systray.MenuItem
+	mAccelNode        *systray.MenuItem
+	mPanel            *systray.MenuItem
+	mCloudNodes       *systray.MenuItem
+	mDiag             *systray.MenuItem
+	mAuto             *systray.MenuItem
+	mQuit             *systray.MenuItem
 
 	autoStart   AutoStarter
 	startDaemon func()
@@ -151,10 +154,14 @@ type App struct {
 	// **不直接 SetTooltip**：tooltip 每 2s 被探针重画，直接写会立刻被冲掉，
 	// 用户点了却什么都看不到（P3:114「点击失败可见」）。存进状态、由渲染路径
 	// 带上、到点自动消失，才留得住。
-	noticeText        string
-	noticeUntil       time.Time
-	accelInterrupted  bool
-	accelSyncInFlight atomic.Bool
+	noticeText             string
+	noticeUntil            time.Time
+	accelInterrupted       bool
+	accelSyncInFlight      atomic.Bool
+	cloudLoggedIn          bool
+	accelActiveExitID      string
+	accelCapabilityBlocked string
+	accelDevices           []trayAccelDevice
 	// autoTitle 「登录时启动」菜单项的真实文案，由 syncAutoMenu 解析后写入。
 	// 存起来而不是渲染时现查：AutoStarter 会 shell out（launchctl / 注册表），
 	// 不能压在 mu 里。
@@ -258,15 +265,24 @@ func (a *App) onReady() {
 	// 不是新造的页面；见 DiagURL 的注释。
 	a.mDiag = systray.AddMenuItem("查看诊断", "打开面板的「诊断与日志」页")
 
-	// 加速：dns-hook 开关 + DNS 状态 + 管理域名入口。
+	// 加速：dns-hook 开关 + 快速切换加速设备 + DNS 状态 + 管理域名入口。
 	// 域名编辑在 WebUI（支持 *.example.com）；托盘不收集域名文本（systray 无输入框）。
-	a.mAccel = systray.AddMenuItem("加速", "代理加速：本地 DNS 接管 + 域名白名单加速")
+	a.mAccel = systray.AddMenuItem("AI 加速", "AI 加速：本地 DNS 接管 + 域名白名单加速")
 	a.mAccelOn = a.mAccel.AddSubMenuItem("开启加速", "启动 dns-hook：接管本机 DNS，白名单域名解析后走隧道加速")
-	a.mAccelNode = a.mAccel.AddSubMenuItem("加速节点：—", "出口节点探测（15s，驱动探活）")
+	a.mAccelSwitch = a.mAccel.AddSubMenuItem("切换加速设备", "从云端权威可用加速设备列表快速切换")
+	a.mAccelSwitchEmpty = a.mAccelSwitch.AddSubMenuItem("请先登录云端账号", "登录后可查看并切换可用加速设备")
+	a.mAccelSwitchEmpty.Disable()
+	a.mAccelDeviceSlots = make([]*systray.MenuItem, maxTrayAccelDevices)
+	for i := 0; i < maxTrayAccelDevices; i++ {
+		slot := a.mAccelSwitch.AddSubMenuItem("", "切换首选加速设备")
+		slot.Hide()
+		a.mAccelDeviceSlots[i] = slot
+	}
+	a.mAccelNode = a.mAccel.AddSubMenuItem("加速设备：—", "加速设备探测（15s，驱动探活）")
 	a.mAccelNode.Disable()
 	a.mAccelDNS = a.mAccel.AddSubMenuItem("DNS：—", "当前 DNS 加速状态")
 	a.mAccelDNS.Disable()
-	a.mAccelDom = a.mAccel.AddSubMenuItem("管理域名", "打开面板「代理分流」编辑域名白名单（支持 *.example.com）")
+	a.mAccelDom = a.mAccel.AddSubMenuItem("管理域名", "打开面板「AI 加速」编辑域名白名单（支持 *.example.com）")
 
 	// 初值不写「登录时启动」：此刻还没查过真实状态，未勾选会被读成「已关闭」，
 	// 是个未经验证的结论（D10）。bootSequence 的 syncAutoMenu 会立刻替换。
@@ -499,6 +515,18 @@ func (a *App) clickLoop() {
 	}
 	if a.mCloudNodes != nil {
 		cloudNodesCh = a.mCloudNodes.ClickedCh
+	}
+	for i, slot := range a.mAccelDeviceSlots {
+		if slot == nil {
+			continue
+		}
+		idx := i
+		ch := slot.ClickedCh
+		go func() {
+			for range ch {
+				a.selectAccelDevice(idx)
+			}
+		}()
 	}
 	for {
 		select {
@@ -1194,16 +1222,18 @@ func ProxyURL(base string) string {
 
 // toggleAccel 通过桌面加速 API 开启/关闭 DNS hook；托盘不再直接拼命令，
 // 状态、配置和 WebUI 共用同一个窄接口。
+// 未登录云端账号时，严格禁止开启 AI 加速（fail-closed）；已开启时允许关闭。
 func (a *App) toggleAccel() {
-	_, body, err := a.getJSON("/api/v1/acceleration/status")
-	if err != nil {
+	code, body, err := a.getJSON("/api/v1/acceleration/status")
+	if err != nil || code != http.StatusOK {
 		a.notice("加速状态不可用")
 		return
 	}
 	var env struct {
 		Success bool `json:"success"`
 		Data    struct {
-			Config struct {
+			CloudLoggedIn *bool `json:"cloud_logged_in"`
+			Config        struct {
 				Enabled       bool     `json:"enabled"`
 				DNSSources    []string `json:"dns_sources"`
 				CustomDNS     []string `json:"custom_dns"`
@@ -1219,11 +1249,25 @@ func (a *App) toggleAccel() {
 		return
 	}
 	cfg := env.Data.Config
+	loggedIn := env.Data.CloudLoggedIn != nil && *env.Data.CloudLoggedIn
 	// 菜单动作与运行态对齐：
 	//   运行中（active）→ 关闭（关偏好）
 	//   已暂停（enabled 但未 active）→ 启动（重试拉起，不关偏好）
 	//   未开启 → 开启
 	wantStart := !cfg.Enabled || !env.Data.Runtime.Active
+	if wantStart && !loggedIn {
+		a.notice("请先登录云端账号后再开启 AI 加速")
+		return
+	}
+	if wantStart {
+		a.mu.Lock()
+		blocked := strings.TrimSpace(a.accelCapabilityBlocked)
+		a.mu.Unlock()
+		if blocked != "" {
+			a.notice(blocked)
+			return
+		}
+	}
 	cfg.Enabled = wantStart
 	if wantStart {
 		if err := apiErr(a.postJSON("/api/v1/acceleration/install", map[string]any{})); err != nil {
@@ -1254,37 +1298,181 @@ func opText(enable bool) string {
 	return "关闭"
 }
 
-// openProxyPanel 打开面板代理分流页（域名白名单管理入口）。
+// openProxyPanel 打开面板 AI 加速页（域名白名单管理入口）。
 func (a *App) openProxyPanel() {
 	a.openURL(ProxyURL(a.base))
 }
 
-// syncAccelMenu 拉 dns-hook status，更新子菜单文案（开关项 + DNS 状态行）。
+const maxTrayAccelDevices = 8
+
+// trayAccelDevice 与 mynet_api GET /api/v1/acceleration/devices 契约对齐。
+// 托盘不重写任何筛选规则，直接消费服务端权威列表。
+type trayAccelDevice struct {
+	NodeID            string `json:"node_id"`
+	NodeName          string `json:"node_name"`
+	OverlayIP         string `json:"overlay_ip"`
+	AccessSource      string `json:"access_source"`
+	AccessSourceLabel string `json:"access_source_label"`
+	OwnerName         string `json:"owner_name"`
+	Online            bool   `json:"online"`
+	Selectable        bool   `json:"selectable"`
+	UnavailableReason string `json:"unavailable_reason"`
+}
+
+func formatTrayAccelDeviceLabel(d trayAccelDevice, activeID string) string {
+	name := strings.TrimSpace(d.NodeName)
+	if name == "" {
+		name = "设备 " + strings.TrimSpace(d.NodeID)
+	}
+	if d.AccessSource == "friend" {
+		if owner := strings.TrimSpace(d.OwnerName); owner != "" {
+			name = owner + " · " + name
+		}
+	}
+	srcLabel := strings.TrimSpace(d.AccessSourceLabel)
+	if srcLabel == "" {
+		switch d.AccessSource {
+		case "personal":
+			srcLabel = "我的设备"
+		case "friend":
+			srcLabel = "好友共享"
+		case "tenant":
+			srcLabel = "网络区提供"
+		}
+	}
+	label := name
+	if srcLabel != "" {
+		label += "（" + srcLabel + "）"
+	}
+	if !d.Selectable {
+		reason := strings.TrimSpace(d.UnavailableReason)
+		if reason == "" {
+			reason = "不可用"
+		}
+		label += " · " + reason
+	}
+	if activeID != "" && strings.TrimSpace(d.NodeID) == activeID {
+		label = "✓ " + label
+	}
+	return safeText(label, MaxMenuRunes*2)
+}
+
+func (a *App) fetchAuthoritativeAccelDevices() ([]trayAccelDevice, string, bool) {
+	code, body, err := a.getJSON("/api/v1/acceleration/devices")
+	if err != nil {
+		return nil, "无法校验云端 AI 加速权限，请稍后重试", false
+	}
+	if code == http.StatusUnauthorized {
+		return nil, "请先登录云端账号后再使用 AI 加速", false
+	}
+	if code != http.StatusOK {
+		return nil, "获取云端加速设备失败，暂不可开启 AI 加速", false
+	}
+	var env struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			Capability struct {
+				EffectiveEnabled bool   `json:"effective_enabled"`
+				BlockedReason    string `json:"blocked_reason"`
+			} `json:"capability"`
+			Devices []trayAccelDevice `json:"devices"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &env) != nil || !env.Success {
+		msg := strings.TrimSpace(env.Message)
+		if msg == "" {
+			msg = "获取云端加速设备失败，暂不可开启 AI 加速"
+		}
+		return nil, msg, false
+	}
+	blocked := ""
+	if !env.Data.Capability.EffectiveEnabled {
+		blocked = strings.TrimSpace(env.Data.Capability.BlockedReason)
+		if blocked == "" {
+			blocked = "当前网络区未开启 AI 加速"
+		}
+	}
+	return env.Data.Devices, blocked, true
+}
+
+func (a *App) selectAccelDevice(idx int) {
+	a.mu.Lock()
+	loggedIn := a.cloudLoggedIn
+	var d trayAccelDevice
+	valid := idx >= 0 && idx < len(a.accelDevices)
+	if valid {
+		d = a.accelDevices[idx]
+	}
+	a.mu.Unlock()
+	if !valid {
+		return
+	}
+	if !loggedIn {
+		a.notice("请先登录云端账号后再切换加速设备")
+		return
+	}
+	a.switchAccelDevice(d)
+}
+
+func (a *App) switchAccelDevice(d trayAccelDevice) {
+	if !d.Selectable {
+		reason := strings.TrimSpace(d.UnavailableReason)
+		if reason == "" {
+			reason = "当前不可选"
+		}
+		a.notice("该加速设备不可用：" + safeText(reason, MaxMenuRunes))
+		return
+	}
+	if err := apiErr(a.postJSON("/api/v1/acceleration/device", map[string]any{"node_id": d.NodeID})); err != nil {
+		a.notice("切换加速设备失败：" + safeText(err.Error(), MaxMenuRunes))
+		return
+	}
+	name := strings.TrimSpace(d.NodeName)
+	if name == "" {
+		name = d.NodeID
+	}
+	a.notice("已切换加速设备：" + safeText(name, MaxMenuRunes))
+	a.syncAccelMenu()
+}
+
+// syncAccelMenu 拉 dns-hook status 与权威加速设备列表，更新子菜单文案与快速切换列表。
 // shell out / HTTP 在锁外；结果只写文案并 render。
 func (a *App) syncAccelMenu() {
-	_, body, err := a.getJSON("/api/v1/acceleration/status")
+	code, body, err := a.getJSON("/api/v1/acceleration/status")
 	title, action, dns := "加速：状态未知", "加速状态不可用", "DNS：状态未知"
-	if err == nil {
+	loggedIn := false
+	active := false
+	activeExitID := ""
+	if err == nil && code == http.StatusOK {
 		var env struct {
 			Success bool `json:"success"`
 			Data    struct {
-				Config struct {
+				CloudLoggedIn    *bool  `json:"cloud_logged_in"`
+				ActiveExitNodeID string `json:"active_exit_node_id"`
+				Config           struct {
 					Enabled bool `json:"enabled"`
 				} `json:"config"`
 				Runtime struct {
 					State   string `json:"state"`
 					Active  bool   `json:"active"`
 					Domains int    `json:"domains"`
-					// ExitProbe 加速出口 15s 探测（PC 单出口）。
+					// ExitProbe 加速设备 15s 探测（PC 单加速设备）。
 					ExitProbe exitProbeBrief `json:"exit_probe"`
 				} `json:"runtime"`
 			} `json:"data"`
 		}
 		if json.Unmarshal(body, &env) == nil && env.Success {
+			loggedIn = env.Data.CloudLoggedIn != nil && *env.Data.CloudLoggedIn
+			activeExitID = strings.TrimSpace(env.Data.ActiveExitNodeID)
 			r := env.Data.Runtime
+			active = r.Active
+			if activeExitID == "" {
+				activeExitID = strings.TrimSpace(r.ExitProbe.NodeID)
+			}
 			title, action, dns = accelMenuTextStructured(env.Data.Config.Enabled, r.State, r.Active, r.Domains)
 			if a.mAccelNode != nil {
-				a.mAccelNode.SetTitle("加速节点：" + accelNodeMenuText(r.ExitProbe))
+				a.mAccelNode.SetTitle("加速设备：" + accelNodeMenuText(r.ExitProbe))
 			}
 			interrupted := r.State == "dns_overridden"
 			a.mu.Lock()
@@ -1296,14 +1484,85 @@ func (a *App) syncAccelMenu() {
 			}
 		}
 	}
+
+	var devices []trayAccelDevice
+	blockedReason := ""
+	if loggedIn {
+		list, blocked, ok := a.fetchAuthoritativeAccelDevices()
+		if ok {
+			devices = list
+			blockedReason = blocked
+		} else {
+			devices = nil
+			blockedReason = strings.TrimSpace(blocked)
+			if blockedReason == "" {
+				blockedReason = "获取云端加速设备失败，暂不可开启 AI 加速"
+			}
+		}
+	} else {
+		blockedReason = "请先登录云端账号后再开启 AI 加速"
+	}
+
+	a.mu.Lock()
+	a.cloudLoggedIn = loggedIn
+	a.accelActiveExitID = activeExitID
+	a.accelCapabilityBlocked = blockedReason
+	a.accelDevices = devices
+	a.mu.Unlock()
+
 	if a.mAccel != nil {
 		a.mAccel.SetTitle(title)
 	}
 	if a.mAccelOn != nil {
-		a.mAccelOn.SetTitle(action)
+		if !loggedIn && !active {
+			a.mAccelOn.SetTitle("请先登录云端账号")
+			a.mAccelOn.Disable()
+		} else if blockedReason != "" && !active {
+			a.mAccelOn.SetTitle(safeText(blockedReason, MaxMenuRunes))
+			a.mAccelOn.Disable()
+		} else {
+			a.mAccelOn.SetTitle(action)
+			a.mAccelOn.Enable()
+		}
 	}
 	if a.mAccelDNS != nil {
 		a.mAccelDNS.SetTitle(dns)
+	}
+	a.renderAccelDeviceSlots(loggedIn, blockedReason, activeExitID, devices)
+}
+
+func (a *App) renderAccelDeviceSlots(loggedIn bool, blockedReason, activeExitID string, devices []trayAccelDevice) {
+	if a.mAccelSwitchEmpty != nil {
+		switch {
+		case !loggedIn:
+			a.mAccelSwitchEmpty.SetTitle("请先登录云端账号")
+			a.mAccelSwitchEmpty.Show()
+		case blockedReason != "":
+			a.mAccelSwitchEmpty.SetTitle(safeText(blockedReason, MaxMenuRunes))
+			a.mAccelSwitchEmpty.Show()
+		case len(devices) == 0:
+			a.mAccelSwitchEmpty.SetTitle("暂无可用加速设备")
+			a.mAccelSwitchEmpty.Show()
+		default:
+			a.mAccelSwitchEmpty.Hide()
+		}
+	}
+	for i, slot := range a.mAccelDeviceSlots {
+		if slot == nil {
+			continue
+		}
+		if !loggedIn || blockedReason != "" || i >= len(devices) {
+			slot.Hide()
+			continue
+		}
+		d := devices[i]
+		slot.SetTitle(formatTrayAccelDeviceLabel(d, activeExitID))
+		if d.Selectable {
+			slot.Enable()
+		} else {
+			slot.Disable()
+		}
+		slot.Show()
 	}
 }
 
@@ -1319,7 +1578,7 @@ func accelMenuTextStructured(wanted bool, state string, active bool, domains int
 		// 偏好仍开着，点一下应重试拉起，不能把等待误当成运行中去停。
 		switch state {
 		case "waiting_node":
-			return "加速：已暂停", "启动加速", "DNS：等待加速节点可达"
+			return "加速：已暂停", "启动加速", "DNS：等待加速设备可达"
 		case "waiting_dns":
 			return "加速：已暂停", "启动加速", "DNS：等待解析可用"
 		case "failed":
@@ -1342,7 +1601,7 @@ type exitProbeBrief struct {
 	Monitoring bool    `json:"monitoring"`
 }
 
-// formatExitProbeLine 加速节点探测摘要。未监测且无结果返回空串。
+// formatExitProbeLine 加速设备探测摘要。未监测且无结果返回空串。
 func formatExitProbeLine(p exitProbeBrief) string {
 	if !p.Monitoring && !p.Reachable {
 		return ""
@@ -1359,7 +1618,7 @@ func formatExitProbeLine(p exitProbeBrief) string {
 	return "节点不可达"
 }
 
-// accelNodeMenuText 「加速节点：」后半段文案。不展示 node_id（用户看不懂）。
+// accelNodeMenuText 「加速设备：」后半段文案。不展示 node_id（用户看不懂）。
 func accelNodeMenuText(p exitProbeBrief) string {
 	if !p.Monitoring && !p.Reachable {
 		return "未监测"
@@ -1399,7 +1658,7 @@ func accelMenuText(out string) (title, action, dns string) {
 		return "加速：运行中", "关闭加速", "DNS：钩子运行中 · 加速 " + pins
 	}
 	if strings.Contains(out, "state=waiting_node") {
-		return "加速：已暂停", "启动加速", "DNS：已停止 · 等待加速节点可达"
+		return "加速：已暂停", "启动加速", "DNS：已停止 · 等待加速设备可达"
 	}
 	if strings.Contains(out, "state=waiting_dns") {
 		return "加速：已暂停", "启动加速", "DNS：已停止 · 等待解析可用"

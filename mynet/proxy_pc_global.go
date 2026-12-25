@@ -91,7 +91,7 @@ func livePCGlobalPrefixes() ([]string, error) {
 		return nil, fmt.Errorf("全局模式只用于 PC")
 	}
 	if id, _ := currentExitProbe(); id == "" {
-		return nil, fmt.Errorf("全局模式需要选择出口节点")
+		return nil, fmt.Errorf("全局模式需要选择加速设备")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

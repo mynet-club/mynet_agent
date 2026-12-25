@@ -84,11 +84,16 @@ func (s *accelStub) serve(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// accelStatusFixture 覆盖 toggleAccel 解析所需字段：config.enabled / runtime.active。
+// accelStatusFixture 覆盖 toggleAccel 解析所需字段：cloud_logged_in / config.enabled / runtime.active。
 func accelStatusFixture(enabled, active bool) string {
+	return accelStatusFixtureWithAuth(enabled, active, true)
+}
+
+func accelStatusFixtureWithAuth(enabled, active, loggedIn bool) string {
 	b, _ := json.Marshal(map[string]any{
 		"success": true,
 		"data": map[string]any{
+			"cloud_logged_in": loggedIn,
 			"config": map[string]any{
 				"enabled":        enabled,
 				"dns_enabled":    false,
@@ -240,5 +245,175 @@ func TestToggleAccelReportsStopApplyFailure(t *testing.T) {
 	got := noticeText(t, a)
 	if !strings.Contains(got, "加速关闭失败") {
 		t.Errorf("关闭 apply 失败必须提示「加速关闭失败」，实际 %q", got)
+	}
+}
+
+// TestToggleAccelBlockedWhenNotLoggedIn 未登录云端账号时，禁止开启 AI 加速（fail-closed）。
+func TestToggleAccelBlockedWhenNotLoggedIn(t *testing.T) {
+	isolateUserConfig(t)
+	stub := &accelStub{statusBody: accelStatusFixtureWithAuth(false, false, false)}
+	srv := stub.serve(t)
+	a, _ := testApp(t, strings.TrimPrefix(srv.URL, "http://"), &fakeProber{})
+
+	a.toggleAccel()
+
+	got := noticeText(t, a)
+	if !strings.Contains(got, "请先登录云端账号") {
+		t.Fatalf("未登录开启应明确提示先登录，实际 %q", got)
+	}
+	if stub.installHits != 0 || stub.configMethod != "" || stub.applyHits != 0 {
+		t.Fatalf("未登录开启不得调用 install/put/apply: install=%d method=%q apply=%d", stub.installHits, stub.configMethod, stub.applyHits)
+	}
+}
+
+// TestToggleAccelAllowsStopWhenNotLoggedIn 未登录云端账号时，若 AI 加速已运行仍允许关闭。
+func TestToggleAccelAllowsStopWhenNotLoggedIn(t *testing.T) {
+	isolateUserConfig(t)
+	stub := &accelStub{statusBody: accelStatusFixtureWithAuth(true, true, false)}
+	srv := stub.serve(t)
+	a, _ := testApp(t, strings.TrimPrefix(srv.URL, "http://"), &fakeProber{})
+
+	a.toggleAccel()
+
+	if stub.configMethod != http.MethodPut || stub.applyHits != 1 {
+		t.Fatalf("关闭路径应放行: method=%q apply=%d", stub.configMethod, stub.applyHits)
+	}
+}
+
+func TestFormatTrayAccelDeviceLabel(t *testing.T) {
+	own := trayAccelDevice{NodeID: "1", NodeName: "家庭网关", AccessSource: "personal", AccessSourceLabel: "我的设备", Online: true, Selectable: true}
+	if got := formatTrayAccelDeviceLabel(own, "1"); got != "✓ 家庭网关（我的设备）" {
+		t.Fatalf("own active label=%q", got)
+	}
+	friend := trayAccelDevice{NodeID: "2", NodeName: "办公路由", AccessSource: "friend", AccessSourceLabel: "好友共享", OwnerName: "小明", Online: true, Selectable: true}
+	if got := formatTrayAccelDeviceLabel(friend, "1"); got != "小明 · 办公路由（好友共享）" {
+		t.Fatalf("friend label=%q", got)
+	}
+	offline := trayAccelDevice{NodeID: "3", NodeName: "备用节点", AccessSource: "tenant", AccessSourceLabel: "网络区提供", Online: false, Selectable: false, UnavailableReason: "设备当前离线"}
+	if got := formatTrayAccelDeviceLabel(offline, "1"); got != "备用节点（网络区提供） · 设备当前离线" {
+		t.Fatalf("offline label=%q", got)
+	}
+}
+
+func TestSyncAccelMenuAndQuickSwitchAuthoritativeDevices(t *testing.T) {
+	isolateUserConfig(t)
+	var switchedNodeID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/acceleration/status":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"cloud_logged_in":true,"active_exit_node_id":"501","config":{"enabled":true},"runtime":{"active":true,"state":"running","domains":12}}}`)
+		case "/api/v1/acceleration/devices":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"capability":{"effective_enabled":true},"devices":[{"node_id":"501","node_name":"家庭网关","access_source":"personal","access_source_label":"我的设备","online":true,"selectable":true},{"node_id":"502","node_name":"办公室","access_source":"friend","access_source_label":"好友共享","owner_name":"小明","online":true,"selectable":true},{"node_id":"503","node_name":"离线网关","access_source":"personal","access_source_label":"我的设备","online":false,"selectable":false,"unavailable_reason":"设备当前离线"}]}}`)
+		case "/api/v1/acceleration/device":
+			var req struct {
+				NodeID string `json:"node_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switchedNodeID = req.NodeID
+			_, _ = io.WriteString(w, `{"success":true,"data":{"node_id":"`+req.NodeID+`"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a, _ := testApp(t, strings.TrimPrefix(srv.URL, "http://"), &fakeProber{})
+	a.syncAccelMenu()
+
+	a.mu.Lock()
+	gotLen := len(a.accelDevices)
+	gotActive := a.accelActiveExitID
+	a.mu.Unlock()
+	if gotLen != 3 || gotActive != "501" {
+		t.Fatalf("syncAccelMenu devices=%d active=%q", gotLen, gotActive)
+	}
+
+	// 不可选设备（离线）直接拦截并展示原因
+	a.selectAccelDevice(2)
+	if switchedNodeID != "" {
+		t.Fatalf("不可选设备不应发起切换，实际 %q", switchedNodeID)
+	}
+	if got := noticeText(t, a); !strings.Contains(got, "设备当前离线") {
+		t.Fatalf("不可选设备应提示原因，实际 %q", got)
+	}
+
+	// 可选好友设备发起快速切换
+	a.selectAccelDevice(1)
+	if switchedNodeID != "502" {
+		t.Fatalf("应切换至 502，实际 %q", switchedNodeID)
+	}
+	if got := noticeText(t, a); !strings.Contains(got, "已切换加速设备：办公室") {
+		t.Fatalf("切换成功应提示，实际 %q", got)
+	}
+}
+
+// TestSyncAccelMenuFailClosedOnNon200AndError 非 200 / !success / 网络异常时必须 fail-closed，
+// 置空设备列表、设置 accelCapabilityBlocked，且 toggleAccel 禁止开启（已运行仍允许关闭）。
+func TestSyncAccelMenuFailClosedOnNon200AndError(t *testing.T) {
+	isolateUserConfig(t)
+	for _, tc := range []struct {
+		name      string
+		devStatus int
+		devBody   string
+	}{
+		{name: "http_500", devStatus: http.StatusInternalServerError, devBody: `{"success":false,"message":"boom"}`},
+		{name: "success_false", devStatus: http.StatusOK, devBody: `{"success":false,"message":"租户未开通 AI 加速"}`},
+		{name: "bad_json", devStatus: http.StatusOK, devBody: `not-json`},
+		{name: "capability_disabled", devStatus: http.StatusOK, devBody: `{"success":true,"data":{"capability":{"effective_enabled":false,"blocked_reason":"管理员已关闭 AI 加速"},"devices":[]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var putHits, applyHits int
+			statusBody := accelStatusFixtureWithAuth(false, false, true)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/acceleration/status":
+					_, _ = io.WriteString(w, statusBody)
+				case "/api/v1/acceleration/devices":
+					w.WriteHeader(tc.devStatus)
+					_, _ = io.WriteString(w, tc.devBody)
+				case "/api/v1/acceleration":
+					putHits++
+					_, _ = io.WriteString(w, `{"success":true,"data":{}}`)
+				case "/api/v1/acceleration/apply":
+					applyHits++
+					_, _ = io.WriteString(w, `{"success":true,"data":{}}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			a, _ := testApp(t, strings.TrimPrefix(srv.URL, "http://"), &fakeProber{})
+			a.syncAccelMenu()
+
+			a.mu.Lock()
+			blocked := a.accelCapabilityBlocked
+			devCount := len(a.accelDevices)
+			a.mu.Unlock()
+			if blocked == "" {
+				t.Fatalf("%s: 异常/阻断时必须设置 accelCapabilityBlocked（fail-closed）", tc.name)
+			}
+			if devCount != 0 {
+				t.Fatalf("%s: 异常/阻断时不得保留设备列表，实际 %d", tc.name, devCount)
+			}
+
+			// 开启应被阻断
+			a.toggleAccel()
+			if putHits != 0 || applyHits != 0 {
+				t.Fatalf("%s: 阻断态开启不得调用 put/apply: put=%d apply=%d", tc.name, putHits, applyHits)
+			}
+			if got := noticeText(t, a); got == "" {
+				t.Fatalf("%s: 阻断态开启应提示原因", tc.name)
+			}
+
+			// 已运行时仍允许关闭
+			statusBody = accelStatusFixtureWithAuth(true, true, true)
+			a.toggleAccel()
+			if putHits != 1 || applyHits != 1 {
+				t.Fatalf("%s: 阻断态下关闭已运行加速应放行: put=%d apply=%d", tc.name, putHits, applyHits)
+			}
+		})
 	}
 }

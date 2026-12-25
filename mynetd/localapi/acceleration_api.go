@@ -1,8 +1,10 @@
 package localapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,6 +22,8 @@ func (s *Server) registerAccelerationRoutes() {
 	s.mux.HandleFunc("/api/v1/acceleration/apply", s.withConfigMutation(s.handleAccelerationApply))
 	s.mux.HandleFunc("/api/v1/acceleration/install", s.withConfigMutation(s.handleAccelerationInstall))
 	s.mux.HandleFunc("/api/v1/acceleration/status", getOnly(s.handleAccelerationStatus))
+	s.mux.HandleFunc("/api/v1/acceleration/devices", getOnly(s.handleAccelerationDevices))
+	s.mux.HandleFunc("/api/v1/acceleration/device", s.withConfigMutation(s.handleAccelerationDeviceSelect))
 	s.mux.HandleFunc("/api/v1/acceleration/domains", getOnly(s.handleAccelerationDomains))
 	s.mux.HandleFunc("/api/v1/acceleration/blocked", s.withConfigMutation(s.handleAccelerationBlocked))
 	s.mux.HandleFunc("/api/v1/acceleration/domains/refresh", s.withConfigMutation(s.handleAccelerationDomainsRefresh))
@@ -215,6 +219,9 @@ func (s *Server) handleAccelerationInstall(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
 		return
 	}
+	if _, ok := s.requireAccelerationAllowed(w, r, "开启 AI 加速"); !ok {
+		return
+	}
 	if s.Ops == nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "reason_code": "EXECUTOR_UNAVAILABLE", "message": "本机执行器不可用"})
 		return
@@ -303,6 +310,11 @@ func (s *Server) handleAccelerationApply(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "reason_code": "NOT_CONFIGURED", "message": "桌面加速尚未配置"})
 		return
 	}
+	if st.Desktop.Enabled {
+		if _, ok := s.requireAccelerationAllowed(w, r, "开启 AI 加速"); !ok {
+			return
+		}
+	}
 	if s.Ops != nil {
 		wanted := st.Desktop.Enabled && (st.Desktop.DNSEnabled || st.Desktop.GlobalMode)
 		if err := s.applyDesktopHook(wanted, st.Desktop.GlobalMode && !st.Desktop.DNSEnabled, st.Desktop.Enabled); err != nil {
@@ -320,7 +332,12 @@ func (s *Server) handleAccelerationStatus(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
-	data := map[string]any{"config": st.Desktop}
+	cred := s.activeCloudCredential()
+	data := map[string]any{
+		"config":              st.Desktop,
+		"cloud_logged_in":     cred != nil,
+		"active_exit_node_id": activeAccelerationExitNodeID(st, nil),
+	}
 	if s.Ops != nil {
 		out, opErr := s.readOps([]string{"proxy", "dns-hook", "status"})
 		if opErr != nil {
@@ -335,10 +352,13 @@ func (s *Server) handleAccelerationStatus(w http.ResponseWriter, r *http.Request
 				}
 			}
 			data["runtime"] = runtime
+			data["active_exit_node_id"] = activeAccelerationExitNodeID(st, runtime)
 		}
 	} else if s.ExitProbe != nil {
 		if probe := s.ExitProbe(); probe != nil {
-			data["runtime"] = map[string]any{"exit_probe": probe}
+			runtime := map[string]any{"exit_probe": probe}
+			data["runtime"] = runtime
+			data["active_exit_node_id"] = activeAccelerationExitNodeID(st, runtime)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": data})
@@ -517,4 +537,346 @@ func normalizeDesktopDNS(in []string) []string {
 		}
 	}
 	return out
+}
+
+// activeCloudCredential 返回当前本机有效的云端登录凭证（无凭证或 token 为空返回 nil）。
+func (s *Server) activeCloudCredential() *mcpCredential {
+	st := readMCPCredential()
+	if st.Cred == nil || strings.TrimSpace(st.Cred.Token) == "" {
+		return nil
+	}
+	return st.Cred
+}
+
+// localConsumerNodeID 尽最大努力从本机状态解析当前消费端 node_id（供权威接口排除自身及评估路由连通）。
+func (s *Server) localConsumerNodeID() string {
+	if s.Ops == nil {
+		return ""
+	}
+	data, err := s.opsJSON([]string{"node-status"})
+	if err != nil || data == nil {
+		return ""
+	}
+	for _, k := range []string{"node_id", "id"} {
+		switch v := data[k].(type) {
+		case string:
+			if id := strings.TrimSpace(v); id != "" && id != "0" {
+				return id
+			}
+		case float64:
+			if v > 0 {
+				return strconv.FormatInt(int64(v), 10)
+			}
+		}
+	}
+	return ""
+}
+
+func activeAccelerationExitNodeID(st *domain.ProxyIntentState, runtime map[string]any) string {
+	if st != nil && st.Local != nil {
+		for _, ex := range st.Local.Policy.Exits {
+			if ex.Enabled && strings.TrimSpace(ex.NodeID) != "" {
+				return strings.TrimSpace(ex.NodeID)
+			}
+		}
+	}
+	if runtime != nil {
+		if probe, ok := runtime["exit_probe"].(map[string]any); ok {
+			if nid, _ := probe["node_id"].(string); strings.TrimSpace(nid) != "" {
+				return strings.TrimSpace(nid)
+			}
+		}
+	}
+	return ""
+}
+
+// handleAccelerationDevices —— 代理转发云端权威 GET /api/v1/acceleration/devices。
+//
+// 严格遵守 MyNet 四层架构：不在 agent/localapi/tray 侧重复实现加速设备筛选规则，
+// 仅在确认已登录云端账号后将 mynet_api 权威列表原样透传给托盘与本机调用方。
+func (s *Server) handleAccelerationDevices(w http.ResponseWriter, r *http.Request) {
+	cred := s.activeCloudCredential()
+	if cred == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"success":     false,
+			"need_login":  true,
+			"reason_code": "CLOUD_LOGIN_REQUIRED",
+			"message":     "请先登录云端账号后再使用 AI 加速",
+		})
+		return
+	}
+
+	q := url.Values{}
+	consumerNodeID := strings.TrimSpace(r.URL.Query().Get("consumer_node_id"))
+	if consumerNodeID == "" {
+		consumerNodeID = s.localConsumerNodeID()
+	}
+	if consumerNodeID != "" {
+		q.Set("consumer_node_id", consumerNodeID)
+	}
+	includeOffline := strings.TrimSpace(r.URL.Query().Get("include_offline"))
+	if includeOffline == "" {
+		includeOffline = "1"
+	}
+	q.Set("include_offline", includeOffline)
+
+	backPath := "/api/v1/acceleration/devices"
+	if enc := q.Encode(); enc != "" {
+		backPath += "?" + enc
+	}
+
+	raw, code, err := s.mcpCloudCall(r.Context(), cred, http.MethodGet, backPath, nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success": false,
+			"message": "获取云端加速设备列表失败: " + err.Error(),
+		})
+		return
+	}
+	if code <= 0 {
+		code = http.StatusBadGateway
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+type authoritativeAccelCapability struct {
+	EffectiveEnabled bool   `json:"effective_enabled"`
+	BlockedBy        string `json:"blocked_by"`
+	BlockedReason    string `json:"blocked_reason"`
+}
+
+type authoritativeAccelDevice struct {
+	NodeID            string `json:"node_id"`
+	NodeName          string `json:"node_name"`
+	Selectable        bool   `json:"selectable"`
+	UnavailableReason string `json:"unavailable_reason"`
+}
+
+type authoritativeAccelResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Data    struct {
+		Capability authoritativeAccelCapability `json:"capability"`
+		Devices    []authoritativeAccelDevice   `json:"devices"`
+	} `json:"data"`
+}
+
+func (s *Server) fetchAuthoritativeAcceleration(ctx context.Context, cred *mcpCredential, consumerNodeID, includeOffline string) ([]byte, int, *authoritativeAccelResponse, error) {
+	q := url.Values{}
+	if consumerNodeID == "" {
+		consumerNodeID = s.localConsumerNodeID()
+	}
+	if consumerNodeID != "" {
+		q.Set("consumer_node_id", consumerNodeID)
+	}
+	if includeOffline == "" {
+		includeOffline = "1"
+	}
+	q.Set("include_offline", includeOffline)
+
+	backPath := "/api/v1/acceleration/devices"
+	if enc := q.Encode(); enc != "" {
+		backPath += "?" + enc
+	}
+	raw, code, err := s.mcpCloudCall(ctx, cred, http.MethodGet, backPath, nil)
+	if err != nil {
+		return nil, http.StatusBadGateway, nil, err
+	}
+	if code <= 0 {
+		code = http.StatusBadGateway
+	}
+	var parsed authoritativeAccelResponse
+	if json.Unmarshal(raw, &parsed) != nil {
+		return raw, code, nil, nil
+	}
+	return raw, code, &parsed, nil
+}
+
+// requireAccelerationAllowed 在 localapi 层统一强制校验云端登录与权威能力门控（fail-closed）。
+func (s *Server) requireAccelerationAllowed(w http.ResponseWriter, r *http.Request, actionLabel string) (*authoritativeAccelResponse, bool) {
+	cred := s.activeCloudCredential()
+	if cred == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"success":     false,
+			"need_login":  true,
+			"reason_code": "CLOUD_LOGIN_REQUIRED",
+			"message":     "请先登录云端账号后再" + actionLabel,
+		})
+		return nil, false
+	}
+	_, code, parsed, err := s.fetchAuthoritativeAcceleration(r.Context(), cred, "", "1")
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success":     false,
+			"reason_code": "CAPABILITY_CHECK_FAILED",
+			"message":     "校验云端 AI 加速权限失败: " + err.Error(),
+		})
+		return nil, false
+	}
+	if code == http.StatusUnauthorized {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"success":     false,
+			"need_login":  true,
+			"reason_code": "CLOUD_LOGIN_REQUIRED",
+			"message":     "请先登录云端账号后再" + actionLabel,
+		})
+		return nil, false
+	}
+	if code != http.StatusOK || parsed == nil || !parsed.Success {
+		msg := "无法校验云端 AI 加速权限，暂不允许操作"
+		if parsed != nil && strings.TrimSpace(parsed.Message) != "" {
+			msg = strings.TrimSpace(parsed.Message)
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success":     false,
+			"reason_code": "CAPABILITY_CHECK_FAILED",
+			"message":     msg,
+		})
+		return nil, false
+	}
+	if !parsed.Data.Capability.EffectiveEnabled {
+		reason := strings.TrimSpace(parsed.Data.Capability.BlockedReason)
+		if reason == "" {
+			reason = "当前网络区未开启 AI 加速"
+		}
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"success":     false,
+			"reason_code": "CAPABILITY_BLOCKED",
+			"message":     reason,
+		})
+		return nil, false
+	}
+	return parsed, true
+}
+
+// handleAccelerationDeviceSelect —— 托盘/本机快速切换首选加速设备。
+//
+// 要求已登录云端账号并通过云端权威 GET /api/v1/acceleration/devices 校验：
+// capability.effective_enabled === true 且目标 node_id 存在且 selectable === true，
+// 禁止任意 node_id 写入 policy.Exits 或触发 applyDesktopHook。
+func (s *Server) handleAccelerationDeviceSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
+		return
+	}
+	var body struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
+		return
+	}
+	nodeID := strings.TrimSpace(body.NodeID)
+	if nodeID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "reason_code": "INVALID_NODE_ID", "message": "加速设备 node_id 不能为空"})
+		return
+	}
+	authResp, ok := s.requireAccelerationAllowed(w, r, "切换加速设备")
+	if !ok {
+		return
+	}
+	var matched *authoritativeAccelDevice
+	for i := range authResp.Data.Devices {
+		if strings.TrimSpace(authResp.Data.Devices[i].NodeID) == nodeID {
+			matched = &authResp.Data.Devices[i]
+			break
+		}
+	}
+	if matched == nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"success":     false,
+			"reason_code": "DEVICE_NOT_AUTHORIZED",
+			"message":     "目标加速设备不在当前用户的权威可用列表中",
+		})
+		return
+	}
+	if !matched.Selectable {
+		reason := strings.TrimSpace(matched.UnavailableReason)
+		if reason == "" {
+			reason = "目标加速设备当前不可选"
+		}
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"success":     false,
+			"reason_code": "DEVICE_NOT_SELECTABLE",
+			"message":     reason,
+		})
+		return
+	}
+
+	st, dir, err := s.loadProxyState()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	var policy domain.ProxyPolicy
+	if st.Local != nil {
+		policy = st.Local.Policy
+		if policy.Region == "" {
+			policy.Region = domain.ProxyRegionDomestic
+		}
+		if policy.Policy == "" {
+			policy.Policy = domain.ProxyPolicyWhitelist
+		}
+	} else {
+		policy = domain.ProxyPolicy{
+			Enabled:   st.Desktop != nil && st.Desktop.Enabled,
+			LocalOnly: true,
+			Role:      domain.ProxyRoleClient,
+			Region:    domain.ProxyRegionDomestic,
+			Policy:    domain.ProxyPolicyWhitelist,
+		}
+	}
+
+	nextExits := make([]domain.ProxyExit, 0, len(policy.Exits)+1)
+	preferred := domain.ProxyExit{NodeID: nodeID, Enabled: true, Weight: 10, Order: 1}
+	for _, ex := range policy.Exits {
+		if strings.TrimSpace(ex.NodeID) == nodeID {
+			if ex.Weight > 0 {
+				preferred.Weight = ex.Weight
+			}
+			continue
+		}
+		nextExits = append(nextExits, ex)
+	}
+	ordered := make([]domain.ProxyExit, 0, len(nextExits)+1)
+	ordered = append(ordered, preferred)
+	for i, ex := range nextExits {
+		ex.Order = i + 2
+		ordered = append(ordered, ex)
+	}
+	policy.Exits = ordered
+
+	if err := st.ApplyLocal(policy, time.Now()); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	if err := s.saveProxyState(dir, st); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
+		return
+	}
+	if s.ProxySyncPlugin != nil {
+		_ = s.ProxySyncPlugin(&policy)
+	}
+	if st.Desktop != nil && st.Desktop.Enabled && s.Ops != nil {
+		wanted := st.Desktop.DNSEnabled || st.Desktop.GlobalMode
+		if err := s.applyDesktopHook(wanted, st.Desktop.GlobalMode && !st.Desktop.DNSEnabled, st.Desktop.Enabled); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"success":     false,
+				"reason_code": "DNS_HOOK_APPLY_FAILED",
+				"retryable":   true,
+				"message":     err.Error(),
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"node_id": nodeID,
+			"exits":   ordered,
+		},
+	})
 }

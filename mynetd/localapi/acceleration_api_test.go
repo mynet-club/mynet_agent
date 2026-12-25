@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,13 +12,27 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/domain"
 )
 
+func wireAllowedCloudAccel(t *testing.T, s *Server) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	writeAccelTestCredential(t, home, "100|validtoken1234567890")
+	s.Relay = func(_ context.Context, _ string, _ string, _ []byte) ([]byte, int, error) {
+		return []byte(`{"success":true,"data":{"capability":{"effective_enabled":true},"devices":[{"node_id":"501","node_name":"家里网关","selectable":true}]}}`), http.StatusOK, nil
+	}
+}
+
 func TestDesktopAccelerationPutGetAndApply(t *testing.T) {
 	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	wireAllowedCloudAccel(t, s)
 	st := &domain.ProxyIntentState{}
 	s.ProxyLoad = func(string) (*domain.ProxyIntentState, error) { return st, nil }
 	s.ProxySave = func(_ string, next *domain.ProxyIntentState) error { st = next; return nil }
 	var commands [][]string
 	s.Ops = func(argv []string) (any, error) {
+		if len(argv) > 0 && argv[0] == "node-status" {
+			return map[string]any{"stdout": "{}"}, nil
+		}
 		commands = append(commands, argv)
 		if len(argv) == 3 && argv[2] == "status" {
 			return map[string]any{"stdout": "state=stopped"}, nil
@@ -84,11 +99,15 @@ func TestDesktopAccelerationMigratesLegacyLocalPolicy(t *testing.T) {
 
 func TestDesktopAccelerationApplyIsIdempotent(t *testing.T) {
 	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	wireAllowedCloudAccel(t, s)
 	s.ProxyLoad = func(string) (*domain.ProxyIntentState, error) {
 		return &domain.ProxyIntentState{Desktop: &domain.DesktopAccelerationConfig{Enabled: true}}, nil
 	}
 	var commands [][]string
 	s.Ops = func(argv []string) (any, error) {
+		if len(argv) > 0 && argv[0] == "node-status" {
+			return map[string]any{"stdout": "{}"}, nil
+		}
 		commands = append(commands, argv)
 		// dns_enabled=false：加速只管路由，不启 hook；若 hook 残留则 stop
 		return map[string]any{"stdout": "state=stopped"}, nil
@@ -166,6 +185,7 @@ func TestParseDesktopHookStatusUnknown(t *testing.T) {
 
 func TestDesktopAccelerationInstallSelectsPCRuntime(t *testing.T) {
 	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	wireAllowedCloudAccel(t, s)
 	var got []string
 	s.Ops = func(argv []string) (any, error) {
 		got = argv
@@ -205,10 +225,14 @@ func TestDesktopAccelerationApplyRejectsGET(t *testing.T) {
 
 func TestDesktopGlobalModeWithoutDNS(t *testing.T) {
 	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	wireAllowedCloudAccel(t, s)
 	wireProxyStore(s)
 	var commands []string
 	active := "state=stopped"
 	s.Ops = func(argv []string) (any, error) {
+		if len(argv) > 0 && argv[0] == "node-status" {
+			return map[string]any{"stdout": "{}"}, nil
+		}
 		commands = append(commands, strings.Join(argv, " "))
 		return map[string]any{"stdout": active}, nil
 	}

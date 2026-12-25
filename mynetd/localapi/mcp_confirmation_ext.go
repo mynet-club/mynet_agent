@@ -303,9 +303,9 @@ func summarizeOperationHistory(op *AssistantOperation) string {
 	switch op.ActionID {
 	case "local.accel.toggle":
 		if enabled, _ := op.storedArgs["enabled"].(bool); enabled {
-			return "开启本机域名加速"
+			return "开启本机 AI 加速"
 		}
-		return "关闭本机域名加速"
+		return "关闭本机 AI 加速"
 	case "local.accel.domains.manage":
 		act := strings.ToLower(strings.TrimSpace(anyToString(op.storedArgs["action"])))
 		batch := extractDomainBatch(op.storedArgs)
