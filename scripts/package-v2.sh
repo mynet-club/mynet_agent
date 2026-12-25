@@ -135,10 +135,61 @@ case "$kind" in
         fi
         module=github.com/mynet-club/mynet_agent
         for name in $programs; do
-            GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -buildvcs=true -tags "$tags" \
-                -ldflags "-s -w -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.GnbBaseline=${GNB_BASELINE:-dev} -X $module/shared/utils.GnbPatchStack=${GNB_PATCHES:-dev} -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
+            extra_ldflags=
+            cgo=0
+            build_tags=$tags
+            if [ "$name" = mynetd ] && [ "$tags" = embed ]; then
+                xfer_src=${XFER_SOURCE:-../mynet_xfer}
+                check_xfer() {
+                    test "$(git -C "$xfer_src" rev-parse HEAD)" = "${XFER_COMMIT:?set frozen XFER_COMMIT}" &&
+                    test -z "$(git -C "$xfer_src" status --porcelain)" || {
+                        echo "Xfer source differs from release input" >&2
+                        exit 1
+                    }
+                }
+                check_xfer
+                case "$os/$arch" in
+                    windows/amd64) CC=${XFER_CC:-x86_64-w64-mingw32-gcc} ;;
+                    linux/arm64|linux/amd64)
+                        : "${XFER_SYSROOT:?run scripts/prepare-xfer-glibc231.sh first}"
+                        export XFER_LINUX_ARCH="$arch"
+                        CC="$tool_root/scripts/xfer-linux-cc"
+                        ;;
+                    darwin/*)
+                        export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
+                        if [ "$native_os" = darwin ]; then
+                            CC=${XFER_CC:-clang}
+                        else
+                            export PATH="/opt/osxcross/bin:$PATH"
+                            export SDKROOT=${SDKROOT:-/opt/osxcross/SDK/MacOSX26.5.sdk}
+                            cpu=x86_64
+                            [ "$arch" != arm64 ] || cpu=aarch64
+                            CC=${XFER_CC:-$cpu-apple-darwin25.5-clang}
+                            export AR=${XFER_AR:-$cpu-apple-darwin25.5-ar}
+                            export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$CC"
+                            export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$CC"
+                        fi
+                        ;;
+                esac
+                export CC
+                libdir=$(sh scripts/build-xfer.sh "$os" "$arch")
+                export CGO_LDFLAGS="-L$libdir ${CGO_LDFLAGS:-}"
+                check_xfer
+                cgo=1
+                build_tags="$tags,mynet_xfer"
+                if [ "$os" = linux ]; then
+                    # Keep pre-Xfer distro compatibility even when the builder has newer glibc.
+                    build_tags="$build_tags,netgo,osusergo"
+                    extra_ldflags="-linkmode=external"
+                fi
+            fi
+            GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=$cgo go build -buildvcs=true -tags "$build_tags" \
+                -ldflags "-s -w $extra_ldflags -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.GnbBaseline=${GNB_BASELINE:-dev} -X $module/shared/utils.GnbPatchStack=${GNB_PATCHES:-dev} -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
                 -o "$payload/bin/$name$ext" "./cmd/$name"
             go version -m "$payload/bin/$name$ext" >/dev/null
+            if [ "$os" = linux ] && [ "$cgo" = 1 ]; then
+                sh scripts/check-xfer-linux.sh "$payload/bin/$name$ext" "$arch"
+            fi
             if [ "$os" = linux ] || [ "$os" = openwrt ]; then
                 if command -v readelf >/dev/null 2>&1; then
                     readelf -S "$payload/bin/$name$ext" >/dev/null
@@ -371,7 +422,7 @@ case "$kind" in
 esac
 
 # The host tool must run on the build machine, regardless of package target.
-(cd "$tool_root" && go build -o "$stage/mynet-pack" ./cmd/mynet-pack)
+(cd "$tool_root" && env -u CC -u AR -u CGO_LDFLAGS CGO_ENABLED=0 go build -o "$stage/mynet-pack" ./cmd/mynet-pack)
 "$stage/mynet-pack" -package "$kind" -version "$version" -build-id "$build_id" -commit "$commit" \
     -os "$os" -arch "$arch" -libc "$libc" -sdk-series "${PACKAGE_SDK_SERIES:-}" -abi "${PACKAGE_ABI:-}" \
     -payload "$payload" -out "$PACKAGE_OUTPUT" -channel "${PACKAGE_CHANNEL:-beta}" -key-file "$PACKAGE_KEY_FILE" "$@"

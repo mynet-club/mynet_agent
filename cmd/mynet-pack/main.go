@@ -200,6 +200,10 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 				return fmt.Errorf("embedded builds require the GUI source commit")
 			}
 			spec.Sources = map[string]string{"mynet_gui": guiCommit}
+			if sha := os.Getenv("XFER_COMMIT"); sha != "" {
+				spec.Sources["mynet_xfer"] = sha
+				spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0", Features: []string{"xfer"}}
+			}
 		}
 	case "mynet-updater":
 		programs = []string{"mynet-updater"}
@@ -277,6 +281,9 @@ func verifyAgentBuild(path, name string, spec upgrade.PackageBuildSpecV2, rescue
 	}
 	if name == "mynet-updater" {
 		tag = ""
+	}
+	if name == "mynetd" && spec.Sources["mynet_xfer"] != "" && (settings["CGO_ENABLED"] != "1" || !slices.Contains(strings.Split(settings["-tags"], ","), "mynet_xfer")) {
+		return fmt.Errorf("Xfer source declared without native engine")
 	}
 	if info.Path != "github.com/mynet-club/mynet_agent/cmd/"+name ||
 		settings["GOOS"] != targetOS || settings["GOARCH"] != targetArch ||

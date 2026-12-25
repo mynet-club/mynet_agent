@@ -42,6 +42,7 @@ type Config struct {
 }
 
 type Server struct {
+	xfer                  xferService
 	runtimeReads          runtimeReads
 	desktopLogins         sync.Map // 一次性 state -> *desktopLogin；不落盘
 	network               networkService
@@ -177,6 +178,7 @@ func (s *Server) routes() {
 	// 没有内嵌 webui 的构建（D-11 的 OpenWrt 形态）照样要能被 LuCI/脚本调用。
 	s.mux.HandleFunc("/api/v1/runtime/revision", getOnly(s.runtimeRevision))
 	s.registerWizardRoutes()
+	s.registerXfer()
 	s.registerConfigRoutes()
 	s.registerProxyRoutes()
 	s.registerAccelerationRoutes()
@@ -303,6 +305,7 @@ func (s *Server) Addr() string {
 }
 
 func (s *Server) Close() error {
+	s.xfer.close()
 	s.network.close()
 	if s.srv != nil {
 		return s.srv.Close()
