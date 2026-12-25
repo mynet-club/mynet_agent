@@ -331,7 +331,11 @@ func (s *pcProxySession) syncLocked(rules *dnsHookRules, tun string, now time.Ti
 	}
 	s.IPs = combined
 	// 无待装/待撤路由时无需读取系统表（正常关闭、未访问任何域名）。
-	if len(combined) == 0 && len(s.Routes) == 0 {
+	var clean []string
+	if tun != "" && !global {
+		clean = loadCleanDNSList()
+	}
+	if len(combined) == 0 && len(s.Routes) == 0 && len(clean) == 0 {
 		return nil
 	}
 	view, err := s.inspect()
@@ -376,7 +380,7 @@ func (s *pcProxySession) syncLocked(rules *dnsHookRules, tun string, now time.Ti
 		}
 		// 3) 干净 DNS（1.1.1.1/8.8.8.8…）**永久钉入**：查询它们必须走隧道，
 		// 否则 GFW 投毒；不参与租约过期，也不被共享 IP 解钉。
-		for _, c := range loadCleanDNSList() {
+		for _, c := range clean {
 			if ip := net.ParseIP(c); ip != nil {
 				want[ip.String()+"/32"] = true
 			}

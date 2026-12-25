@@ -12,9 +12,11 @@ package mynet
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mynet-club/mynet_agent/shared"
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -119,12 +121,9 @@ func proxyApplyMode(dry, sources bool) int {
 	plan.Firewall = nil
 	plan.Interfaces = nil
 	plan.ProxyOnly = true
-	rc := executeApply(snap, &plan, dry)
+	pc := isPCDNSPlatform()
+	rc := orderedProxyApply(pc, dry, func() error { return syncGnbProxyConfAndReload(env) }, func() int { return executeApply(snap, &plan, dry) })
 	if rc == 0 && !dry {
-		if err := syncGnbProxyConfAndReload(env); err != nil {
-			fmt.Fprintf(os.Stderr, "proxy apply: 同步 proxy.conf 失败: %v\n", err)
-			return 1
-		}
 		syncFirewallAfterTunnelUp()
 		if isPCDNSPlatform() {
 			return applyPCAcceleration()
@@ -133,7 +132,48 @@ func proxyApplyMode(dry, sources bool) int {
 	return rc
 }
 
-// syncGnbProxyConfAndReload 在 proxy apply 后同步刷新 gnb 的 proxy.conf 投影。
+func orderedProxyApply(pc, dry bool, reload func() error, apply func() int) int {
+	if dry {
+		return apply()
+	}
+	syncConf := func() bool {
+		if err := reload(); err != nil {
+			fmt.Fprintln(os.Stderr, "proxy apply:", err)
+			return false
+		}
+		return true
+	}
+	if pc && !syncConf() {
+		return 1
+	}
+	rc := apply()
+	if rc == 0 && !pc && !syncConf() {
+		return 1
+	}
+	return rc
+}
+
+func proxyTunnelReady(local, peers []string) bool {
+	dev := liveHookTunDevice()
+	iface, err := hookInterface(dev)
+	if err != nil || iface.Flags&net.FlagUp == 0 {
+		return false
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		for _, want := range local {
+			if strings.Split(addr.String(), "/")[0] == strings.Split(want, "/")[0] {
+				return len(peers) == 0 || routeLookupDev(peers[0]) == dev
+			}
+		}
+	}
+	return false
+}
+
+// syncGnbProxyConfAndReload 刷新 gnb 的 proxy.conf 投影。
 // 仅当渲染内容与磁盘字节不一致时才落盘；且仅在 gnb 当前运行时触发重载，
 // 避免改配置导致无意义的隧道抖动，也避免把原本未启动的隧道意外拉起。
 func syncGnbProxyConfAndReload(env *domain.BundleEnvelope) error {
@@ -159,6 +199,19 @@ func syncGnbProxyConfAndReload(env *domain.BundleEnvelope) error {
 	}, func() error {
 		if code := cmdService([]string{"reload", "gnb"}); code != 0 {
 			return fmt.Errorf("gnb reload 失败（exit %d）", code)
+		}
+		if isPCDNSPlatform() {
+			var peers []string
+			if p := EffectiveProxyPolicy(); p != nil && p.Enabled && p.Role != domain.ProxyRoleServer {
+				peers = proxyExitVias(p)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for !proxyTunnelReady(env.Network.Addresses, peers) {
+				if time.Now().After(deadline) {
+					return fmt.Errorf("gnb reload: tunnel address or overlay route not ready")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 		}
 		return nil
 	})
@@ -252,6 +305,13 @@ func applyPCAcceleration() int {
 			}
 		}
 		return 0
+	}
+	// 已运行的 hook 需要先恢复 DNS，不能等待启动探测成功才通知。
+	if pid := readHookPID(); pid > 0 && processAlive(pid) && !pcRoutesReady(pid) {
+		if err := os.WriteFile(dnsHookPIDFile()+".refresh", nil, 0600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
 	if err := accelerationStartGate(); err != nil {
 		fmt.Println("加速：", err.Error())

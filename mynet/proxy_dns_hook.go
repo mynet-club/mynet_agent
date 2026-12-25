@@ -252,6 +252,7 @@ type dnsHookRules struct {
 	// foreign 国外/代理域名上游：peer 出口 SmartDNS 优先（隧道内干净）。
 	// 不塞 8.8.8.8——那也会绕隧道，不如直接问 peer。
 	foreign        []string
+	peers          []string
 	direct         map[string]bool
 	presetIPs      []string
 	customIPs      []string
@@ -332,8 +333,20 @@ func ipUpstreamsOrResolve(list []string) []string {
 func proxyExitVias(p *domain.ProxyPolicy) []string {
 	var out []string
 	seen := map[string]bool{}
-	add := func(via string) {
-		via = strings.TrimSpace(via)
+	var env *domain.BundleEnvelope
+	add := func(e domain.ProxyExit) {
+		via := strings.TrimSpace(e.Via)
+		if via == "" && e.NodeID != "" {
+			if env == nil {
+				env, _ = loadBundleEnvelope()
+			}
+			if env != nil {
+				via = resolveExitVia(env, &e)
+			}
+		}
+		if ip, _, err := net.ParseCIDR(via); err == nil {
+			via = ip.String()
+		}
 		if via == "" || seen[via] || net.ParseIP(via) == nil {
 			return
 		}
@@ -343,7 +356,7 @@ func proxyExitVias(p *domain.ProxyPolicy) []string {
 	if p != nil {
 		for _, e := range p.Exits {
 			if e.Enabled {
-				add(e.Via)
+				add(e)
 			}
 		}
 	}
@@ -352,7 +365,7 @@ func proxyExitVias(p *domain.ProxyPolicy) []string {
 			if pc, err := loadPluginAt(base, domain.PluginNameProxy); err == nil {
 				if pp, err := domain.DecodePluginProxy(pc); err == nil {
 					for _, e := range pp.EffectiveExits() {
-						add(e.Via)
+						add(e)
 					}
 				}
 			}
@@ -410,7 +423,13 @@ func newHookRulesFromPolicy() *dnsHookRules {
 			r.proxied[normalizeDomainName(d)] = true
 		}
 	}
+	r.peers = proxyExitVias(p)
 	r.foreign, r.upstreamError = hookForeignUpstreams(p, dr)
+	// Keep the configured primary, but try the active overlay before further public retries.
+	if len(r.foreign) > 0 && len(r.peers) > 0 {
+		chain := append([]string{r.foreign[0]}, r.peers...)
+		r.foreign = normalizeDNSList(append(chain, r.foreign[1:]...))
+	}
 	r.domestic = defaultDomesticUpstreams(dr)
 	return r
 }
@@ -623,6 +642,7 @@ func extractDNSAnswerAIDs(msg []byte) []string {
 // i/o timeout → 回滚，根因就是这条死锁链。）
 // 所以主机名一律走 bootstrap 直连解析（打知名 IP 的 53，不经系统栈）。
 func forwardDNSQuery(upstream string, query []byte, timeout time.Duration) ([]byte, error) {
+	deadline := time.Now().Add(timeout)
 	s := strings.TrimSpace(upstream)
 	if strings.HasPrefix(s, "https://") {
 		return forwardDoHQuery(s, query, timeout)
@@ -643,21 +663,7 @@ func forwardDNSQuery(upstream string, query []byte, timeout time.Duration) ([]by
 		}
 		addr = ip
 	}
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(addr, port), timeout)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	if _, err := conn.Write(query); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, 1232)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return nil, err
-	}
-	return buf[:n], nil
+	return exchangeUDP(net.JoinHostPort(addr, port), query, deadline)
 }
 
 // forwardDoHQuery 通过 RFC 8484 POST 发送 DNS wire 报文，使用 bootstrap 解析 DoH 主机名以防环路。
@@ -668,6 +674,8 @@ func forwardDoHQuery(endpoint string, query []byte, timeout time.Duration) ([]by
 			if err == nil && net.ParseIP(h) == nil {
 				if ip := bootstrapResolveA(h, timeout); ip != "" {
 					addr = net.JoinHostPort(ip, p)
+				} else {
+					return nil, fmt.Errorf("bootstrap failed for %s", h)
 				}
 			}
 			d := &net.Dialer{Timeout: timeout}
@@ -716,7 +724,7 @@ func bootstrapResolveA(host string, timeout time.Duration) string {
 		return ""
 	}
 	for _, dns := range bootstrapDNSes {
-		ans, err := forwardUDP(dns, q, timeout)
+		ans, err := forwardUDP(dns, q, timeout/time.Duration(len(bootstrapDNSes)))
 		if err != nil {
 			continue
 		}
@@ -731,12 +739,19 @@ func bootstrapResolveA(host string, timeout time.Duration) string {
 
 // forwardUDP 裸 UDP 查询（bootstrap 专用，不递归进 forwardDNSQuery）。
 func forwardUDP(server string, query []byte, timeout time.Duration) ([]byte, error) {
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(server, "53"), timeout)
+	return exchangeUDP(net.JoinHostPort(server, "53"), query, time.Now().Add(timeout))
+}
+
+func exchangeUDP(addr string, query []byte, deadline time.Time) ([]byte, error) {
+	d := net.Dialer{Deadline: deadline}
+	conn, err := d.Dial("udp", addr)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
@@ -960,12 +975,15 @@ var hookLogf = func(format string, args ...any) {
 // runDNSHookServer 前台跑 forwarder（阻塞）。stop 由信号/CLI pid kill。
 // dnsHookServer 的策略锁避免旧上游查询在规则刷新后重新写回旧缓存/租约。
 type dnsHookServer struct {
-	gate    sync.RWMutex
-	rules   *dnsHookRules
-	pins    *pcProxySession
-	cache   *dnsRespCache
-	forward func(string, []byte, time.Duration) ([]byte, error)
-	tun     func() string
+	pool       dnsPool
+	bound      string
+	boundIndex int
+	gate       sync.RWMutex
+	rules      *dnsHookRules
+	pins       *pcProxySession
+	cache      *dnsRespCache
+	forward    func(string, []byte, time.Duration) ([]byte, error)
+	tun        func() string
 	// 云端清单刷新节奏（零值 = 生产默认，见 runBaselineRefreshLoop）。
 	// 测试注入小值以压缩退避时间。
 	baselineSteady    time.Duration
@@ -984,7 +1002,7 @@ func (s *dnsHookServer) refresh(fresh *dnsHookRules, now time.Time) error {
 	fresh.mu.RLock()
 	copyRules := &dnsHookRules{
 		proxied: fresh.proxied, direct: fresh.direct, presetIPs: fresh.presetIPs, customIPs: fresh.customIPs,
-		foreign: fresh.foreign, domestic: fresh.domestic, signature: fresh.signature,
+		peers: fresh.peers, foreign: fresh.foreign, domestic: fresh.domestic, signature: fresh.signature,
 	}
 	fresh.mu.RUnlock()
 	if st, err := LoadProxyState(); err == nil && st != nil && st.Desktop != nil && st.Desktop.GlobalMode && st.Desktop.Enabled && st.Desktop.DNSEnabled && s.tun() != "" {
@@ -998,17 +1016,25 @@ func (s *dnsHookServer) refresh(fresh *dnsHookRules, now time.Time) error {
 	s.gate.Lock()
 	defer s.gate.Unlock()
 	changed := !reflect.DeepEqual(fresh.globalPrefixes, s.rules.globalPrefixes) || fresh.blockSignature != s.rules.blockSignature || fresh.signature != s.rules.signature || !reflect.DeepEqual(fresh.foreign, s.rules.foreign) || !reflect.DeepEqual(fresh.domestic, s.rules.domestic)
+	tun := s.tun()
+	idx := hookIndex(tun)
+	if changed || tun != s.bound || idx != s.boundIndex {
+		s.boundIndex = idx
+		s.pool.reset()
+		hookLogf("binding tun=%s peers=%v", tun, fresh.peers)
+		s.bound = tun
+	}
 	if changed {
-		// 上游/规则变化时，旧应答不能再为新规则授权。域名租约在同一临界区清理。
+		// 出口切换保留仍符合策略的租约，缓存应答必须重新获取。
 		s.cache = newDNSRespCache()
-		if !reflect.DeepEqual(fresh.foreign, s.rules.foreign) {
+		if !reflect.DeepEqual(fresh.foreign, s.rules.foreign) && reflect.DeepEqual(fresh.peers, s.rules.peers) {
 			s.pins.mu.Lock()
 			s.pins.Domains = map[string]map[string]time.Time{}
 			s.pins.mu.Unlock()
 		}
 		s.rules = fresh
 	}
-	return s.pins.sync(s.rules, s.tun(), now)
+	return s.pins.sync(s.rules, tun, now)
 }
 
 // newConfiguredHookServer 组装钩子服务：策略规则 + 广告拦截 + 钉扎会话。
@@ -1101,6 +1127,9 @@ func serveDNSHook(server *dnsHookServer, listen string, done <-chan struct{}) er
 		if err := server.refresh(rules, time.Now()); err != nil {
 			hookLogf("restore: %v", err)
 		}
+		server.publishHealth()
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
 		t := time.NewTicker(10 * time.Second)
 		defer t.Stop()
 		tunMisses := 0
@@ -1108,6 +1137,17 @@ func serveDNSHook(server *dnsHookServer, listen string, done <-chan struct{}) er
 			select {
 			case <-stop:
 				return
+			case <-tick.C:
+				requested := os.Remove(dnsHookPIDFile()+".refresh") == nil
+				server.gate.RLock()
+				bound, index := server.bound, server.boundIndex
+				server.gate.RUnlock()
+				if tun := server.tun(); tun != "" && (requested || tun != bound || hookIndex(tun) != index) {
+					if err := server.refresh(newHookRulesFromPolicy(), time.Now()); err != nil {
+						hookLogf("rebind: %v", err)
+					}
+				}
+				server.publishHealth()
 			case <-t.C:
 				if server.tun() == "" {
 					// 隧道探测会瞬时失败（网络抖动、接口重建）。单次失败就关监听
@@ -1136,6 +1176,7 @@ func serveDNSHook(server *dnsHookServer, listen string, done <-chan struct{}) er
 		case <-stop:
 		}
 	}()
+	lanes := [2]chan struct{}{make(chan struct{}, 128), make(chan struct{}, 128)}
 	buf := make([]byte, 65535)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
@@ -1148,8 +1189,24 @@ func serveDNSHook(server *dnsHookServer, listen string, done <-chan struct{}) er
 			}
 		}
 		query := append([]byte{}, buf[:n]...)
-		workers.Add(1)
-		go func() { defer workers.Done(); _, _ = pc.WriteTo(server.answer(query), addr) }()
+		name, err := parseDNSQuestion(query)
+		if err != nil {
+			continue
+		}
+		lane := lanes[0]
+		server.gate.RLock()
+		if server.rules.shouldPin(name) {
+			lane = lanes[1]
+		}
+		server.gate.RUnlock()
+		select {
+		case lane <- struct{}{}:
+			workers.Add(1)
+			go func() { defer workers.Done(); defer func() { <-lane }(); _, _ = pc.WriteTo(server.answer(query), addr) }()
+		default:
+			_, _ = pc.WriteTo(dnsFailure(query), addr)
+		}
+
 	}
 }
 
@@ -1163,22 +1220,14 @@ func (s *dnsHookServer) answer(query []byte) []byte {
 	if s.rules.block.blocked(qname) {
 		return dnsBlockedAnswer(query)
 	}
-	key := dnsCacheKey(qname, queryType(query))
+	return s.sharedAnswer(qname, dnsCacheKey(qname, queryType(query)), query)
+}
+
+func (s *dnsHookServer) resolve(qname, key string, query []byte) []byte {
 	answer, expires := s.cache.getWithExpiry(key, binary.BigEndian.Uint16(query[:2]))
 	cached := answer != nil
 	if answer == nil {
-		for _, up := range s.rules.upstreamsFor(qname) {
-			ans, err := s.forward(up, query, 4*time.Second)
-			if err == nil && len(ans) >= 12 && ans[2]&0x80 != 0 && binary.BigEndian.Uint16(ans[:2]) == binary.BigEndian.Uint16(query[:2]) {
-				// A reachable but unhealthy resolver must also fall back to the peer.
-				rcode := ans[3] & 15
-				if rcode == 2 || rcode == 5 {
-					continue
-				}
-				answer = ans
-				break
-			}
-		}
+		answer = s.lookup(qname, query)
 	}
 	if answer == nil {
 		return dnsFailure(query)
@@ -1263,6 +1312,13 @@ func LoadDNSHookPins() []string {
 }
 
 // hookTunDevice 从 bundle 反推隧道口；失败返回空。
+func hookIndex(dev string) int {
+	if iface, err := hookInterface(dev); err == nil {
+		return iface.Index
+	}
+	return 0
+}
+
 func hookTunDevice() string {
 	env, err := loadBundleEnvelope()
 	if err != nil || env == nil {
@@ -1372,7 +1428,7 @@ func cmdProxyDNSHookUnlocked(args []string) int {
 		}
 		return 0
 	case "status":
-		return dnsHookStatus()
+		return dnsHookStatus(len(args) > 1 && args[1] == "--json")
 	default:
 		fmt.Fprintf(os.Stderr, "dns-hook: 未知子命令 %q\n", args[0])
 		return 2
@@ -1441,6 +1497,7 @@ func dnsHookStartUnlocked(listen string) int {
 	}
 	// 父进程：已运行则提示
 	if pid := readHookPID(); pid > 0 && processAlive(pid) {
+
 		fmt.Printf("dns-hook 已在运行 pid=%d\n", pid)
 		return 0
 	}
@@ -1721,7 +1778,7 @@ func watchDNSHook(listen string) int {
 	}
 }
 
-func dnsHookStatus() int {
+func dnsHookStatus(asJSON bool) int {
 	pid := readHookPID()
 	alive := pid > 0 && processAlive(pid)
 	pins := newPCProxySession()
@@ -1731,7 +1788,7 @@ func dnsHookStatus() int {
 	routesOnly := alive && pcRoutesReady(pid)
 	state := accelerationStateReady(DNSHookWanted(), alive, liveHookTunDevice() != "",
 		accelerationNodeReady(), routesOnly || dnsResolutionReady())
-	if routesOnly {
+	if routesOnly && !asJSON {
 		fmt.Println("routes_only=true")
 	}
 	if alive && !routesOnly {
@@ -1753,6 +1810,17 @@ func dnsHookStatus() int {
 		}
 	}
 	active := alive && state == "running"
+	if asJSON {
+		var h hookHealth
+		raw, _ := os.ReadFile(dnsHookPIDFile() + ".health")
+		if json.Unmarshal(raw, &h) != nil || h.PID != pid || !alive || routesOnly {
+			h = hookHealth{}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"pid": pid, "alive": alive, "active": active, "state": state, "routes_only": routesOnly, "tun": liveHookTunDevice(), "bound_tun": h.Tun, "upstreams": h.Upstreams, "updated_unix": h.Updated, "last_error": pins.LastError}); err != nil {
+			return 1
+		}
+		return 0
+	}
 	fmt.Printf("dns-hook: pid=%d alive=%v wanted=%v state=%s active=%v listen_default=%s pins=%d domains=%d routes=%d\n",
 		pid, alive, DNSHookWanted(), state, active, DNSHookListenDefault, len(LoadDNSHookPins()), len(pins.Domains), len(pins.Routes))
 	// 出口探测（加速启用时每 15s）；未启用/无出口时输出空目标行。
