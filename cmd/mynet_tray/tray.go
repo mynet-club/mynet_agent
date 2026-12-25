@@ -16,7 +16,7 @@ package main
 // 不需要托盘以登录用户身份去碰 root 的系统级 home）。裁决与理由见
 // docs/TRAY_T0_BASELINE.md §6 D13。
 //
-// 轮询：每 3s 探一次本机 API，事件喂给 FSM；FSM 发出的 Action 再去打
+// 轮询：每 2s 探一次本机 API，事件喂给 FSM；FSM 发出的 Action 再去打
 // mynetd 的 command 面（启停隧道）。「退出应用」会停隧道并退出 mynetd
 // （2026-10-28 用户裁定）。
 // UI 不自己判状态（判据只在 fsm.go）。
@@ -42,7 +42,7 @@ import (
 )
 
 const (
-	pollInterval = 3 * time.Second
+	pollInterval = 2 * time.Second
 	startWait    = 20 * time.Second
 	stopWait     = 10 * time.Second
 	// cmdTimeout 必须**长于** daemon 侧的执行上限（localapi 给执行器 60s ctx）。
@@ -54,7 +54,7 @@ const (
 	// noticeTTL 一次性提示的存活时间 = 两个轮询周期。
 	// 短于一个周期会被下一次探针直接抹掉（等于没显示），
 	// 长于两个周期又会让过期提示赖在 tooltip 上冒充现状。
-	noticeTTL = 2 * pollInterval
+	noticeTTL = 6 * time.Second
 )
 
 // 本机 API 的写面。**信封不同**，不能共用一套解析：
@@ -88,7 +88,7 @@ var errInProgress = errors.New("已有操作正在进行，请稍后再试")
 
 // App 把 FSM + 探针 + 本机 API 客户端 + 菜单绑在一起。
 //
-// 并发模型：四个 goroutine 同时活着（bootSequence、3s 轮询 loop、clickLoop、
+// 并发模型：四个 goroutine 同时活着（bootSequence、2s 轮询 loop、clickLoop、
 // 以及每次启停派生的 worker），它们共写 fsm / deadline / lastOneLine。
 // 一把 mu 把这块状态收拢，配两条纪律：
 //
@@ -148,7 +148,7 @@ type App struct {
 	opSeq uint64
 	// noticeText / noticeUntil 一次性提示（自启切换结果、意图保存失败等）。
 	//
-	// **不直接 SetTooltip**：tooltip 每 3s 被探针重画，直接写会立刻被冲掉，
+	// **不直接 SetTooltip**：tooltip 每 2s 被探针重画，直接写会立刻被冲掉，
 	// 用户点了却什么都看不到（P3:114「点击失败可见」）。存进状态、由渲染路径
 	// 带上、到点自动消失，才留得住。
 	noticeText        string
@@ -720,7 +720,7 @@ func (a *App) refreshOnce() {
 
 	a.fsm.On(ev)
 	a.mu.Unlock()
-	// 稳态先推主菜单渲染，加速子菜单放后台单飞刷新，避免 3s 轮询被两次串行 HTTP 阻塞。
+	// 稳态先推主菜单渲染，加速子菜单放后台单飞刷新，避免 2s 轮询被两次串行 HTTP 阻塞。
 	a.render()
 	if p.Up && a.mAccelOn != nil && a.accelSyncInFlight.CompareAndSwap(false, true) {
 		go func() {
@@ -811,7 +811,7 @@ func (a *App) acceptPush(seq uint64) bool {
 
 // acceptIcon 图标只在态变了才推。
 //
-// 跟着 3s 轮询每轮白推一次没有意义：Windows 那条腿每次 SetIcon 都要 md5 +
+// 跟着 2s 轮询每轮白推一次没有意义：Windows 那条腿每次 SetIcon 都要 md5 +
 // stat + 一次 Shell_NotifyIcon（临时文件按内容哈希命名、缺失才写，不会堆积，
 // 但通知是实打实的系统调用）；darwin 那条腿是一次主线程派发。
 func (a *App) acceptIcon(k iconKind) bool {
@@ -920,7 +920,7 @@ func (a *App) push(v view) {
 
 // notice 一次性提示（自启切换结果、意图保存失败等），活 noticeTTL 后自动消失。
 //
-// 存进状态、由渲染路径带上，而不是直接 SetTooltip：tooltip 每 3s 被探针重画，
+// 存进状态、由渲染路径带上，而不是直接 SetTooltip：tooltip 每 2s 被探针重画，
 // 直写会立刻被冲掉，用户点了却什么都看不到（P3:114「点击失败可见」）。
 // 文案固定不带 OS 原始 error —— 里面常是绝对路径，既不脱敏又会被 clamp 截断。
 func (a *App) notice(text string) {

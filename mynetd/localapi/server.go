@@ -42,6 +42,8 @@ type Config struct {
 }
 
 type Server struct {
+	xfer                  xferService
+	runtimeReads          runtimeReads
 	desktopLogins         sync.Map // 一次性 state -> *desktopLogin；不落盘
 	network               networkService
 	UpgradeCheckAgent     func() (UpgradeStatusResponse, error)
@@ -174,7 +176,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/gui/", s.handleGUI) // mynet_gui 控制台（API 走 relay）
 	// 向导端点是 **API 不是 UI**，不随 embed 构建标签开合：
 	// 没有内嵌 webui 的构建（D-11 的 OpenWrt 形态）照样要能被 LuCI/脚本调用。
+	s.mux.HandleFunc("/api/v1/runtime/revision", getOnly(s.runtimeRevision))
 	s.registerWizardRoutes()
+	s.registerXfer()
 	s.registerConfigRoutes()
 	s.registerProxyRoutes()
 	s.registerAccelerationRoutes()
@@ -301,6 +305,7 @@ func (s *Server) Addr() string {
 }
 
 func (s *Server) Close() error {
+	s.xfer.close()
 	s.network.close()
 	if s.srv != nil {
 		return s.srv.Close()

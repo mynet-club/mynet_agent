@@ -20,6 +20,7 @@ func (s *Server) withConfigMutation(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		defer s.configMutation.Unlock()
+		defer s.runtimeReads.invalidate()
 		next(w, r)
 	}
 }
@@ -34,6 +35,7 @@ func (s *Server) TryRunExclusive(fn func() error) bool {
 		return false
 	}
 	defer s.configMutation.Unlock()
+	defer s.runtimeReads.invalidate()
 	_ = fn()
 	return true
 }

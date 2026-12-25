@@ -10,14 +10,11 @@ import (
 // handleNodeStatus —— G3：状态计算在执行器（`mynet node-status --json`），
 // localapi 只做 HTTP 壳 + 经 Ops 取 JSON。**不 import mynet 包**（B2）。
 func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
-	if s.Ops == nil {
-		s.Ops = defaultExecMynet
-	}
 	argv := []string{"node-status", "--json"}
 	if r.URL.Query().Get("activity") == "1" {
 		argv = append(argv, "--activity")
 	}
-	out, err := s.Ops(argv)
+	out, err := s.readOps(argv)
 	if err != nil {
 		payload := map[string]any{"success": false, "message": err.Error()}
 		if m, ok := out.(map[string]any); ok {

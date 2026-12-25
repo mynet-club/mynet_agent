@@ -27,6 +27,7 @@ import (
 	"github.com/mynet-club/mynet_agent/mynet/driver"
 	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/domain"
+	"github.com/mynet-club/mynet_agent/shared/proxysync"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 

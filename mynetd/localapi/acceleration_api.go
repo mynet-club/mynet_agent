@@ -322,7 +322,7 @@ func (s *Server) handleAccelerationStatus(w http.ResponseWriter, r *http.Request
 	}
 	data := map[string]any{"config": st.Desktop}
 	if s.Ops != nil {
-		out, opErr := s.Ops([]string{"proxy", "dns-hook", "status"})
+		out, opErr := s.readOps([]string{"proxy", "dns-hook", "status"})
 		if opErr != nil {
 			data["runtime"] = map[string]any{"state": "unknown", "message": opErr.Error()}
 		} else if envelope, ok := out.(map[string]any); ok {

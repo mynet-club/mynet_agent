@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+case "${XFER_LINUX_ARCH:?}" in
+    amd64) triple=x86_64-linux-gnu ;;
+    arm64) triple=aarch64-linux-gnu ;;
+    *) exit 1 ;;
+esac
+root=${XFER_SYSROOT:?provide absolute path to prepared glibc 2.31 sysroots}/$XFER_LINUX_ARCH
+case "$root" in /*) ;; *) exit 1 ;; esac
+cc=${XFER_CC:-$triple-gcc}
+lib=$root/usr/lib/$triple
+test -f "$lib/crt1.o" && test -f "$root/lib/$triple/libc-2.31.so" || {
+    echo "Missing glibc 2.31 sysroot: $root" >&2; exit 1
+}
+unset CPATH C_INCLUDE_PATH LIBRARY_PATH
+exec "$cc" --sysroot="$root" -B"$lib/" -L"$lib" -L"$root/lib/$triple" -L"$root/usr/lib/gcc/$triple/10" \
+    -nostdinc -isystem "$("$cc" -print-file-name=include)" \
+    -isystem "$root/usr/include/$triple" -isystem "$root/usr/include" \
+    -static-libgcc "$@"
