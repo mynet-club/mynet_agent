@@ -5,13 +5,13 @@
 ## 输入和权限
 
 - 本机工作区为 /Users/arthur/Devel/WorkSpaceAI/mynet-club。先读根及相关仓 AGENTS.md、mynet_ctl/docs/knowledge-base/AGENTS.md §1.10 和 mynet_agent/docs/P69_HANDOFF.md 的签名、构建及恢复约束。只在本机改源码与提交。只读回查 CTL Beta 在线签名索引、实际 P6.10 各仓提交和构建记录。候选 0.5.0-rc.19，已占用则顺延到全目标未占用 RC，全部变更索引 sequence 递增。
-- 当前工作区 HEAD 分别为 mynet_agent a813d0e、mynet_gui da81501、mynet_api 270958f，混有未提交的 P6.10，不能当作线上冻结提交。用独立同级工作树以已部署 P6.10 为基线，只移植以下 Xfer 变更。不得清理或暂存用户工作树。确认实际基线，缺失时先报告。
-- mynet_xfer 尚无首次提交。独立冻结 .gitignore、Cargo.toml、Cargo.lock、crates 和 fixtures，排除 target、运行数据、真实凭据。Agent 仅含 mynetd/localapi/xfer*.go、server.go 的 Xfer 字段、注册及关闭、scripts/build-xfer.sh、scripts/prepare-xfer-glibc231.sh、scripts/xfer-glibc231.sha256、scripts/xfer-linux-cc（保留可执行位）、scripts/check-xfer-linux.sh、scripts/package-v2.sh、cmd/mynet-pack/main.go 的 Xfer 变更。GUI 仅含 src/pages/social/FriendsPage.vue、src/components/social/FriendXferPanel.vue、src/services/xfer。API 包括 VPN 路由、XferController、XferTicketService、XferControllerTest、config/mynet.php 中 Xfer 配置。排除 mynet_desktop 的 Tauri Xfer 分支和任何无关工作。记录四仓完整 SHA、tree、构建版本和依赖来源。
+- 使用已合入本地 main 的冻结提交，在独立同级工作树构建。mynet_agent 5645f20b8d46f7b11810d7ecc194464d30dc42e6，mynet_gui 257a92596f03d75b93464ad772fa68ec596d1f96，mynet_api 5847c5fee847dfadbe9cf819f38d09e8fd871872，mynet_xfer 3c47b2512b1345f92b04fae46c017c40b3d9fedd。对照线上 P6.10 核实差异，发现无关变更先报告。不得清理或暂存用户工作树。
+- GUI 包含两项 UTC 集成测试的类型修复和共享测试辅助文件，不改变 UTC 运行逻辑。旧 GUI 发布分支缺少该修复，按上述提交重新生成构建清单和产物。排除 mynet_desktop 的 Tauri Xfer 原型、运行数据和真实凭据。记录四仓完整 SHA、tree、构建版本和依赖来源。
 - API 需先兼容上线 /api/v1/social/xfer 和 /api/v1/xfer，确认现有网关转发 social 路径及生产独立 Ed25519 签发配置。不输出任何凭据。服务端部署、签名、Beta 切换及测试设备操作以用户授权为限。未授权的外部动作停在对应边界。禁止改生产业务数据、向用户设备推送或安装。
 
 ## 构建和门禁
 
-1. 本机执行定向测试。Rust 用 cargo test --workspace --locked。API 在 testing 和 SQLite 内存库运行 vendor/bin/phpunit app/Modules/VPN/tests/Feature/Api/XferControllerTest.php。GUI 运行 npm run test:unit、vue-tsc --noEmit、npm run build:embed。核对全量类型检查原有的两个 p66Utc 集成测试问题，按实际门禁处理，不得将失败标为通过。Agent 运行 go test ./mynet/upgrade ./cmd/mynet-pack ./gateway/relaypolicy。按脚本生成宿主 Rust 静态库后设置 CGO_LDFLAGS=-L<库目录>，运行 go test -race -tags mynet_xfer ./mynetd/localapi -run '^TestXfer' 及完整 LocalAPI、cmd/mynetd 测试。
+1. 本机执行定向测试。Rust 用 cargo test --workspace --locked。API 在 testing 和 SQLite 内存库运行 vendor/bin/phpunit app/Modules/VPN/tests/Feature/Api/XferControllerTest.php。GUI 运行 npm run test:unit、vue-tsc --noEmit、npm run build:embed。全量类型检查必须通过。Agent 运行 go test ./mynet/upgrade ./cmd/mynet-pack ./gateway/relaypolicy。按脚本生成宿主 Rust 静态库后设置 CGO_LDFLAGS=-L<库目录>，运行 go test -race -tags mynet_xfer ./mynetd/localapi -run '^TestXfer' 及完整 LocalAPI、cmd/mynetd 测试。
 2. 将已冻结干净源码及独立 Git 元数据用 rsync 单向同步到 root@192.168.100.20 的 /opt/mynet-club/artifacts/ 新建私有批次，保持同级仓布局。编译机只构建、测试、签名和打包，不编辑源码、不提交、不反向同步源码。编译机不可用则报告。192.168.0.5 是 Windows 测试机。
 3. 导出 XFER_SOURCE 为该批次 mynet_xfer 绝对路径，XFER_COMMIT 为其 40 位完整提交。使用隔离 Rust 工具链并确认 aarch64-apple-darwin、x86_64-apple-darwin、x86_64-pc-windows-gnu、aarch64-unknown-linux-gnu、x86_64-unknown-linux-gnu。macOS 用 osxcross 与 13.0 部署目标，Windows 用 MinGW，Linux amd64、arm64 都按 glibc 2.31 基线动态链接系统库。Rust Xfer、SQLite 和传输核心静态集成到 mynetd，不分发额外 .so。纯 Go 的 mynet 和 Updater 保持原构建方式。不要复用测试产物。
 
