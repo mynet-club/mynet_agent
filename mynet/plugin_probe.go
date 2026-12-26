@@ -118,12 +118,18 @@ func probeStatus() int {
 		fmt.Fprintln(os.Stderr, "策略格式错误")
 		return 1
 	}
-	if left := until - time.Now().Unix(); left > 0 && left <= 45 {
-		fmt.Printf("策略包含 %d 对节点，剩余 %d 秒\n", count, left)
-	} else {
-		fmt.Println("策略已过期或超出有效期")
-	}
+	fmt.Println(probePolicyStatus(count, until-time.Now().Unix()))
 	return 0
+}
+
+func probePolicyStatus(count int, left int64) string {
+	if count == 0 && left <= 45 {
+		return "暂无探测任务，等待心跳刷新"
+	}
+	if count > 0 && left > 0 && left <= 45 {
+		return fmt.Sprintf("策略包含 %d 对节点，剩余 %d 秒", count, left)
+	}
+	return "策略已过期或超出有效期"
 }
 
 func applyProbe() int {
