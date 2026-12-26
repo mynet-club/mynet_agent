@@ -157,11 +157,18 @@ type GnbRoute struct {
 	ProxyFallback bool   `json:"proxy_fallback,omitempty"`
 }
 
+// OrdinaryDiscovery is a positive list for mixed signed and ordinary discovery.
+type OrdinaryDiscovery struct {
+	Servers []string `json:"servers"`
+	Peers   []string `json:"peers"`
+}
+
 // GnbDiscovery index / 静态 endpoint / forward 候选。
 type GnbDiscovery struct {
-	IndexServers []string          `json:"index_servers,omitempty"`
-	StaticNodes  []GnbEndpointHint `json:"static_nodes,omitempty"`
-	ForwardNodes []string          `json:"forward_nodes,omitempty"` // 旧 mesh f 列表；proxy 插件不用（出口=下一跳）
+	Ordinary     *OrdinaryDiscovery `json:"ordinary,omitempty"`
+	IndexServers []string           `json:"index_servers,omitempty"`
+	StaticNodes  []GnbEndpointHint  `json:"static_nodes,omitempty"`
+	ForwardNodes []string           `json:"forward_nodes,omitempty"` // 旧 mesh f 列表；proxy 插件不用（出口=下一跳）
 }
 
 // GnbEndpointHint address.conf 角色 + 初始 endpoint。运行时 learned endpoint 只进 Status。

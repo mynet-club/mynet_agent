@@ -356,7 +356,7 @@ func driverConfFingerprint() string {
 }
 
 func driverConfFingerprintOf(dir string) string {
-	names := []string{"node.conf", "route.conf", "address.conf", "proxy.conf"}
+	names := []string{"node.conf", "route.conf", "address.conf", "ordinary.conf", "proxy.conf"}
 	h := sha256.New()
 	for _, n := range names {
 		b, err := os.ReadFile(filepath.Join(dir, n))

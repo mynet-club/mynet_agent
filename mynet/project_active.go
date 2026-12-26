@@ -464,7 +464,7 @@ func jsonUnmarshal(b []byte, v any) error {
 // warnHandEdits C5：driver/** 是 Apply 投影，手改会被覆盖。
 // 只告警不阻断 —— 阻断会让「改了 intent 再 apply」变麻烦；真相源在 conf/**。
 func warnHandEdits(confDir string) {
-	for _, name := range []string{"node.conf", "route.conf", "address.conf", "proxy.conf"} {
+	for _, name := range []string{"node.conf", "route.conf", "address.conf", "ordinary.conf", "proxy.conf"} {
 		p := filepath.Join(confDir, name)
 		st, err := os.Stat(p)
 		if err != nil {

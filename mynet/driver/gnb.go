@@ -260,6 +260,19 @@ func (d *GNBDriver) WriteIntent(g *domain.GnbIntent) error {
 		return err
 	}
 
+	ordinary, err := renderOrdinary(g)
+	if err != nil {
+		return err
+	}
+	// Clear stale permissions before changing the identity or host map.
+	path := filepath.Join(d.ConfDir, "ordinary.conf")
+	if ordinary == "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else if err := writeFile0600(path, []byte(ordinary)); err != nil {
+		return err
+	}
 	if err := writeFile0600(d.ConfDir+"/node.conf", []byte(RenderGNBNodeConf(g))); err != nil {
 		return err
 	}

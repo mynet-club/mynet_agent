@@ -129,6 +129,11 @@ func livePCGlobalPrefixes() ([]string, error) {
 			for _, v := range d.IndexServers {
 				except = append(except, pcTransportIPs("address "+v)...)
 			}
+			if d.Ordinary != nil {
+				for _, v := range d.Ordinary.Servers {
+					except = append(except, pcTransportIPs("address "+v)...)
+				}
+			}
 			for _, v := range d.StaticNodes {
 				except = append(except, pcTransportIPs("address "+v.Endpoint)...)
 			}
