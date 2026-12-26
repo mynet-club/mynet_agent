@@ -311,6 +311,7 @@ type session struct {
 	refresh, beat, report chan struct{}
 	mu                    sync.RWMutex
 	state                 Status
+	lastRebind            time.Time
 }
 
 func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64, onAuthReload func()) *session {
@@ -381,6 +382,22 @@ func (r *Runtime) Status() Status {
 		return Status{}
 	}
 	return st
+}
+
+// NetworkRebound refreshes the network epoch through the normal authenticated
+// heartbeat worker. It never changes the VPN state or extends a local grant.
+func (r *Runtime) NetworkRebound(generation uint64) {
+	s := r.active.Load()
+	if s == nil || !s.current() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.active.Load() != s || generation != s.state.Generation || !s.state.VPN.Running || time.Since(s.lastRebind) < 5*time.Second {
+		return
+	}
+	s.lastRebind = time.Now()
+	s.signal(s.beat)
 }
 
 func (r *Runtime) UpdateVPN(generation uint64, st VPNStats) {

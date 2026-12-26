@@ -239,7 +239,23 @@ func TestHeartbeatWaitsForControl(t *testing.T) {
 	}
 	close(grant)
 	awaitSignal(t, beats)
+	gen := r.Status().Generation
+	r.NetworkRebound(gen + 1)
+	select {
+	case <-beats:
+		t.Fatal("stale generation woke heartbeat")
+	case <-time.After(150 * time.Millisecond):
+	}
+	r.NetworkRebound(gen)
+	awaitSignal(t, beats)
+	r.NetworkRebound(gen)
+	select {
+	case <-beats:
+		t.Fatal("duplicate rebind woke heartbeat")
+	case <-time.After(150 * time.Millisecond):
+	}
 	r.Stop()
+	r.NetworkRebound(gen)
 	awaitSignal(t, released)
 	t.Log("VPN start queued until grant, lease released after Stop")
 }
