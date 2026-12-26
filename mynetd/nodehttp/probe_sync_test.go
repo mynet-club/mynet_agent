@@ -96,3 +96,30 @@ func TestProbeSyncOrdinaryAndFlood(t *testing.T) {
 		t.Fatal("hint budget", n)
 	}
 }
+
+func TestProbeSyncExcludesUTCExportAndBlocked(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	for file, data := range map[string]string{
+		"probe.enabled": "probe-v1+native\n",
+		"probe.need":    fmt.Sprintf("need-v1 %d 3 4 5 +6", now.Unix()),
+		"utc.status":    "status-v1 scope inst 2 boot 1 1 RUNNING 9\npeer 3 11 1 APPLIED POLICY_LOADED x y\npeer 4 12 1 BLOCKED REQUIRES_NEW_GENERATION x y\npeer 5 13 1 APPLIED EXPLICIT_DIRECT x y\npeer 6 14 1 APPLIED POLICY_LOADED x y\npeer 7 15 1 APPLIED POLICY_LOADED x y\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	need, done, _, ok := readDemand(dir, now)
+	if !ok || fmt.Sprint(need) != "[5]" || fmt.Sprint(done) != "[6 3 4 7]" {
+		t.Fatal(need, done)
+	}
+	until := now.Unix() + 30
+	raw := fmt.Sprintf(`{"until":%d,"pairs":[{"A":2,"B":3,"ticket":1},{"A":4,"B":2,"ticket":2},{"A":2,"B":5,"ticket":3}]}`, until)
+	if err := installProbe(dir, "2", raw, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "probe.policy"))
+	if err != nil || string(data) != fmt.Sprintf("probe-v2 %d 1\n2 5 3\n", until) {
+		t.Fatal(string(data), err)
+	}
+}

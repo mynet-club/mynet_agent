@@ -111,5 +111,50 @@ func readDemand(dir string, now time.Time) (need, done []string, sample string, 
 			need = filtered
 		}
 	}
+	// Done cancels scheduling from either endpoint, including pool matches.
+	// Never let an excluded peer consume a need slot or cause fast polling.
+	excluded := utcOwnedPeers(dir)
+	if len(excluded) > 0 {
+		filtered := need[:0]
+		for _, id := range need {
+			if !excluded[id] {
+				filtered = append(filtered, id)
+			}
+		}
+		need = filtered
+		for _, id := range done {
+			delete(excluded, id)
+		}
+		ids := make([]string, 0, len(excluded))
+		for id := range excluded {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		done = append(done, ids[:min(len(ids), 32-len(need)-len(done))]...)
+	}
 	return need, done, sample, true
+}
+
+// Local status can only suppress Probe. GNB independently enforces UTC at send time.
+// Explicit direct mode has already handed ownership back to the native path.
+func utcOwnedPeers(dir string) map[string]bool {
+	data, err := os.ReadFile(filepath.Join(dir, "utc.status"))
+	if err != nil || !bytes.HasPrefix(data, []byte("status-v1 ")) {
+		return nil
+	}
+	peers := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "peer ") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 8 || (f[4] == "APPLIED" && f[5] == "EXPLICIT_DIRECT") {
+			continue
+		}
+		id, e := strconv.ParseInt(f[1], 10, 64)
+		if e == nil && id > 0 && strconv.FormatInt(id, 10) == f[1] {
+			peers[f[1]] = true
+		}
+	}
+	return peers
 }
