@@ -50,6 +50,7 @@ func TestIsPong(t *testing.T) {
 // 但一条下发都收不到」。判据：pong 超时 → WebSocketDialer 返回错误 → Run 重连
 // → 重连触发 OnConnect 补拉。
 func TestSilentConnectionIsDroppedByIdleTimeout(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -93,6 +94,7 @@ func TestSilentConnectionIsDroppedByIdleTimeout(t *testing.T) {
 
 // 有事件下行（哪怕没 pong）也算活着：繁忙期误判断开会把连接打摆子。
 func TestDownstreamFramesKeepConnectionAlive(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {

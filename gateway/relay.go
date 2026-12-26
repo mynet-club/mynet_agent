@@ -108,11 +108,13 @@ func (s *Server) relayProxy(target *url.URL) *httputil.ReverseProxy {
 			proxy.SetXForwarded()
 			req.URL = target
 			req.Host = target.Host
+			s.forwardEntry(req)
 			// 出站请求由 http.Client 重新计算，留着会报
 			// "http: Request.RequestURI can't be set in client requests"。
 			req.RequestURI = ""
 		},
-		FlushInterval: -1,
+		ModifyResponse: s.probeResponse,
+		FlushInterval:  -1,
 		Transport: &http.Transport{
 			ResponseHeaderTimeout: 3 * time.Minute,
 		},

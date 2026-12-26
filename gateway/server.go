@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/gateway/probecoord"
 	"net"
 	"net/http"
 	"strings"
@@ -299,7 +300,14 @@ const (
 
 // Server HTTP 入口
 type Server struct {
-	reg *Registry
+	AutoProbe   bool
+	scheduler   probecoord.Scheduler
+	feed        probeFeed
+	Probes      probecoord.Table
+	SampleUDP   bool
+	ProbeHost   string
+	EntrySecret string
+	reg         *Registry
 	// Upstream 后端的内网地址（部署配置，不下发）
 	Upstream string
 	// InternalToken 后端 ↔ gateway 的运维鉴权（**不是**节点鉴权）
@@ -329,10 +337,11 @@ func (s *Server) Registry() *Registry { return s.reg }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
-	mux.HandleFunc("/v1/node/connect", s.handleNodeConnect)
+	mux.HandleFunc("/v1/gateway/preflight", s.fromEntry(s.handleProbe))
+	mux.HandleFunc("/v1/node/connect", s.fromEntry(s.handleNodeConnect))
 	mux.HandleFunc("/v1/presence/", s.handlePresence)
 	mux.HandleFunc("/v1/notify", s.handleNotify)
-	mux.HandleFunc("/v1/relay", s.handleRelay) // C-7 用户面入口
+	mux.HandleFunc("/v1/relay", s.fromEntry(s.handleRelay)) // C-7 用户面入口
 	return s.withVerifiedHook(mux)
 }
 
@@ -447,3 +456,6 @@ func internalTokenOK(r *http.Request, want string) bool {
 	const prefix = "Bearer "
 	return len(auth) > len(prefix) && strings.HasPrefix(auth, prefix) && auth[len(prefix):] == want
 }
+
+// RequireProbeNAT configures automatic grants before serving requests.
+func (s *Server) RequireProbeNAT(enabled bool) { s.scheduler.RequireNAT = enabled }

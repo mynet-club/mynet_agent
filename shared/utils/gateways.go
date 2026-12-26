@@ -32,6 +32,11 @@ import (
 // ⚠️ 各调用方必须走本函数或 ResolveGateways，禁止各自 os.Getenv ——
 // relay 曾只读 env+agent.json 漏掉 gateways.json，登录中继 502（2026-10-12 .178 实测）。
 func ExplicitGateways() (list []string, source string, ok bool) {
+	if ws, err := LockedGateway(); ws != "" {
+		return []string{ws}, "policy", true
+	} else if err != nil {
+		return nil, "invalid-policy", false
+	}
 	// 1. 环境变量（调试/容器临时覆盖，高优先级）
 	if v := os.Getenv("MYNET_GATEWAYS"); v != "" {
 		return splitGateways(v), "env", true
@@ -50,6 +55,12 @@ func ExplicitGateways() (list []string, source string, ok bool) {
 // ResolveGateways 解析网关列表（已 Normalize）。
 // 返回 (list, source, err)。source: env | gateways.json | agent.json | empty。
 func ResolveGateways() (list []string, source string, err error) {
+	if ws, e := LockedGateway(); e != nil || ws != "" {
+		if e != nil {
+			return nil, "policy", e
+		}
+		return []string{ws}, "policy", nil
+	}
 	if list, src, ok := ExplicitGateways(); ok {
 		return list, src, nil
 	}
@@ -141,6 +152,9 @@ func SaveGateways(list []string) error {
 	}
 	if len(clean) == 0 {
 		return fmt.Errorf("网关列表不能为空")
+	}
+	if ws, e := LockedGateway(); e != nil || ws != "" && (len(clean) != 1 || clean[0] != ws) {
+		return errPolicy
 	}
 	target := GatewaysFile()
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

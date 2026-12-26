@@ -92,6 +92,11 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 				req.Header.Add(k, v)
 			}
 		}
+		if strings.SplitN(rawPath, "?", 2)[0] == "/api/v1/system/zone-context" {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("X-Node-Signature")
+		}
 		if authToken != "" {
 			req.Header.Set("Authorization", "Bearer "+authToken)
 			if fp := s.fingerprint(); fp != "" {
@@ -125,8 +130,8 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	if isStream {
 		timeout = aiStreamRelayTimeout
 	}
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Do(proxyReq)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Timeout: timeout}
+	resp, err := utils.GatewayDo(client, proxyReq)
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"success": false, "message": "gateway relay 失败: " + err.Error()})
 		return
@@ -134,7 +139,7 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode == http.StatusUnauthorized && injectedCred != nil && injectedCred.RefreshToken != "" && !isStream {
 		if refreshed, ok := s.refreshLocalCredential(r.Context(), injectedCred); ok && refreshed != nil && refreshed.Token != "" && creds.SameAccount(refreshed, injectedCred) {
 			if retryReq, rErr := buildProxyReq(refreshed.Token, refreshed.TenantID); rErr == nil {
-				if retryResp, dErr := client.Do(retryReq); dErr == nil {
+				if retryResp, dErr := utils.GatewayDo(client, retryReq); dErr == nil {
 					resp.Body.Close()
 					resp = retryResp
 				}
@@ -190,7 +195,7 @@ func isPublicRelayAuthPath(rawPath string) bool {
 		p = p[:idx]
 	}
 	switch p {
-	case "/api/v1/auth/login",
+	case "/api/v1/system/zone-context", "/api/v1/auth/login",
 		"/api/v1/auth/register",
 		"/api/v1/auth/refresh-token",
 		"/api/v1/auth/forgot-password",

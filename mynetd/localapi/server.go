@@ -173,6 +173,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/relay", s.handleRelay)                                    // GUI→mynetd→gateway→后端平台面
 	s.mux.HandleFunc("/api/v1/ai/proxy", s.handleAIProxy)                               // 本机 BYO AI 防 CORS 流式转发
 	s.mux.HandleFunc("/api/v1/policy/remote-monitor", s.handleRemoteMonitor)            // 远程监控与指令执行策略开关
+	s.mux.HandleFunc("/api/v1/config/gateway/recovery", s.withConfigMutation(recoveryHandler(http.DefaultTransport)))
+	s.mux.HandleFunc("/api/v1/config/gateway/preflight", s.handleGatewayPreflight)
 	s.mux.HandleFunc("/api/v1/config/gateway", s.withConfigMutation(s.handleConfigGateway))
 	s.mux.HandleFunc("/gui/", s.handleGUI) // mynet_gui 控制台（API 走 relay）
 	// 向导端点是 **API 不是 UI**，不随 embed 构建标签开合：

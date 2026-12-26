@@ -30,6 +30,7 @@ func TestWsToRelayBase(t *testing.T) {
 }
 
 func TestFirstGatewayStripsWSPath(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	t.Setenv("MYNET_GATEWAYS", "wss://gw.mynet.club/v1/node/connect")
 	if got := firstGateway(); got != "https://gw.mynet.club" {
 		t.Fatalf("firstGateway()=%q want https://gw.mynet.club", got)

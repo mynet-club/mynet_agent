@@ -329,6 +329,7 @@ func TestGUIAssetsStripPrefix(t *testing.T) {
 }
 
 func TestWizardLoginGatewayTenant(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	seen := make(chan http.Header, 1)
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.Header.Clone()

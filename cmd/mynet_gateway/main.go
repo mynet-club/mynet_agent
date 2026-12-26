@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/gateway"
 	"github.com/mynet-club/mynet_agent/shared/logger"
+	"github.com/mynet-club/mynet_agent/shared/probe"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -73,6 +75,13 @@ func run(ctx context.Context, listen, upstream, internalToken string) error {
 	}
 
 	srv := gateway.NewServer(upstream, internalToken)
+	srv.EntrySecret = os.Getenv("GATEWAY_TRUSTED_ENTRY_SECRET")
+	if srv.EntrySecret != "" {
+		u, err := url.Parse(upstream)
+		if err != nil || u.Scheme != "http" || u.User != nil || !isLoopback(u.Host) || !isLoopback(listen) || len(srv.EntrySecret) < 32 {
+			return fmt.Errorf("trusted gateway requires loopback listener and HTTP loopback upstream plus entry secret of at least 32 bytes")
+		}
+	}
 	srv.SetLogger(func(format string, args ...any) {
 		logger.Info(fmt.Sprintf(format, args...))
 	})
@@ -107,6 +116,37 @@ func run(ctx context.Context, listen, upstream, internalToken string) error {
 		}
 	}()
 
+	// Explicit opt-in: HTTP reverse proxies do not forward UDP.
+	if host := os.Getenv("MYNET_GATEWAY_PROBE_BIND"); host != "" {
+		srv.ProbeHost = strings.ToLower(strings.TrimSpace(os.Getenv("MYNET_GATEWAY_PROBE_HOST")))
+		if srv.ProbeHost != "" && !probe.ValidTarget(srv.ProbeHost) {
+			return fmt.Errorf("MYNET_GATEWAY_PROBE_HOST must be probe.mynet.club or probe-<slug>.mynet.club")
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return fmt.Errorf("MYNET_GATEWAY_PROBE_BIND requires an IP address")
+		}
+		for slot, port := range []int{9101, 9102} {
+			c, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port})
+			if err != nil {
+				return fmt.Errorf("probe UDP: %w", err)
+			}
+			defer c.Close()
+			go srv.Probes.Serve(c, slot)
+		}
+		srv.SampleUDP = true
+	}
+	input, output := os.Getenv("MYNET_PROBE_GRANTS"), os.Getenv("MYNET_PROBE_POLICY")
+	srv.AutoProbe = os.Getenv("MYNET_PROBE_AUTO") == "1"
+	srv.RequireProbeNAT(os.Getenv("MYNET_PROBE_NAT") == "1")
+	if srv.AutoProbe || input != "" || output != "" {
+		if (!srv.AutoProbe && input == "") || output == "" || input == output {
+			return fmt.Errorf("probe requires distinct grants and policy paths")
+		}
+		probeCtx, cancelProbe := context.WithCancel(ctx)
+		defer cancelProbe()
+		go srv.RunProbe(probeCtx, input, output)
+	}
 	httpSrv := &http.Server{
 		Addr:              listen,
 		Handler:           srv.Handler(),

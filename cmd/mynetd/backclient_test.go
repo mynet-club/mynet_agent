@@ -334,6 +334,7 @@ func TestReportHeartbeatSurfacesFailure(t *testing.T) {
 }
 
 func TestSignerTransition(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	makeID := func(node string) *nodeIdentity {
 		priv, _, _, err := keys.GenerateNodeKeys("gnb")
 		if err != nil {

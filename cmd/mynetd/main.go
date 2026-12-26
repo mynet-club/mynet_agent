@@ -445,7 +445,7 @@ func runAgent(ctx context.Context) {
 			defer func() { jobs.Stop(); egressCache.reset() }()
 			nodeCtx := jobs.Context()
 			current := session.Current
-			hb := &heartbeatLoop{ops: execStd, egressIP: egressCache}
+			hb := &heartbeatLoop{ops: execStd}
 			inbox := newInboxWake()
 			var bundlePullDone <-chan struct{}
 			var (
@@ -469,6 +469,9 @@ func runAgent(ctx context.Context) {
 					form, selected := utils.ActiveNodeInfo()
 					if form == utils.NodeFormOnline && selected != nodeID {
 						return false
+					}
+					if selected == nodeID {
+						c.relay.ProbeDir, _ = utils.NodeRuntimePath(form, nodeID)
 					}
 					if !c.bindingMatches(nodeCtx, creds.MachineID()) || !current() {
 						logger.Warn("未确认本机配置绑定，暂停自动连接，等待重试")
@@ -838,7 +841,6 @@ type heartbeatLoop struct {
 	reporter           func(ctx context.Context, sendBody, signBody []byte) error
 	deviceInfoReporter func(ctx context.Context, payload map[string]any) error
 	deviceInfoSent     bool
-	egressIP           *egressIPCache
 
 	// metricsCached / metricsReady：启动采集结果。ready 后 beat 不再碰 ops。
 	metricsCached string
@@ -943,9 +945,8 @@ func (h *heartbeatLoop) beat(ctx context.Context) {
 		logger.Warn("heartbeat metrics 无输出，跳过本次上报", "node_id", nodeID)
 		return
 	}
-	// heartbeatBodiesWithWAN 每次打新 timestamp / last_active_at，并携带非阻塞缓存的出网 IP。
-	wanIP := h.egressIP.Get()
-	sendBody, signBody, err := heartbeatBodiesWithWAN(nodeID, stdout, wanIP)
+	// 上次 HTTP 观测值不能作为本机独立测得的 WAN 地址回填。
+	sendBody, signBody, err := heartbeatBodies(nodeID, stdout)
 	if err != nil {
 		logger.Error("heartbeat 组装失败", "node_id", nodeID, "err", err)
 		return
@@ -954,7 +955,7 @@ func (h *heartbeatLoop) beat(ctx context.Context) {
 		logger.Error("heartbeat 上报失败", "node_id", nodeID, "err", err)
 		return
 	}
-	logger.Debug("heartbeat 已上报", "node_id", nodeID, "bytes", len(sendBody), "live", ready, "wan_ip", wanIP)
+	logger.Debug("heartbeat 已上报", "node_id", nodeID, "bytes", len(sendBody), "live", ready)
 }
 
 // execMynetStd 适配 commands.Executor 签名

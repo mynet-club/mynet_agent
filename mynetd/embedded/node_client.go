@@ -69,8 +69,6 @@ type nodeSelf struct {
 	LastActiveAt   int64  `json:"last_active_at"`
 	RxBytes        uint64 `json:"rx_bytes"`
 	TxBytes        uint64 `json:"tx_bytes"`
-	WanIP          string `json:"wanip,omitempty"`
-	WanIPv4        string `json:"wan_ipv4,omitempty"`
 }
 
 func loadNodeIdentity(dir, nodeID string) (*nodeIdentity, error) {
@@ -122,7 +120,7 @@ func encodeNoEscape(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func (c *nodeHTTPClient) sendHeartbeat(ctx context.Context, id *nodeIdentity, gateways []string, st VPNStats, wanIP, ifname string) (string, error) {
+func (c *nodeHTTPClient) sendHeartbeat(ctx context.Context, id *nodeIdentity, gateways []string, st VPNStats, ifname string) (string, error) {
 	nid, err := strconv.ParseInt(id.nodeID, 10, 64)
 	if err != nil {
 		return "", fmt.Errorf("invalid node_id %q: %w", id.nodeID, err)
@@ -166,8 +164,6 @@ func (c *nodeHTTPClient) sendHeartbeat(ctx context.Context, id *nodeIdentity, ga
 			LastActiveAt:   now,
 			RxBytes:        st.RxBytes,
 			TxBytes:        st.TxBytes,
-			WanIP:          wanIP,
-			WanIPv4:        wanIP,
 		},
 	}
 	sendBody, err := encodeNoEscape(full)

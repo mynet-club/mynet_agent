@@ -1,6 +1,8 @@
 package localapi
 
 import (
+	"github.com/mynet-club/mynet_agent/shared/utils"
+
 	"bytes"
 	"context"
 	"encoding/json"
@@ -34,7 +36,7 @@ func relayToBackForTenant(ctx context.Context, method, backPath string, body []b
 	if err != nil {
 		return nil, 0, err
 	}
-	resp, err := (&http.Client{Timeout: relayTimeout}).Do(req)
+	resp, err := utils.GatewayDo(&http.Client{Timeout: relayTimeout}, req)
 	if err != nil {
 		return nil, 0, err
 	}

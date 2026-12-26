@@ -1,6 +1,8 @@
 package localapi
 
 import (
+	"github.com/mynet-club/mynet_agent/shared/utils"
+
 	"context"
 	"encoding/json"
 	"io"
@@ -137,7 +139,7 @@ func (l *desktopLogin) send(ctx context.Context, action, value, fp string) (desk
 		req.Header.Set("X-Device-Fingerprint", fp)
 	}
 	client := http.Client{Timeout: relayTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	resp, err := utils.GatewayDo(&client, req)
 	if err != nil {
 		return result, 502, 0
 	}

@@ -7,6 +7,7 @@ import (
 )
 
 func TestResolveGatewaysEnv(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	t.Setenv("MYNET_GATEWAYS", "wss://gw.example.com")
 	list, src, err := ResolveGateways()
 	if err != nil {

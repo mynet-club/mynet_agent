@@ -12,6 +12,7 @@ import (
 )
 
 func TestDesktopOAuthLocalBoundary(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	for _, provider := range []string{"google", "github"} {
 		t.Run(provider, func(t *testing.T) {
 			s := newTestServer(t)
@@ -177,6 +178,7 @@ func TestDesktopOAuthProviderStateRequiresContractURL(t *testing.T) {
 }
 
 func TestDesktopOAuthCancelAndExpiry(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	s := newTestServer(t)
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("path") != desktopPrefix+"cancel" {
@@ -208,6 +210,7 @@ func TestDesktopOAuthCancelAndExpiry(t *testing.T) {
 }
 
 func TestDesktopOAuthWaitDisconnectCancelsCloudTicket(t *testing.T) {
+	t.Setenv("MYNET_CONFIG_HOME", t.TempDir())
 	s := newTestServer(t)
 	proof, ticket, state := strings.Repeat("b", 64), strings.Repeat("a", 64), strings.Repeat("d", 64)
 	authURL := "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&response_type=code&scope=openid+email+profile&code_challenge=challenge&code_challenge_method=S256&state=" + state + "&redirect_uri=http://127.0.0.1:8096/oauth/google/callback"

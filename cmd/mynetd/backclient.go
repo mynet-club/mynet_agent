@@ -68,7 +68,7 @@ func newBackClientMulti(gateways []string, id *nodeIdentity) (*backClient, error
 		relayBase:  bases[0],
 		relayBases: bases,
 		id:         id,
-		hc:         &http.Client{Timeout: backRequestTimeout},
+		hc:         &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Timeout: backRequestTimeout},
 	}, nil
 }
 

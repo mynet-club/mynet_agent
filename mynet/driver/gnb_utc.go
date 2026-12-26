@@ -217,10 +217,18 @@ func (d *GNBDriver) checkUTCFeature() error {
 }
 
 func (d *GNBDriver) checkUTCFeatures(required ...string) error {
+	return d.checkFeatures("UTC", required...)
+}
+
+func (d *GNBDriver) checkFeatures(plugin string, required ...string) error {
 	output, err := d.Exec(d.gnbBinary(), "--version")
 	if err != nil {
-		return fmt.Errorf("UTC driver capability: %w", err)
+		return fmt.Errorf("%s driver capability: %w", plugin, err)
 	}
+	return CheckGNBFeatures(output, plugin, required...)
+}
+
+func CheckGNBFeatures(output []byte, plugin string, required ...string) error {
 	features := map[string]bool{}
 	for _, line := range strings.Split(string(output), "\n") {
 		if strings.HasPrefix(line, "Features:") {
@@ -231,7 +239,7 @@ func (d *GNBDriver) checkUTCFeatures(required ...string) error {
 	}
 	for _, feature := range required {
 		if !features[feature] {
-			return fmt.Errorf("UTC requires driver feature %s", feature)
+			return fmt.Errorf("%s requires driver feature %s", plugin, feature)
 		}
 	}
 	return nil

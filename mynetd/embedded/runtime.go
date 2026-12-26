@@ -319,7 +319,7 @@ func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64, onAuth
 		return err == nil && resolved.equal(v)
 	})
 	return &session{scope: v, cfg: cfg, id: id, ctx: jobs.Context(), jobs: jobs,
-		client:   &nodeHTTPClient{current: jobs.Current, hc: &http.Client{Timeout: 15 * time.Second}, onAuthReload: onAuthReload},
+		client:   &nodeHTTPClient{relay: nodehttp.Client{ProbeDir: v.dir}, current: jobs.Current, hc: &http.Client{Timeout: 15 * time.Second}, onAuthReload: onAuthReload},
 		requests: make(chan request), refresh: make(chan struct{}, 1), beat: make(chan struct{}, 1), report: make(chan struct{}, 1),
 		state: Status{Generation: generation, Account: v.account, Tenant: v.tenant, Node: v.node, Gateway: v.gateways[0]}}
 }
@@ -411,10 +411,10 @@ func (r *Runtime) UpdateVPN(generation uint64, st VPNStats) {
 
 func (s *session) heartbeat(parent context.Context) {
 	s.mu.RLock()
-	st, wan := s.state.VPN, s.state.ObservedIP
+	st := s.state.VPN
 	s.mu.RUnlock()
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	obs, err := s.client.sendHeartbeat(ctx, s.id, s.scope.gateways, st, wan, s.cfg.Interface)
+	obs, err := s.client.sendHeartbeat(ctx, s.id, s.scope.gateways, st, s.cfg.Interface)
 	cancel()
 	if !s.current() {
 		return

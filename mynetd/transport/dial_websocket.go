@@ -1,6 +1,8 @@
 package transport
 
 import (
+	"github.com/mynet-club/mynet_agent/shared/utils"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,9 +25,14 @@ const resultWriteTimeout = 15 * time.Second
 // node ↔ 后端的 C-2 凭证，由上层注入、gateway 逐字透传，与本层无关。
 func WebSocketDialer(ctx context.Context, c *Client) error {
 	base := c.cfg.Gateways[0]
+	if ws, e := utils.LockedGateway(); e != nil {
+		return e
+	} else if ws != "" {
+		base = ws
+	}
 	h := c.ConnectHeaders()
 	conn, _, err := websocket.Dial(ctx, base, &websocket.DialOptions{
-		HTTPClient: &http.Client{Timeout: c.cfg.HandshakeTimeout},
+		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Timeout: c.cfg.HandshakeTimeout},
 		HTTPHeader: http.Header{
 			"X-Node-Id": h.Values("X-Node-Id"),
 		},

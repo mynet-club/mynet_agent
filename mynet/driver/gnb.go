@@ -388,6 +388,13 @@ func (d *GNBDriver) Start() error {
 
 func (d *GNBDriver) startLocked() error {
 	log := logger.Comp("driver")
+	if _, err := os.Stat(filepath.Join(d.ConfDir, "probe.enabled")); err == nil {
+		if err = d.checkFeatures("Probe", "probe-v1"); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	managed, utcErr := d.utcManaged()
 	if utcErr != nil {
 		return fmt.Errorf("UTC RECOVERY_REQUIRED: %w", utcErr)
@@ -1022,6 +1029,18 @@ func RenderGNBNodeConf(g *domain.GnbIntent) string {
 func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "nodeid %s\n", g.Identity.NodeID)
+	if g.Options != nil && g.Options.LimitedProbe {
+		// Keep the exact index-provided endpoint. Disable adjacent probes and
+		// bound the sequential sweep to one configured port.
+		port := 9001
+		for _, ln := range g.Listeners {
+			if n, err := strconv.ParseUint(ln, 10, 16); err == nil && n > 0 {
+				port = int(n)
+				break
+			}
+		}
+		fmt.Fprintf(&b, "port-detect 0,%d,%d\n", port, port)
+	}
 	// Windows 不写 ifname（wintun 适配器名固定 P2PNet，见 gnb_platform_windows.go）
 	if ifname := gnbIfname(g); ifname != "" && gnbPlatformConfKeys() == "" {
 		fmt.Fprintf(&b, "ifname %s\n", ifname)
@@ -1338,6 +1357,28 @@ func RenderGNBAddressConf(g *domain.GnbIntent) string {
 	}
 	var b strings.Builder
 
+	limited := g.Options != nil && g.Options.LimitedProbe
+	via := map[string]bool{}
+	if limited && g.Forwarding != nil {
+		for _, route := range g.Forwarding.RelayRoutes {
+			via[route.ViaNodeID] = true
+		}
+	}
+	// Only route.conf host rows create nodes in the native UUID map.
+	hosts := map[string]bool{}
+	if limited {
+		for _, n := range g.Nodes {
+			if ip, _, ok := splitCIDR(n.TunAddress); ok && isRouteConfHostIP(ip) {
+				hosts[n.NodeID] = true
+			}
+		}
+		for _, route := range g.Routes {
+			if ip, _, ok := splitCIDR(route.Prefix); ok && isHostPrefix(route.Prefix) && isRouteConfHostIP(ip) {
+				hosts[route.NodeID] = true
+			}
+		}
+	}
+	hasForward := false
 	for _, s := range g.Discovery.StaticNodes {
 		host, port, ok := splitHostPort(s.Endpoint)
 		if !ok || s.NodeID == "" {
@@ -1347,7 +1388,22 @@ func RenderGNBAddressConf(g *domain.GnbIntent) string {
 		if role == "" {
 			role = "n"
 		}
+		ip := net.ParseIP(host)
+		p, err := strconv.ParseUint(port, 10, 16)
+		if limited && hosts[s.NodeID] && s.NodeID != g.Identity.NodeID && ip.IsGlobalUnicast() && err == nil && p > 0 {
+			if via[s.NodeID] && role == "n" {
+				role = "f"
+			}
+			if strings.Contains(role, "f") {
+				hasForward = true
+			}
+		}
 		fmt.Fprintf(&b, "%s|%s|%s|%s\n", role, s.NodeID, host, port)
+	}
+	// GNB ignores non-FWD peers in SLIENCE mode. Without a usable forwarder
+	// this would disconnect the node. The parser requires an IP even for self.
+	if limited && hasForward && g.Identity.NodeID != "" {
+		fmt.Fprintf(&b, "s|%s|0.0.0.0|0\n", g.Identity.NodeID)
 	}
 	// index 服务：uuid 用 0（与上游官方示例一致），attrib 必须是 i 才会进
 	// index_address_ring（gnb_conf_file.c:~95-98）

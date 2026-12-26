@@ -188,6 +188,7 @@ type GnbRelayRoute struct {
 
 // GnbOptions node.conf 其余选项。
 type GnbOptions struct {
+	LimitedProbe       bool   `json:"limited_probe,omitempty"`
 	IndexServiceWorker bool   `json:"index_service_worker,omitempty"`
 	MultiSocket        bool   `json:"multi_socket,omitempty"`
 	SafeIndex          bool   `json:"safe_index,omitempty"`

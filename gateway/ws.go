@@ -42,6 +42,10 @@ func (s *Server) handleNodeConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.EntrySecret != "" && !s.checkSocket(r.Context(), nodeID) {
+		http.Error(w, "node entry denied", 403)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols: []string{NodeSubprotocol},
 		// 不放开 Origin 校验：浏览器发起的跨站 WS 会被拒。
@@ -64,6 +68,9 @@ func (s *Server) handleNodeConnect(w http.ResponseWriter, r *http.Request) {
 	// 写循环：把 Registry.Notify 投进 send 的帧真正发出去。
 	// 没有它，send 缓冲（16）填满后 Notify 一律 errSendFull，推送等于不存在。
 	go s.writeLoop(ctx, conn, c)
+	if s.EntrySecret != "" {
+		go s.watchEntry(ctx, c)
+	}
 
 	defer func() {
 		c.Close()
@@ -244,6 +251,7 @@ func (s *Server) forwardNodeResult(ctx context.Context, connNodeID string, raw [
 	req.Header.Set("X-Timestamp", f.TS)
 	req.Header.Set("X-Node-Signature", f.Sig)
 
+	s.forwardEntry(req)
 	resp, err := nodeUpstreamClient.Do(req)
 	if err != nil {
 		s.logf("gateway: 转发 result 失败 node=%s path=%s: %v", connNodeID, f.Path, err)
@@ -256,7 +264,7 @@ func (s *Server) forwardNodeResult(ctx context.Context, connNodeID string, raw [
 }
 
 // nodeUpstreamClient 节点面转发专用 client。超时由每请求的 ctx 控制。
-var nodeUpstreamClient = &http.Client{}
+var nodeUpstreamClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func isNormalClosure(err error) bool {
 	return websocket.CloseStatus(err) == websocket.StatusNormalClosure ||

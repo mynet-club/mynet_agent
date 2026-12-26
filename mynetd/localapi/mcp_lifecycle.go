@@ -321,7 +321,7 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 		req.Header.Set("X-Device-Fingerprint", fp)
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := utils.GatewayDo(client, req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -350,7 +350,7 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 				if fp := s.fingerprint(); fp != "" {
 					retryReq.Header.Set("X-Device-Fingerprint", fp)
 				}
-				if retryResp, dErr := client.Do(retryReq); dErr == nil {
+				if retryResp, dErr := utils.GatewayDo(client, retryReq); dErr == nil {
 					defer retryResp.Body.Close()
 					retryRaw, readErr := io.ReadAll(io.LimitReader(retryResp.Body, 4<<20))
 					return retryRaw, retryResp.StatusCode, readErr
@@ -396,7 +396,7 @@ func (s *Server) refreshLocalCredential(ctx context.Context, failed *mcpCredenti
 			if cur.TenantID != "" {
 				req.Header.Set("X-Tenant-ID", cur.TenantID)
 			}
-			resp, dErr := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+			resp, dErr := utils.GatewayDo(&http.Client{Timeout: 20 * time.Second}, req)
 			if dErr != nil {
 				return nil, 0, dErr
 			}

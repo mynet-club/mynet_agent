@@ -83,8 +83,11 @@ func pluginApply(args []string) int {
 	if len(args) > 0 {
 		name = args[0]
 	}
+	if name == "probe" {
+		return applyProbe()
+	}
 	if name != "" && name != domain.PluginNameProxy {
-		fmt.Fprintf(os.Stderr, "plugin apply 暂只支持 proxy，收到 %q\n", name)
+		fmt.Fprintf(os.Stderr, "plugin apply 支持 proxy 和 probe，收到 %q\n", name)
 		return 2
 	}
 	EnsurePluginSynced()
@@ -729,6 +732,14 @@ func pluginSetEnabled(args []string, on bool) int {
 		return 2
 	}
 	name := args[0]
+	if name == "probe" {
+		if err := setProbeEnabled(on); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("probe enabled=%v，重启 GNB 后生效。启用后无有效策略时暂停探测。\n", on)
+		return 0
+	}
 	// proxy：写双控意图 + 投影插件壳（双轨合一）
 	if name == domain.PluginNameProxy {
 		if err := SetProxyEnabled(on); err != nil {
@@ -815,7 +826,7 @@ func pluginInstall(args []string) int {
 		if name == domain.PluginNameProxy {
 			pc = domain.NewPluginProxy()
 		} else {
-			pc = domain.PluginConfig{Schema: domain.ConfigSchemaVersion, Plugin: name, Enabled: true}
+			pc = domain.PluginConfig{Schema: domain.ConfigSchemaVersion, Plugin: name, Enabled: name != "probe"}
 		}
 		if err := store.SavePlugin(base, &pc); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -842,6 +853,9 @@ func pluginStatus(args []string) int {
 		return 1
 	}
 	fmt.Printf("plugin=%s enabled=%v autostart=%v\n", pc.Plugin, pc.Enabled, pc.Autostart)
+	if name == "probe" {
+		return probeStatus()
+	}
 	if name == domain.PluginNameProxy {
 		fmt.Printf("  intent: %s\n", DescribeProxyUnified())
 		if c, err := domain.DecodePluginProxy(pc); err == nil {
