@@ -284,7 +284,15 @@ case "$kind" in
                 [ -z "${PACKAGE_STRIP:-}" ] || set -- "$@" --make-var "STRIP=$PACKAGE_STRIP" ;;
             *) echo "不支持的 GNB 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
-        PATH="${_gnb_path:-$PATH}" sh scripts/gnb-dist.sh --channel main --os "$gnb_os" --arch "$arch" \
+        source_channel=main
+        if [ "$version" = "1.7.0-beta" ]; then
+            [ "${PACKAGE_CHANNEL:-beta}" = beta ] || { echo "1.7.0-beta requires beta channel" >&2; exit 1; }
+            source_channel=beta
+        fi
+        [ "$(sh scripts/release-sources.sh require "$source_channel" src_version)" = "$gnb_base" ] || {
+            echo "GNB source pin does not match checkout version" >&2; exit 1;
+        }
+        PATH="${_gnb_path:-$PATH}" sh scripts/gnb-dist.sh --channel "$source_channel" --os "$gnb_os" --arch "$arch" \
             --sdk-series "${PACKAGE_SDK_SERIES:-}" --tag "v$version" --out "$stage/gnb" "$@"
         commit=$(sed -n 's/^release_source_commit=//p' "$stage/gnb/MANIFEST")
         for name in gnb gnb_ctl gnb_es gnb_crypto; do
