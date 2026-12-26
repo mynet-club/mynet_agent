@@ -522,6 +522,10 @@ func TestReconcileUTCConfMultiPeerTrustResolutionAndRecovery(t *testing.T) {
 // unlocks active EXPORT peers with a single pair_gen increment, then stays
 // strictly idempotent on subsequent steady-state polls (matching prod n178/n182).
 func TestReconcileUTCConfRebindsIdentityOnGNBRestart(t *testing.T) {
+	t.Run("warm", func(t *testing.T) { checkBridgeRebind(t, false) })
+	t.Run("bridge ready one tick later", func(t *testing.T) { checkBridgeRebind(t, true) })
+}
+func checkBridgeRebind(t *testing.T, cold bool) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	utcConf := filepath.Join(root, "utc.conf")
@@ -570,22 +574,32 @@ func TestReconcileUTCConfRebindsIdentityOnGNBRestart(t *testing.T) {
 	if err := os.WriteFile(utcIdentity, []byte("identity-v1 8283289760467957 "+newBoot+" 29999\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	wantGen := uint64(15)
+	if cold {
+		writeBridgeStatus(t, filepath.Join(pairDir, "bridge.status"), 0, 3470419108809137, 6, leaseExp, nowUnix, 20001)
+		updated, gen, err = ReconcileUTCConf(opts, state)
+		if err != nil || updated != 0 || gen != 15 {
+			t.Fatalf("unexpected change while bridge down: %d %d %v", updated, gen, err)
+		}
+		writeBridgeStatus(t, filepath.Join(pairDir, "bridge.status"), 1, 3470419108809137, 6, leaseExp, nowUnix, 20001)
+		wantGen++
+	}
 	updated, gen, err = ReconcileUTCConf(opts, state)
-	if err != nil || updated != 1 || gen != 15 {
-		t.Fatalf("post-restart rebind got updated=%d gen=%d err=%v, want 1, 15, nil", updated, gen, err)
+	if err != nil || updated != 1 || gen != wantGen {
+		t.Fatalf("post-restart rebind got updated=%d gen=%d err=%v, want 1, %d, nil", updated, gen, err, wantGen)
 	}
 	got, _ := os.ReadFile(utcConf)
 	want := strings.Join([]string{
-		"utc-v2 mynet-prod node182 8283289760467957 15 " + newBoot + " 29999 3",
+		"utc-v2 mynet-prod node182 8283289760467957 " + fmt.Sprint(wantGen) + " " + newBoot + " 29999 3",
 		"peer 3722810996882027 3470419108809137 12 2 1 1 1795586400 4 00000000000000000000ffff7f000001 19711 0 " + m1,
 	}, "\n") + "\n"
 	if string(got) != want {
 		t.Fatalf("rebound utc.conf mismatch:\ngot:\n%s\nwant:\n%s", string(got), want)
 	}
 
-	// 3) Next poll after rebind: strictly idempotent again (pair_gen stays 12, config_gen stays 15)
+	// 3) Next poll after rebind: strictly idempotent again (pair_gen stays 12, config_gen unchanged)
 	updated, gen, err = ReconcileUTCConf(opts, state)
-	if err != nil || updated != 0 || gen != 15 {
+	if err != nil || updated != 0 || gen != wantGen {
 		t.Fatalf("post-rebind steady-state must be idempotent: got updated=%d gen=%d err=%v", updated, gen, err)
 	}
 }

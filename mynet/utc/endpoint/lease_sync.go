@@ -720,6 +720,7 @@ func BootstrapUTCConfIfMissing(opts ReconcileOptions) (bool, error) {
 // ReconcileState holds per-peer anti-flap debounce counters and cached loopback
 // export endpoints across poll ticks.
 type ReconcileState struct {
+	pendingRebind   map[string]uint64
 	mu              sync.Mutex
 	downTicks       map[string]int
 	cachedEndpoints map[string]ExportEndpoint
@@ -727,6 +728,7 @@ type ReconcileState struct {
 
 func NewReconcileState() *ReconcileState {
 	return &ReconcileState{
+		pendingRebind:   make(map[string]uint64),
 		downTicks:       make(map[string]int),
 		cachedEndpoints: make(map[string]ExportEndpoint),
 	}
@@ -1012,6 +1014,14 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 		if opts.RequireExport && !wantExport {
 			return 0, 0, ErrEmbeddedUnavailable
 		}
+		// The identity can be published one tick before the bridge is ready.
+		// Carry the rebind across debounce only for this exact EXPORT row.
+		// A successful atomic write advances pairGen and consumes it next tick.
+		pending, waiting := state.pendingRebind[key]
+		if mode != exportMode || !userEnabled || !leaseValid || pending != pairGen {
+			delete(state.pendingRebind, key)
+			waiting = false
+		}
 		if wantExport {
 			state.downTicks[key] = 0
 			if mode == 0 {
@@ -1049,13 +1059,14 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 				// Already in EXPORT: keep lease window fresh, and if gnb just restarted
 				// (headerRebound), bump pair_gen once to release gnb's REQUIRES_NEW_GENERATION latch.
 				manifestChanged := inst.Manifest != "" && inst.Manifest != fields[manifestIdx]
-				if headerRebound || manifestChanged || inst.PairGen > pairGen || inst.ExpiresAt > expiresAt {
+				rebind := headerRebound || waiting
+				if rebind || manifestChanged || inst.PairGen > pairGen || inst.ExpiresAt > expiresAt {
 					nextPairGen := pairGen
 					if inst.PairGen > nextPairGen {
 						nextPairGen = inst.PairGen
 					}
 					// Changing manifest or unlocking post-restart recovery requires strictly newer pair_gen (gnb_utc.c).
-					if (headerRebound || manifestChanged) && nextPairGen <= pairGen {
+					if (rebind || manifestChanged) && nextPairGen <= pairGen {
 						nextPairGen = pairGen + 1
 					}
 					fields[3] = strconv.FormatUint(nextPairGen, 10)
@@ -1094,6 +1105,9 @@ func ReconcileUTCConf(opts ReconcileOptions, state *ReconcileState) (int, uint64
 			immediateFallback := !userEnabled || !leaseValid
 			shouldFallback := immediateFallback
 			if !immediateFallback {
+				if headerRebound {
+					state.pendingRebind[key] = pairGen
+				}
 				state.downTicks[key]++
 				if state.downTicks[key] >= debounceTicks {
 					shouldFallback = true
