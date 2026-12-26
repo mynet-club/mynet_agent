@@ -87,13 +87,13 @@ func TestGNBRejectsMixedBuildBeforeSigning(t *testing.T) {
 	if err := os.WriteFile(sums, []byte(proof.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyGNBBuild(dir, sums, "", programs); err != nil {
+	if err := verifyGNBBuild(dir, sums, "", programs, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "gnb_ctl"), []byte("other build"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyGNBBuild(dir, sums, "", programs); err == nil {
+	if err := verifyGNBBuild(dir, sums, "", programs, false); err == nil {
 		t.Fatal("GNB from a different build was accepted")
 	}
 }
@@ -186,5 +186,20 @@ func TestPackNativeDesktopAndLuCIIdentity(t *testing.T) {
 	}
 	if err := pack(luciSpec, "", outLuci, "beta", key, "", "", ipk, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestModularProbeMarkers(t *testing.T) {
+	parts := []string{"Features:\x00", " probe-v1 probe-v2\x00", " proxy\x00", "/proxy.conf", "/probe.enabled"}
+	for omit := -1; omit < len(parts); omit++ {
+		var data string
+		for i, part := range parts {
+			if i != omit {
+				data += part
+			}
+		}
+		if hasModularProbe([]byte(data)) != (omit == -1) {
+			t.Fatalf("omitted %d", omit)
+		}
 	}
 }

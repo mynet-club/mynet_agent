@@ -211,7 +211,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 		programs = []string{"gnb", "gnb_ctl", "gnb_es", "gnb_crypto"}
 		spec.Install.Restart = []string{"gnb"}
 		spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.6.0", Features: []string{"p2_proxy"}}
-		if err := verifyGNBBuild(payload, sums, ext, programs); err != nil {
+		if err := verifyGNBBuild(payload, sums, ext, programs, spec.Version == "1.7.0-beta"); err != nil {
 			return err
 		}
 		if spec.Target.OS == "windows" {
@@ -327,7 +327,18 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 	return nil
 }
 
-func verifyGNBBuild(payload, sums, ext string, programs []string) error {
+// Cross-built targets cannot be executed on the packer. The modular CLI
+// emits separate C strings, so require the fragments and implementation markers.
+func hasModularProbe(binary []byte) bool {
+	for _, marker := range []string{"Features:\x00", " probe-v1 probe-v2\x00", " proxy\x00", "/proxy.conf", "/probe.enabled"} {
+		if !bytes.Contains(binary, []byte(marker)) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyGNBBuild(payload, sums, ext string, programs []string, beta bool) error {
 	proof, err := os.Open(sums)
 	if err != nil {
 		return fmt.Errorf("GNB build checksums: %w", err)
@@ -353,7 +364,10 @@ func verifyGNBBuild(payload, sums, ext string, programs []string) error {
 		if hashes[name+ext] != hex.EncodeToString(hash[:]) {
 			return fmt.Errorf("%s does not match the GNB build checksum", name)
 		}
-		if name == "gnb" && !bytes.Contains(binary, []byte("Features: proxy")) {
+		if name == "gnb" && beta && !hasModularProbe(binary) {
+			return fmt.Errorf("GNB beta missing Probe v2 or Proxy capability")
+		}
+		if name == "gnb" && !beta && !bytes.Contains(binary, []byte("Features: proxy")) {
 			return fmt.Errorf("GNB binary lacks declared p2_proxy capability")
 		}
 	}
