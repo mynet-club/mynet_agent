@@ -582,7 +582,12 @@ func runAgent(ctx context.Context) {
 				Refresh: dispatcher.catchUpContext,
 				After:   func(context.Context) { dispatcher.runCommandPull("ws_reconnect") },
 				Changed: func() { dispatcher.Handle("bundle_changed", nil) },
-				Other:   inbox.events(dispatcher.Handle),
+				Other: inbox.events(func(name string, data map[string]string) {
+					if bc != nil && bc.relay.ProbeEvent(name) {
+						return
+					}
+					dispatcher.Handle(name, data)
+				}),
 			}
 			var err error
 			cli, err = control.Socket(nodeID, gateways, transport.Handlers{
@@ -725,6 +730,17 @@ func runAgent(ctx context.Context) {
 						logger.Comp("mynetd").Info("跳过启动隧道恢复：有配置写入正在进行，以用户操作为准")
 					}
 
+				})
+			}
+			if bc != nil {
+				jobs.Go(func(ctx context.Context) {
+					bc.relay.RunProbeSync(ctx, current, func(ctx context.Context, path string, body []byte) error {
+						code, _, err := bc.do(ctx, "POST", path, body)
+						if err == nil && code != 200 {
+							return fmt.Errorf("probe sync HTTP %d", code)
+						}
+						return err
+					})
 				})
 			}
 			session.RunControl(cli, true, inbox.wake, hb.beat)

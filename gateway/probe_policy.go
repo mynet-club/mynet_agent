@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -83,7 +84,10 @@ func (s *Server) publishProbe(grants []Grant, path string, now time.Time) error 
 		s.feed.current.Store(nil)
 		return err
 	}
-	s.feed.current.Store(&nodes)
+	previous := s.feed.current.Swap(&nodes)
+	if s.AutoProbe {
+		s.hintProbeChanges(previous, nodes)
+	}
 	return nil
 }
 
@@ -134,9 +138,61 @@ func (s *Server) nodePolicy(k probecoord.Key, now time.Time) string {
 		if pair.Ticket != 0 && !s.scheduler.Current(k, peer.Node, pair.Ticket, now) {
 			continue
 		}
+		for _, end := range []probecoord.Key{k, peer} {
+			state, ok := s.Probes.Lookup(end, now)
+			if !ok || !state.Up {
+				return ""
+			}
+			p.Until = min(p.Until, state.Last.Add(probecoord.TTL).Unix())
+		}
 		filtered = append(filtered, pair)
 	}
 	p.Pairs = filtered
 	data, _ := json.Marshal(p)
 	return string(data)
+}
+
+// Only a wake-up, never a grant. Avoid blocking the index publisher on
+// presence I/O. A missed hint is recovered by the client's bounded poll.
+func (s *Server) hintProbeChanges(previous *map[probecoord.Key]probe.Policy, next map[probecoord.Key]probe.Policy) {
+	var old map[probecoord.Key]probe.Policy
+	if previous != nil {
+		old = *previous
+	}
+	frame, _ := json.Marshal(map[string]string{"event": probe.Changed})
+	hint := func(k probecoord.Key) {
+		s.reg.mu.RLock()
+		defer s.reg.mu.RUnlock()
+		c := s.reg.conns[strconv.FormatUint(k.Node, 10)]
+		if c == nil || !c.Verified || !c.probeHints.Load() || len(c.send) >= cap(c.send)/2 {
+			return
+		}
+		select {
+		case c.send <- frame:
+		default:
+		}
+	}
+	for k, p := range next {
+		before := old[k].Pairs
+		if len(before) != len(p.Pairs) {
+			hint(k)
+			continue
+		}
+		// Order of map iteration and lease timestamps change on every tick.
+		seen := make(map[probe.Pair]bool, len(before))
+		for _, pair := range before {
+			seen[pair] = true
+		}
+		for _, pair := range p.Pairs {
+			if !seen[pair] {
+				hint(k)
+				break
+			}
+		}
+	}
+	for k := range old {
+		if _, ok := next[k]; !ok {
+			hint(k)
+		}
+	}
 }

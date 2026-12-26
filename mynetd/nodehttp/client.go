@@ -72,6 +72,7 @@ func Bases(gateways []string) ([]string, error) {
 type Client struct {
 	ProbeDir               string
 	probe                  sampler
+	fast                   probeSync
 	activeIdx, clockOffset atomic.Int64
 }
 
@@ -121,7 +122,13 @@ func (c *Client) Do(ctx context.Context, hc *http.Client, bases []string, r Requ
 func (c *Client) send(ctx context.Context, hc *http.Client, bases []string, r Request) (int, http.Header, []byte, error) {
 	method, backPath, sendBody, signBody, extraHeaders := r.Method, r.Path, r.Body, r.SignedBody, r.Headers
 	ts := fmt.Sprintf("%d", time.Now().Unix()+c.clockOffset.Load())
-	if method == "POST" && backPath == "/api/v1/node/heartbeat" {
+	heartbeat := method == "POST" && backPath == "/api/v1/node/heartbeat"
+	syncing := method == "POST" && backPath == probe.SyncPath
+	var seq uint64
+	if heartbeat || syncing {
+		seq = c.fast.sent.Add(1)
+	}
+	if heartbeat {
 		sendBody, signBody = c.probe.probeDemand(c.ProbeDir, sendBody, signBody, time.Now())
 	}
 	sig := r.Sign(method, backPath, ts, string(signBody))
@@ -143,6 +150,9 @@ func (c *Client) send(ctx context.Context, hc *http.Client, bases []string, r Re
 		}
 		idx := (start + attempt) % n
 		base := bases[idx]
+		if syncing && !c.fast.allowed(base, time.Now()) {
+			continue
+		}
 		target := base + "?path=" + url.QueryEscape(backPath)
 
 		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(sendBody))
@@ -151,6 +161,9 @@ func (c *Client) send(ctx context.Context, hc *http.Client, bases []string, r Re
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Node-Id", r.Node)
+		if heartbeat && c.ProbeDir != "" {
+			req.Header.Set(probe.SyncHeader, "1")
+		}
 		req.Header.Set("X-Timestamp", ts)
 		req.Header.Set("X-Node-Signature", sig)
 		for k, v := range extraHeaders {
@@ -174,8 +187,15 @@ func (c *Client) send(ctx context.Context, hc *http.Client, bases []string, r Re
 		if readErr != nil {
 			return resp.StatusCode, resp.Header, nil, fmt.Errorf("读响应: %w", readErr)
 		}
-		if backPath == "/api/v1/node/heartbeat" && method == http.MethodPost && resp.StatusCode/100 == 2 && r.Current() {
+		if (heartbeat || syncing) && resp.StatusCode/100 == 2 && ctx.Err() == nil && r.Current() {
 			if req.URL.Scheme == "https" && resp.TLS != nil && resp.Request != nil && resp.Request.URL.Scheme == "https" && resp.Request.URL.Host == req.URL.Host {
+				if syncing {
+					if resp.Header.Get(probe.SyncHeader) != "1" || resp.Header.Get(probe.Header) == "" {
+						return resp.StatusCode, resp.Header, nil, errUnavailable
+					}
+					err := c.acceptPolicy(ctx, r, seq, base, false, resp.Header)
+					return resp.StatusCode, resp.Header, raw, err
+				}
 				target := req.URL.Hostname()
 				values := resp.Header.Values(probe.TargetHeader)
 				if len(values) != 0 {
@@ -188,7 +208,7 @@ func (c *Client) send(ctx context.Context, hc *http.Client, bases []string, r Re
 				if target != "" && !c.probe.native(c.ProbeDir, target, ticket, resp.Header.Get("X-MyNet-Probe-Observation"), r.Current) {
 					c.probe.schedule(target, ticket)
 				}
-				if err := installProbe(c.ProbeDir, r.Node, resp.Header.Get(probe.Header), r.Current); err != nil {
+				if err := c.acceptPolicy(ctx, r, seq, base, true, resp.Header); err != nil {
 					logger.Comp("probe").Warn("策略写入失败", "err", err)
 				}
 			}
@@ -197,6 +217,9 @@ func (c *Client) send(ctx context.Context, hc *http.Client, bases []string, r Re
 			c.activeIdx.Store(int64(idx))
 		}
 		return resp.StatusCode, resp.Header, raw, nil
+	}
+	if syncing && lastErr == nil {
+		lastErr = errUnavailable
 	}
 	return 0, nil, nil, lastErr
 }

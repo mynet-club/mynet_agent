@@ -155,3 +155,29 @@ func TestReadyPoolNoTraffic(t *testing.T) {
 	now = now.Add(TTL)
 	check(0)
 }
+
+func TestSyncCannotRefreshPresenceOrNAT(t *testing.T) {
+	s := Scheduler{RequireNAT: true}
+	a, b := Key{1, 7, 2}, Key{1, 7, 3}
+	now := time.Unix(100, 0)
+	const initial = `{"epoch":"aaaaaaaaaaaaaaaa","nat":"CONE","nat_until":130}`
+	const want = `{"epoch":"aaaaaaaaaaaaaaaa","nat":"PUBLIC","nat_until":170,"need":[3]}`
+	if s.Sync(a, want, now) {
+		t.Fatal("sync without heartbeat")
+	}
+	s.Report(a, initial, now)
+	s.Report(b, initial, now)
+	if !s.Sync(a, want, now.Add(time.Second)) || s.Sync(a, `{"epoch":"bbbbbbbbbbbbbbbb"}`, now) || s.Sync(Key{2, 7, 2}, want, now) {
+		t.Fatal("scope or epoch")
+	}
+	tasks := s.Schedule(now.Add(2*time.Second), func(Key, time.Time) bool { return true })
+	if len(tasks) != 1 || tasks[0].Until != 130 || tasks[0].Ticket&3 != sendB {
+		t.Fatal("unexpected NAT or lease", tasks)
+	}
+	if !s.Sync(a, initial, now.Add(3*time.Second)) || s.Current(a, 3, tasks[0].Ticket, now.Add(4*time.Second)) {
+		t.Fatal("revoked demand")
+	}
+	if s.Sync(a, want, now.Add(TTL)) {
+		t.Fatal("expired presence renewed")
+	}
+}

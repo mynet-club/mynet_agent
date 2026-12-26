@@ -12,6 +12,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
 	"github.com/mynet-club/mynet_agent/shared/logger"
+	"github.com/mynet-club/mynet_agent/shared/probe"
 )
 
 // backClient 节点面 HTTP 客户端：**签名请求经 gateway 的 /v1/relay 到后端**。
@@ -129,7 +130,7 @@ func (c *backClient) doSignedFull(
 			return 0, nil, nil, fmt.Errorf("节点签名身份未就绪")
 		}
 		code, hdr, raw, retried, err := c.relay.Do(ctx, c.hc, bases, nodehttp.Request{
-			Node: id.nodeID, Sign: id.signer.Sign, Current: func() bool { return c.currentIdentity() == id },
+			Node: id.nodeID, Sign: id.signer.Sign, Current: func() bool { return c.inScope() && c.currentIdentity() == id },
 			Method: method, Path: backPath, Body: sendBody, SignedBody: signBody, Headers: extraHeaders,
 		}, attempt == 0)
 		if !c.inScope() || ctx.Err() != nil {
@@ -145,7 +146,7 @@ func (c *backClient) doSignedFull(
 		}
 		reload := false
 		if attempt == 0 {
-			reload = c.authTracker.Record(code, retried)
+			reload = backPath != probe.SyncPath && c.authTracker.Record(code, retried)
 		} else if code >= 200 && code < 400 {
 			c.authTracker.Reset()
 		}

@@ -292,6 +292,15 @@ func (r *Runtime) reconcile() {
 		}
 		// VPN statistics may arrive before the host finishes handing over
 		// control. Keep the signal queued until the lease has been acquired.
+		s.jobs.Go(func(ctx context.Context) {
+			s.client.relay.RunProbeSync(ctx, s.current, func(ctx context.Context, path string, body []byte) error {
+				code, _, _, err := s.client.doSigned(ctx, s.id, s.scope.gateways, "POST", path, body, body, nil)
+				if err == nil && code != 200 {
+					return fmt.Errorf("probe sync HTTP %d", code)
+				}
+				return err
+			})
+		})
 		s.jobs.RunControl(ws, false, s.beat, s.heartbeat)
 	})
 }
@@ -346,6 +355,7 @@ func (s *session) socket() (*transport.Client, error) {
 		Refresh: func(context.Context) { refresh() },
 		After:   func(context.Context) { s.signal(s.beat) },
 		Changed: refresh,
+		Other:   func(name string, _ map[string]string) { s.client.relay.ProbeEvent(name) },
 	}
 	return control.Socket(s.scope.node, s.scope.gateways, transport.Handlers{
 		OnCommand: func(_ context.Context, req commands.Request) commands.Result {

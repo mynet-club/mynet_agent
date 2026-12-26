@@ -11,6 +11,9 @@ import (
 
 const MaxPairs = 1024
 const Header = "X-MyNet-Probe-Policy"
+const SyncHeader = "X-MyNet-Probe-Sync-Ready"
+const SyncPath = "/api/v1/node/probe-sync"
+const Changed = "probe_changed"
 
 type Pair struct {
 	A, B   uint64

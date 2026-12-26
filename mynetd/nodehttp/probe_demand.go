@@ -20,42 +20,9 @@ func (s *sampler) probeDemand(dir string, body, signed []byte, now time.Time) ([
 	if dir == "" || !json.Valid(body) || !json.Valid(signed) || !bytes.HasSuffix(body, []byte("}")) || !bytes.HasSuffix(signed, []byte("}")) {
 		return body, signed
 	}
-	if _, err := os.Stat(filepath.Join(dir, "probe.enabled")); err != nil {
+	need, done, sample, ok := readDemand(dir, now)
+	if !ok {
 		return body, signed
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "probe.need"))
-	if err != nil || len(b) > 2048 {
-		return body, signed
-	}
-	fields := strings.Fields(string(b))
-	if len(fields) < 2 || len(fields) > 35 || fields[0] != "need-v1" {
-		return body, signed
-	}
-	ts, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || ts > now.Unix()+1 || now.Unix()-ts > 35 {
-		return body, signed
-	}
-	var need, done []string
-	var sample string
-	peers := fields[2:]
-	if len(peers) > 0 && strings.HasPrefix(peers[0], "@") {
-		sample = peers[0][1:]
-		peers = peers[1:]
-	}
-	if len(peers) > 32 {
-		return body, signed
-	}
-	for _, f := range peers {
-		id := strings.TrimPrefix(f, "+")
-		v, e := strconv.ParseUint(id, 10, 64)
-		if e != nil || v == 0 {
-			return body, signed
-		}
-		if id == f {
-			need = append(need, id)
-		} else {
-			done = append(done, id)
-		}
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -86,4 +53,63 @@ func (s *sampler) probeDemand(dir string, body, signed []byte, now time.Time) ([
 		return append(out, '}')
 	}
 	return appendField(body), appendField(signed)
+}
+
+func readDemand(dir string, now time.Time) (need, done []string, sample string, ok bool) {
+	if _, err := os.Stat(filepath.Join(dir, "probe.enabled")); err != nil {
+		return nil, nil, "", false
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "probe.need"))
+	if err != nil || len(b) > 2048 {
+		return nil, nil, "", false
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) < 2 || len(fields) > 35 || fields[0] != "need-v1" {
+		return nil, nil, "", false
+	}
+	ts, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || ts > now.Unix()+1 || now.Unix()-ts > 35 {
+		return nil, nil, "", false
+	}
+
+	peers := fields[2:]
+	if len(peers) > 0 && strings.HasPrefix(peers[0], "@") {
+		sample = peers[0][1:]
+		peers = peers[1:]
+	}
+	if len(peers) > 32 {
+		return nil, nil, "", false
+	}
+	for _, f := range peers {
+		id := strings.TrimPrefix(f, "+")
+		v, e := strconv.ParseUint(id, 10, 64)
+		if e != nil || v == 0 || strconv.FormatUint(v, 10) != id {
+			return nil, nil, "", false
+		}
+		if id == f {
+			need = append(need, id)
+		} else {
+			done = append(done, id)
+		}
+	}
+	// Ordinary discovery owns these peers. Keep completion reports so an
+	// earlier signed-index task can still be retired during a transition.
+	if len(need) > 0 {
+		if data, err := os.ReadFile(filepath.Join(dir, "ordinary.conf")); err == nil {
+			ordinary := map[string]bool{}
+			for _, line := range strings.Split(string(data), "\n") {
+				if id, ok := strings.CutPrefix(line, "peer "); ok {
+					ordinary[id] = true
+				}
+			}
+			filtered := need[:0]
+			for _, id := range need {
+				if !ordinary[id] {
+					filtered = append(filtered, id)
+				}
+			}
+			need = filtered
+		}
+	}
+	return need, done, sample, true
 }

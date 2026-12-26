@@ -39,11 +39,19 @@ type Scheduler struct {
 	tasks      map[Link]*attempt
 }
 
+func decodeReport(raw string) (report, bool) {
+	var r report
+	if len(raw) > 3072 || json.Unmarshal([]byte(raw), &r) != nil || len(r.Epoch) != 16 || len(r.Need)+len(r.Done) > 32 || len(r.Pool) > 64 || (!r.Ready && len(r.Pool) > 0) {
+		return report{}, false
+	}
+	return r, true
+}
+
 func (s *Scheduler) Report(k Key, raw string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var r report
-	if len(raw) > 3072 || json.Unmarshal([]byte(raw), &r) != nil || len(r.Epoch) != 16 || len(r.Need)+len(r.Done) > 32 || len(r.Pool) > 64 || (!r.Ready && len(r.Pool) > 0) {
+	r, ok := decodeReport(raw)
+	if !ok {
 		delete(s.reports, k)
 		return
 	}
@@ -52,6 +60,24 @@ func (s *Scheduler) Report(k Key, raw string, now time.Time) {
 	}
 	r.last = now
 	s.reports[k] = r
+}
+
+// Sync updates demand only within a previously authenticated heartbeat.
+// It cannot revive a retired generation, refresh NAT evidence or renew presence.
+func (s *Scheduler) Sync(k Key, raw string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, ok := s.reports[k]
+	if !ok || now.Sub(prev.last) >= TTL {
+		return false
+	}
+	r, ok := decodeReport(raw)
+	if !ok || r.Epoch != prev.Epoch {
+		return false
+	}
+	r.last, r.NAT, r.NATUntil = prev.last, prev.NAT, prev.NATUntil
+	s.reports[k] = r
+	return true
 }
 
 func link(k Key, peer uint64) Link {

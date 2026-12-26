@@ -31,6 +31,7 @@ const VerifiedHeader = "X-Node-Verified"
 // Conn 是一条已接受的节点 WS 连接的状态。
 type Conn struct {
 	notifyVersion atomic.Pointer[string]
+	probeHints    atomic.Bool
 	NodeID        string
 	Connected     time.Time
 	// Verified 是否已被后端验证过至少一次（C-4）

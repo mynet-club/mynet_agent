@@ -13,6 +13,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
 	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
+	"github.com/mynet-club/mynet_agent/shared/probe"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -103,7 +104,7 @@ func (c *nodeHTTPClient) doSigned(
 		Node: id.nodeID, Sign: id.signer.Sign, Current: c.current,
 		Method: method, Path: backPath, Body: sendBody, SignedBody: signBody, Headers: extra,
 	}, true)
-	if err == nil && c.authTracker.Record(code, retried) && c.onAuthReload != nil {
+	if err == nil && backPath != probe.SyncPath && c.authTracker.Record(code, retried) && c.onAuthReload != nil {
 		c.authTracker.Reset()
 		c.onAuthReload()
 	}
