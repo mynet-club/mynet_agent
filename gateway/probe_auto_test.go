@@ -18,7 +18,10 @@ import (
 	"github.com/mynet-club/mynet_agent/mynetd/nodehttp"
 )
 
-func TestProbeAutoDelivery(t *testing.T) {
+func TestProbeAutoDelivery(t *testing.T)  { exerciseDelivery(t, false) }
+func TestProbeReadyDelivery(t *testing.T) { exerciseDelivery(t, true) }
+
+func exerciseDelivery(t *testing.T, pool bool) {
 	root := t.TempDir()
 	t.Setenv("MYNET_HOME", root)
 	// Fixture verifies coverage of the demand by the signed bytes. PHP tests
@@ -31,6 +34,7 @@ func TestProbeAutoDelivery(t *testing.T) {
 				NAT      string
 				NATUntil int64 `json:"nat_until"`
 				Epoch    string
+				Ready    bool
 				Need     []string
 			}
 		}
@@ -44,6 +48,13 @@ func TestProbeAutoDelivery(t *testing.T) {
 			need = append(need, 3)
 		}
 		report, _ := json.Marshal(map[string]any{"nat": body.Probe.NAT, "nat_until": body.Probe.NATUntil, "epoch": body.Probe.Epoch, "need": need})
+		if pool {
+			if !body.Probe.Ready || len(body.Probe.Need) != 0 {
+				w.WriteHeader(400)
+				return
+			}
+			report, _ = json.Marshal(map[string]any{"ready": true, "pool": []int{2, 3, 4}, "epoch": body.Probe.Epoch})
+		}
 		w.Header().Set(VerifiedHeader, id)
 		w.Header().Set("X-MyNet-Probe-Scope", "1/7/up")
 		w.Header().Set("X-MyNet-Probe-Demand", string(report))
@@ -51,7 +62,7 @@ func TestProbeAutoDelivery(t *testing.T) {
 	defer backend.Close()
 	s := NewServer(backend.URL, "")
 	s.AutoProbe = true
-	s.RequireProbeNAT(true)
+	s.RequireProbeNAT(!pool)
 	srv := httptest.NewTLSServer(s.Handler())
 	defer srv.Close()
 	beat := func(id, peers string) {
@@ -78,7 +89,11 @@ func TestProbeAutoDelivery(t *testing.T) {
 			t.Fatalf("unexpected policy %q %v", data, e)
 		}
 	}
-	for _, id := range []string{"2", "3"} {
+	members := []string{"2", "3"}
+	if pool {
+		members = append(members, "4")
+	}
+	for _, id := range members {
 		s.Registry().Register(id)
 		defer s.Registry().Unregister(id)
 		if err := os.Mkdir(filepath.Join(root, id), 0700); err != nil {
@@ -88,6 +103,17 @@ func TestProbeAutoDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 		beat(id, "")
+	}
+	if pool {
+		publish(true)
+		for _, id := range members {
+			beat(id, "")
+			data, err := os.ReadFile(filepath.Join(root, id, "probe.policy"))
+			if err != nil || !strings.HasPrefix(string(data), "probe-v2 ") || strings.Count(string(data), "\n") != 3 {
+				t.Fatalf("expected two authorized peers for %s, err=%v", id, err)
+			}
+		}
+		return
 	}
 	publish(false)
 	beat("2", "3")
