@@ -71,10 +71,11 @@ func (s *sampler) probeDemand(dir string, body, signed []byte, now time.Time) ([
 	data, _ := json.Marshal(struct {
 		NAT      string   `json:"nat,omitempty"`
 		NATUntil int64    `json:"nat_until,omitempty"`
+		Ready    bool     `json:"ready"`
 		Epoch    string   `json:"epoch"`
 		Need     []string `json:"need,omitempty"`
 		Done     []string `json:"done,omitempty"`
-	}{nat, until, fmt.Sprintf("%x", digest[:8]), need, done})
+	}{nat, until, true, fmt.Sprintf("%x", digest[:8]), need, done})
 	appendField := func(b []byte) []byte {
 		out := bytes.Clone(b[:len(b)-1])
 		if len(out) > 1 {

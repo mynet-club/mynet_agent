@@ -70,7 +70,7 @@ func setProbeEnabled(on bool) error {
 			}
 		}
 		if err == nil {
-			err = os.WriteFile(marker, []byte("probe-v1\n"), 0600)
+			err = os.WriteFile(marker, []byte("probe-v1+native\n"), 0600)
 		}
 	} else {
 		err = os.Remove(marker)

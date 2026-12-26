@@ -114,3 +114,44 @@ func TestProbeNAT(t *testing.T) {
 		t.Fatal("random pair still granted")
 	}
 }
+
+func TestReadyPoolNoTraffic(t *testing.T) {
+	var s Scheduler
+	now := time.Unix(1000, 0)
+	a, b, c := Key{1, 2, 3}, Key{1, 2, 4}, Key{1, 2, 5}
+	const roster = `{"epoch":"0123456789abcdef","ready":true,"pool":[3,4,5,6,7]}`
+	const idle = `{"epoch":"0123456789abcdef","ready":true}`
+	check := func(n int) []Task {
+		t.Helper()
+		tasks := s.Schedule(now, func(Key, time.Time) bool { return true })
+		if len(tasks) != n {
+			t.Fatalf("got %d links, want %d", len(tasks), n)
+		}
+		return tasks
+	}
+	s.Report(a, roster, now)
+	s.Report(Key{2, 2, 6}, idle, now)
+	s.Report(Key{1, 3, 7}, idle, now)
+	check(0)
+	now = now.Add(45 * time.Second)
+	s.Report(b, idle, now)
+	task := check(1)[0]
+	if !s.Current(b, 3, task.Ticket, now) {
+		t.Fatal("one sided roster failed")
+	}
+	s.Report(b, roster, now)
+	s.Report(c, idle, now)
+	check(3)
+	s.Report(c, "", now)
+	check(1)
+	s.Report(a, idle, now)
+	s.Report(b, idle, now)
+	if s.Current(b, 3, task.Ticket, now) {
+		t.Fatal("revoked ACL")
+	}
+	check(0)
+	s.Report(a, roster, now)
+	check(1)
+	now = now.Add(TTL)
+	check(0)
+}

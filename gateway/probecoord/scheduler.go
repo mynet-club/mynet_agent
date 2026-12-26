@@ -16,6 +16,8 @@ type report struct {
 	NATUntil   int64 `json:"nat_until"`
 	Epoch      string
 	Need, Done []uint64
+	Ready      bool
+	Pool       []uint64 // backend-projected eligible members, never client input
 	last       time.Time
 }
 type Link struct{ A, B Key }
@@ -41,7 +43,7 @@ func (s *Scheduler) Report(k Key, raw string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var r report
-	if len(raw) > 2048 || json.Unmarshal([]byte(raw), &r) != nil || len(r.Epoch) != 16 || len(r.Need)+len(r.Done) > 32 {
+	if len(raw) > 3072 || json.Unmarshal([]byte(raw), &r) != nil || len(r.Epoch) != 16 || len(r.Need)+len(r.Done) > 32 || len(r.Pool) > 64 || (!r.Ready && len(r.Pool) > 0) {
 		delete(s.reports, k)
 		return
 	}
@@ -79,6 +81,15 @@ func (s *Scheduler) Schedule(now time.Time, online func(Key, time.Time) bool) []
 		for _, id := range r.Need {
 			if id != 0 && id != k.Node {
 				demand[link(k, id)] = true
+			}
+		}
+		if r.Ready {
+			for _, id := range r.Pool {
+				peer := k
+				peer.Node = id
+				if id != 0 && id != k.Node && s.reports[peer].Ready {
+					demand[link(k, id)] = true
+				}
 			}
 		}
 		for _, id := range r.Done {
@@ -171,7 +182,8 @@ func (s *Scheduler) Current(k Key, peer, ticket uint64, now time.Time) bool {
 	return t != nil && s.matches(a, b, ticket, now) && t.Ticket == ticket && t.Until > now.Unix() &&
 		t.epochs == [2]string{a.Epoch, b.Epoch} && now.Sub(a.last) < TTL && now.Sub(b.last) < TTL &&
 		!slices.Contains(a.Done, l.B.Node) && !slices.Contains(b.Done, l.A.Node) &&
-		(slices.Contains(a.Need, l.B.Node) || slices.Contains(b.Need, l.A.Node))
+		(slices.Contains(a.Need, l.B.Node) || slices.Contains(b.Need, l.A.Node) ||
+			(a.Ready && b.Ready && (slices.Contains(a.Pool, l.B.Node) || slices.Contains(b.Pool, l.A.Node))))
 }
 
 // Low two ticket bits select the initiator. W3 issued only odd tickets.
