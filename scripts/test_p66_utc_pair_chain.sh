@@ -106,7 +106,14 @@ for test_name in ['TestP66GUIAxiosPairsThroughSingleLaravelProcess', 'TestUTCMan
         failed = re.findall(r'^--- FAIL: (\S+)', output, re.M)
         skipped = re.findall(r'^--- SKIP: (\S+)', output, re.M)
         package_ok = re.search(r'^ok\s+github.com/mynet-club/mynet_agent/cmd/mynetd\s', output, re.M)
-        vitest_ok = re.search(r'Tests\s+1 passed \(1\)', output) and re.search(r'Test Files\s+1 passed \(1\)', output) and 'pairs A-B idempotently, syncs, adds A-C, then revokes both peers in order' in output
+        # The same Vitest file has mutually exclusive normal and runtime cases.
+        # Only the named normal case may pass in this same-database run.
+        summaries = re.findall(r'nested Vitest summary: (.+)$', output, re.M)
+        vitest_ok = len(summaries) == 1 and re.fullmatch(
+            r'✓ .*?p66UtcPairChain\.integration\.test\.ts > P66 GUI to one Laravel pair database > '
+            r'pairs A-B idempotently, syncs, adds A-C, then revokes both peers in order'
+            r'(?: \d+ms)? \| Test Files\s+1 passed \(1\) \| Tests\s+1 passed(?: \(1\)| \| 1 skipped \(2\))',
+            summaries[0])
         php_ok = re.search(r'nested PHPUnit command=.* exit=0', output) and re.search(r'nested Laravel PHPUnit summary: OK \(1 test, [1-9][0-9]* assertions\)', output)
         quota_ok = 'default=100 Mbps/1000000000000000 bytes explicit=250 Mbps/2000000000000000 bytes' in output and 'ensure_calls=2 policy_count=2' in output
         # Survival for a few milliseconds is not evidence of a connection.
