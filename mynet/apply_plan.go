@@ -1069,7 +1069,12 @@ func applyRoutes(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool, applied
 	for _, r := range routes {
 		r.Device = resolveDevice(r.Device, plan.LocalAddresses)
 		owner := lookup(r.Destination)
-		if !routeTouchedWithExists(owner.dev, r.Device, ifaceExistsByName) {
+		// Darwin may cache a scoped host lookup through the default gateway
+		// while utun restarts. Add an unscoped host route without deleting
+		// the cache entry or any competing route created after the lookup.
+		if snap != nil && snap.OS == "darwin" && darwinGatewayClone(owner, r) {
+			r.Action = "add"
+		} else if !routeTouchedWithExists(owner.dev, r.Device, ifaceExistsByName) {
 			stats.skipped++
 			fmt.Fprintf(os.Stderr, "skip route %s: 现挂在 %s，保留已有路由 expected_dev=%s gateway=%s flags=%s reason=foreign_route\n", r.Destination, owner.dev, r.Device, owner.gateway, owner.flags)
 			log.Warn("跳过路由（其他接口占用）", "dest", r.Destination, "owner", owner.dev, "expected_dev", r.Device, "gateway", owner.gateway, "flags", owner.flags, "reason", "foreign_route")
@@ -1236,4 +1241,24 @@ func runProxyFirewall(dry bool, argv []string, input string) (string, error) {
 		return string(out), fmt.Errorf("%s: %w: %s", argv[0], err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+func darwinGatewayClone(o routeOwner, r RouteOp) bool {
+	if (r.Action != "add" && r.Action != "replace") || !isHostDest(r.Destination) ||
+		!strings.HasPrefix(r.Device, "utun") || r.Gateway != "" || net.ParseIP(o.gateway).To4() == nil ||
+		net.ParseIP(hostDestIP(r.Destination)).To4() == nil {
+		return false
+	}
+	flags := "," + o.flags + ","
+	for _, f := range []string{"UP", "HOST", "GATEWAY", "WASCLONED", "IFSCOPE"} {
+		if !strings.Contains(flags, ","+f+",") {
+			return false
+		}
+	}
+	for _, f := range []string{"STATIC", "REJECT", "BLACKHOLE", "LLINFO"} {
+		if strings.Contains(flags, ","+f+",") {
+			return false
+		}
+	}
+	return true
 }

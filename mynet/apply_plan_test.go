@@ -455,3 +455,24 @@ func TestApplyRouteStats(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinScopedGatewayCloneAddOnly(t *testing.T) {
+	o := routeOwner{"en0", "192.168.31.1", "UP,GATEWAY,HOST,DONE,WASCLONED,IFSCOPE,IFREF,GLOBAL"}
+	for _, tc := range []struct {
+		action, extra string
+		adds          int
+	}{{"replace", "", 1}, {"add", "", 1}, {"del", "", 0}, {"replace", ",STATIC", 0}, {"replace", ",REJECT", 0}, {"replace", ",BLACKHOLE", 0}} {
+		calls := 0
+		r := RouteOp{Action: tc.action, Destination: "10.182.236.193/32", Device: "utun4"}
+		applyRoutes(snapNoIP(), &ApplyPlan{Routes: []RouteOp{r}}, false, &applyJournal{}, nil, func(string) routeOwner { v := o; v.flags += tc.extra; return v }, func(_ bool, argv []string) error {
+			calls++
+			if argv[2] != "add" {
+				t.Fatalf("unexpected mutation %v", argv)
+			}
+			return nil
+		})
+		if calls != tc.adds {
+			t.Fatalf("%+v calls=%d", tc, calls)
+		}
+	}
+}
