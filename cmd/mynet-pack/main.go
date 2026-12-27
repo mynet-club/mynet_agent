@@ -92,6 +92,11 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 	if !slices.Contains([]string{"stable", "beta", "dev"}, channel) || (channel == "stable" && len(version.Prerelease) != 0) {
 		return fmt.Errorf("channel %q does not accept version %q", channel, spec.Version)
 	}
+	if spec.Package == "gnb" && version.Major == 1 && version.Minor == 7 {
+		if err := checkGNB17Channel(spec.Version, channel); err != nil {
+			return err
+		}
+	}
 	if shellSource != "" {
 		if payload != "" {
 			return fmt.Errorf("-shell-source and -payload are mutually exclusive")
@@ -211,7 +216,16 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 		programs = []string{"gnb", "gnb_ctl", "gnb_es", "gnb_crypto"}
 		spec.Install.Restart = []string{"gnb"}
 		spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.6.0", Features: []string{"p2_proxy"}}
-		if err := verifyGNBBuild(payload, sums, ext, programs, spec.Version == "1.7.0-beta"); err != nil {
+		version, err := upgrade.ParsePackageVersionV2("gnb", spec.Version)
+		if err != nil {
+			return err
+		}
+		sourceVersion := ""
+		if version.Major == 1 && version.Minor == 7 {
+			sourceVersion, _, _ = strings.Cut(version.Normalized, "-")
+			spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.7.0", Features: []string{"p2_proxy"}}
+		}
+		if err := verifyGNBBuild(payload, sums, ext, programs, sourceVersion); err != nil {
 			return err
 		}
 		if spec.Target.OS == "windows" {
@@ -327,6 +341,15 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 	return nil
 }
 
+// Keep the first stable revision separate from the upstream Dev version.
+func checkGNB17Channel(version, channel string) error {
+	if (channel == "stable" && version == "1.7.0.1") ||
+		(channel == "beta" && version == "1.7.0-beta") {
+		return nil
+	}
+	return fmt.Errorf("unapproved GNB 1.7 version %q for channel %q", version, channel)
+}
+
 // Cross-built targets cannot be executed on the packer. The modular CLI
 // emits separate C strings, so require the fragments and implementation markers.
 func hasModularProbe(binary []byte) bool {
@@ -338,7 +361,7 @@ func hasModularProbe(binary []byte) bool {
 	return true
 }
 
-func verifyGNBBuild(payload, sums, ext string, programs []string, beta bool) error {
+func verifyGNBBuild(payload, sums, ext string, programs []string, sourceVersion string) error {
 	proof, err := os.Open(sums)
 	if err != nil {
 		return fmt.Errorf("GNB build checksums: %w", err)
@@ -364,10 +387,20 @@ func verifyGNBBuild(payload, sums, ext string, programs []string, beta bool) err
 		if hashes[name+ext] != hex.EncodeToString(hash[:]) {
 			return fmt.Errorf("%s does not match the GNB build checksum", name)
 		}
-		if name == "gnb" && beta && !hasModularProbe(binary) {
-			return fmt.Errorf("GNB beta missing Probe v2 or Proxy capability")
+		if name != "gnb" {
+			continue
 		}
-		if name == "gnb" && !beta && !bytes.Contains(binary, []byte("Features: proxy")) {
+		if sourceVersion != "" {
+			if !hasModularProbe(binary) {
+				return fmt.Errorf("managed GNB missing Probe v2 or Proxy capability")
+			}
+			// A Dev snapshot and a managed revision can share the same upstream
+			// protocol. Require the binary's own revision before signing.
+			banner := "GNB version Dev " + sourceVersion + "  protocol version 1.7.0\x00"
+			if !bytes.Contains(binary, []byte(banner)) {
+				return fmt.Errorf("GNB binary does not match expected version %s", sourceVersion)
+			}
+		} else if !bytes.Contains(binary, []byte("Features: proxy")) {
 			return fmt.Errorf("GNB binary lacks declared p2_proxy capability")
 		}
 	}

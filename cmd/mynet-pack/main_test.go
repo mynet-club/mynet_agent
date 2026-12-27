@@ -87,13 +87,13 @@ func TestGNBRejectsMixedBuildBeforeSigning(t *testing.T) {
 	if err := os.WriteFile(sums, []byte(proof.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyGNBBuild(dir, sums, "", programs, false); err != nil {
+	if err := verifyGNBBuild(dir, sums, "", programs, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "gnb_ctl"), []byte("other build"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyGNBBuild(dir, sums, "", programs, false); err == nil {
+	if err := verifyGNBBuild(dir, sums, "", programs, ""); err == nil {
 		t.Fatal("GNB from a different build was accepted")
 	}
 }
@@ -200,6 +200,58 @@ func TestModularProbeMarkers(t *testing.T) {
 		}
 		if hasModularProbe([]byte(data)) != (omit == -1) {
 			t.Fatalf("omitted %d", omit)
+		}
+	}
+}
+
+func TestManagedGNBReleaseIdentity(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const markers = "Features:\x00 probe-v1 probe-v2\x00 proxy\x00/proxy.conf\x00/probe.enabled\x00"
+	for _, tc := range []struct {
+		name, binaryVersion, wantVersion, features string
+		ok                                         bool
+	}{
+		{"stable", "1.7.0.1", "1.7.0.1", markers, true},
+		{"beta", "1.7.0", "1.7.0", markers, true},
+		{"relabelled beta", "1.7.0", "1.7.0.1", markers, false},
+		{"stable without Probe", "1.7.0.1", "1.7.0.1", "Features: proxy", false},
+		{"beta without Probe", "1.7.0", "1.7.0", "Features: proxy", false},
+		{"standalone", "1.7.0.1", "1.7.0.1", strings.ReplaceAll(markers, "/probe.enabled", ""), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.features + "GNB version Dev " + tc.binaryVersion + "  protocol version 1.7.0\x00")
+			if err := os.WriteFile(filepath.Join(dir, "bin", "gnb"), data, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sums := filepath.Join(dir, "SHA256SUMS")
+			if err := os.WriteFile(sums, []byte(fmt.Sprintf("%x  gnb\n", sha256.Sum256(data))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := verifyGNBBuild(dir, sums, "", []string{"gnb"}, tc.wantVersion)
+			if (err == nil) != tc.ok {
+				t.Fatalf("wanted success=%t, got %v", tc.ok, err)
+			}
+		})
+	}
+}
+
+func TestGNB17ApprovedChannels(t *testing.T) {
+	for _, tc := range []struct {
+		version, channel string
+		ok               bool
+	}{
+		{"1.7.0-beta", "beta", true},
+		{"1.7.0.1", "stable", true},
+		{"1.7.0-beta", "stable", false},
+		{"1.7.0.1", "beta", false},
+		{"1.7.0", "stable", false},
+		{"1.7.0.2", "stable", false},
+	} {
+		if err := checkGNB17Channel(tc.version, tc.channel); (err == nil) != tc.ok {
+			t.Errorf("%s %s: %v", tc.version, tc.channel, err)
 		}
 	}
 }
