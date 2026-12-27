@@ -428,6 +428,10 @@ func parseExitProbeLine(stdout string) map[string]any {
 				}
 			case "reachable":
 				probe["reachable"] = v == "true"
+			case "recovering":
+				if v == "true" || v == "false" {
+					probe["recovering"] = v == "true"
+				}
 			case "monitoring":
 				probe["monitoring"] = v == "true"
 			case "rtt_ms":

@@ -1666,6 +1666,7 @@ func accelMenuTextStructured(wanted bool, state string, active bool, domains int
 
 // exitProbeBrief 与 acceleration/status 的 runtime.exit_probe 对齐（驱动探活）。
 type exitProbeBrief struct {
+	Recovering bool    `json:"recovering"`
 	Target     string  `json:"target"`
 	NodeID     string  `json:"node_id"`
 	Driver     string  `json:"driver"`
@@ -1683,6 +1684,9 @@ func formatExitProbeLine(p exitProbeBrief) string {
 	if !p.Monitoring {
 		return "节点未监测"
 	}
+	if p.Reachable && p.Recovering {
+		return "恢复确认中"
+	}
 	if p.Reachable {
 		if p.RTTMs > 0 {
 			return fmt.Sprintf("节点可达 %.0fms", p.RTTMs)
@@ -1699,6 +1703,9 @@ func accelNodeMenuText(p exitProbeBrief) string {
 	}
 	if !p.Monitoring {
 		return "未监测"
+	}
+	if p.Reachable && p.Recovering {
+		return "恢复确认中"
 	}
 	if p.Reachable {
 		if p.RTTMs > 0 {
