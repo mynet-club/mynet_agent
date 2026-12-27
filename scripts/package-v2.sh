@@ -285,14 +285,11 @@ case "$kind" in
             *) echo "不支持的 GNB 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
         case "$version" in
-            1.7.0.1)
-                [ "${PACKAGE_CHANNEL:-beta}" = stable ] || { echo "1.7.0.1 requires stable channel" >&2; exit 1; }
-                source_channel=stable
-                check_source
-                sh scripts/release-sources.sh verify stable "v$version" ;;
             1.7.0-beta)
                 [ "${PACKAGE_CHANNEL:-beta}" = beta ] || { echo "GNB beta requires beta channel" >&2; exit 1; }
-                source_channel=beta ;;
+                source_channel=beta
+                check_source
+                sh scripts/release-sources.sh verify beta "v$version" ;;
             1.7.*) echo "GNB $version has no approved source route" >&2; exit 1 ;;
             *) source_channel=main ;;
         esac
@@ -306,7 +303,7 @@ case "$kind" in
             [ "$(sed -n 's/^release_source_commit=//p' "$stage/gnb/MANIFEST")" = "$pinned_source" ] || {
             echo "GNB manifest does not match selected source" >&2; exit 1;
         }
-        if [ "$source_channel" = stable ]; then check_source; fi
+        if [ "$source_channel" = beta ]; then check_source; fi
         commit=$pinned_source
         for name in gnb gnb_ctl gnb_es gnb_crypto; do
             cp "$stage/gnb/$name$ext" "$payload/bin/"

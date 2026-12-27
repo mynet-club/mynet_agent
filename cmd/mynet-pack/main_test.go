@@ -214,7 +214,7 @@ func TestManagedGNBReleaseIdentity(t *testing.T) {
 		name, binaryVersion, wantVersion, features string
 		ok                                         bool
 	}{
-		{"stable", "1.7.0.1", "1.7.0.1", markers, true},
+		{"historical binary inspection only", "1.7.0.1", "1.7.0.1", markers, true},
 		{"beta", "1.7.0", "1.7.0", markers, true},
 		{"relabelled beta", "1.7.0", "1.7.0.1", markers, false},
 		{"stable without Probe", "1.7.0.1", "1.7.0.1", "Features: proxy", false},
@@ -244,10 +244,12 @@ func TestGNB17ApprovedChannels(t *testing.T) {
 		ok               bool
 	}{
 		{"1.7.0-beta", "beta", true},
-		{"1.7.0.1", "stable", true},
+		{"1.7.0.1", "stable", false},
 		{"1.7.0-beta", "stable", false},
 		{"1.7.0.1", "beta", false},
 		{"1.7.0", "stable", false},
+		{"1.7.1-beta", "beta", false},
+		{"1.7.0", "beta", false},
 		{"1.7.0.2", "stable", false},
 	} {
 		if err := checkGNB17Channel(tc.version, tc.channel); (err == nil) != tc.ok {

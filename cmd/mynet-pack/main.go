@@ -341,10 +341,9 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 	return nil
 }
 
-// Keep the first stable revision separate from the upstream Dev version.
+// Only the managed Beta is active until the upstream Release is integrated.
 func checkGNB17Channel(version, channel string) error {
-	if (channel == "stable" && version == "1.7.0.1") ||
-		(channel == "beta" && version == "1.7.0-beta") {
+	if channel == "beta" && version == "1.7.0-beta" {
 		return nil
 	}
 	return fmt.Errorf("unapproved GNB 1.7 version %q for channel %q", version, channel)
