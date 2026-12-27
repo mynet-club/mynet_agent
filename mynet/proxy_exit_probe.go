@@ -37,6 +37,7 @@ const wgHandshakeFresh = 2 * time.Minute
 
 // ExitProbeResult 一次到加速节点的探测结果（驱动探活，非主动 TCP）。
 type ExitProbeResult struct {
+	Recovering bool `json:"recovering,omitempty"`
 	// NodeID 出口节点 ID（与 ProxyExit.NodeID 同形）。
 	NodeID string `json:"node_id,omitempty"`
 	// Target 出口 overlay VIP（展示用，可空）。
@@ -127,18 +128,21 @@ func probeExitOnce(nodeID, via string, now time.Time) ExitProbeResult {
 		return res
 	}
 	// gnb 优先：PC 加速主路径是 gnb P2；wg 用 handshake。
-	if link, found := probeGnbExit(id, via, now); found {
+	return probePeerSnapshot(id, via, now, gnbExitPeerLinks(gnbProbeMapDir()))
+}
+func probePeerSnapshot(id int64, via string, now time.Time, links map[int64]driver.PeerLink) ExitProbeResult {
+	if link, found := probeGnbExit(id, via, now, links); found {
 		return link
 	}
 	if hs, found := probeWgExit(id, via, now); found {
 		return hs
 	}
-	res.Error = "driver peer not found"
+	res := ExitProbeResult{NodeID: formatNodeID(id), Target: via, Driver: "none", Method: "none", AgeMs: -1, At: now.UTC(), Error: "driver peer not found"}
 	return res
 }
 
 // probeGnbExit 读 gnb.map（gnb_ctl -s）取 lastping + 时延。found=false 表示无 gnb 表。
-func probeGnbExit(id int64, via string, now time.Time) (ExitProbeResult, bool) {
+func probeGnbExit(id int64, via string, now time.Time, links map[int64]driver.PeerLink) (ExitProbeResult, bool) {
 	res := ExitProbeResult{
 		NodeID: formatNodeID(id),
 		Target: via,
@@ -147,7 +151,7 @@ func probeGnbExit(id int64, via string, now time.Time) (ExitProbeResult, bool) {
 		AgeMs:  -1,
 		At:     now.UTC(),
 	}
-	links := gnbExitPeerLinks(gnbProbeMapDir())
+
 	if links == nil {
 		return res, false
 	}
@@ -168,13 +172,23 @@ func probeGnbExit(id int64, via string, now time.Time) (ExitProbeResult, bool) {
 		}
 	}
 	if !ok {
+		res.Error = "driver peer not found"
 		return res, true // 有 gnb 表但没这个出口
 	}
+	res.Recovering = pl.ProxyRecovering
 	res.Link = pl.Link
 	res.RTTMs = pl.LatencyMs
 	if !pl.LastPing.IsZero() {
 		res.LastPing = pl.LastPing.UTC()
 		res.AgeMs = now.Sub(pl.LastPing).Milliseconds()
+	}
+	if pl.ProxyIngressOpen != nil && !*pl.ProxyIngressOpen {
+		res.Error = "ingress closed"
+		return res, true
+	}
+	if pl.ProxyStale {
+		res.Error = "proxy heartbeat timeout"
+		return res, true
 	}
 	res.Reachable = gnbExitReachable(pl, now)
 	if !res.Reachable {
@@ -197,6 +211,9 @@ func gnbExitReachable(pl driver.PeerLink, now time.Time) bool {
 	}
 	if pl.LastPing.IsZero() {
 		return false
+	}
+	if pl.Link == "direct" {
+		return now.Sub(pl.LastPing) <= 60*time.Second
 	}
 	return now.Sub(pl.LastPing) <= exitLastPingStale
 }
@@ -434,6 +451,10 @@ func ProbeMultiExits(exits []domain.ProxyExit, now time.Time) MultiExitProbeSumm
 		TotalConfigured: len(exits),
 		Entries:         make([]MultiExitProbeEntry, 0, len(exits)),
 	}
+	var links map[int64]driver.PeerLink
+	if len(exits) > 0 {
+		links = gnbExitPeerLinks(gnbProbeMapDir())
+	}
 	for _, e := range exits {
 		w := e.Weight
 		if w <= 0 {
@@ -452,7 +473,11 @@ func ProbeMultiExits(exits []domain.ProxyExit, now time.Time) MultiExitProbeSumm
 			Enabled: e.Enabled,
 		}
 		if e.Enabled {
-			entry.ExitProbeResult = probeExitOnce(strings.TrimSpace(e.NodeID), strings.TrimSpace(e.Via), now)
+			if id, ok := parseExitNodeID(e.NodeID); ok {
+				entry.ExitProbeResult = probePeerSnapshot(id, strings.TrimSpace(e.Via), now, links)
+			} else {
+				entry.ExitProbeResult = probeExitOnce(e.NodeID, e.Via, now)
+			}
 			if entry.Reachable {
 				summary.TotalReachable++
 				if !summary.HasActiveExit || order < summary.ActiveOrder {
@@ -476,10 +501,19 @@ func ProbeMultiExits(exits []domain.ProxyExit, now time.Time) MultiExitProbeSumm
 	if !summary.HasActiveExit {
 		return summary
 	}
+	stableOrder := -1
+	for _, e := range summary.Entries {
+		if e.Reachable && !e.Recovering && (stableOrder < 0 || e.Order < stableOrder) {
+			stableOrder = e.Order
+		}
+	}
+	if stableOrder >= 0 {
+		summary.ActiveOrder = stableOrder
+	}
 	totalActiveWeight := 0
 	for i := range summary.Entries {
 		e := &summary.Entries[i]
-		if e.Enabled && e.Reachable && e.Order == summary.ActiveOrder {
+		if e.Enabled && e.Reachable && e.Order == summary.ActiveOrder && (stableOrder < 0 || !e.Recovering) {
 			e.ActiveTier = true
 			totalActiveWeight += e.Weight
 		}

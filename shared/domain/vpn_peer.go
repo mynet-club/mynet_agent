@@ -17,6 +17,9 @@ type VPNAddress struct {
 // VPNPeer VPN对等节点实体 (Driver无关的抽象)
 // 适用于 GNB、WireGuard 等任何 VPN driver
 type VPNPeer struct {
+	ProxyStale       bool  `json:"proxy_stale,omitempty"`
+	ProxyRecovering  bool  `json:"proxy_recovering,omitempty"`
+	ProxyIngressOpen *bool `json:"ingress_open,omitempty"`
 	// 基础信息
 	PeerID     int64  `json:"peer_id"`     // ✅ 对等节点ID (必须int64)
 	NodeID     int64  `json:"node_id"`     // ✅ 关联的MyNet节点ID

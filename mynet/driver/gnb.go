@@ -958,6 +958,13 @@ func parseGNBStatus(out string) []*domain.VPNPeer {
 			if cur.LatencyMs == 0 {
 				cur.LatencyMs = float64(firstUint(afterKey(line))) / 1000
 			}
+		case line == "proxy_stale:1":
+			cur.ProxyStale = true
+		case line == "proxy_recovering:1":
+			cur.ProxyRecovering = true
+		case line == "proxy_ingress:open" || line == "proxy_ingress:closed":
+			open := line == "proxy_ingress:open"
+			cur.ProxyIngressOpen = &open
 		case strings.HasPrefix(line, "ping_ts_sec:"):
 			sent = int64(firstUint(afterKey(line)))
 		case strings.HasPrefix(line, "addr4_update_ts_sec:"):
@@ -1516,6 +1523,9 @@ func RenderGNBNodeConfFromBundle(b *domain.VPNBundle) string {
 // Link 为兼容字段：direct / relay / local / offline / unknown；
 // ConnectionStatus 为统一双状态模型标准枚举：direct / relay / disconnected / connecting / unknown / local。
 type PeerLink struct {
+	ProxyStale       bool
+	ProxyRecovering  bool
+	ProxyIngressOpen *bool
 	// PeerIn/Out are from the remote node's perspective in gnb_ctl.
 	PeerIn, PeerOut  uint64
 	NodeID           int64
@@ -1564,7 +1574,10 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 			confirmed = &ts
 		}
 		m[p.NodeID] = PeerLink{
-			PeerIn: p.RxBytes, PeerOut: p.TxBytes,
+			ProxyStale:       p.ProxyStale,
+			ProxyRecovering:  p.ProxyRecovering,
+			ProxyIngressOpen: p.ProxyIngressOpen,
+			PeerIn:           p.RxBytes, PeerOut: p.TxBytes,
 			NodeID:           p.NodeID,
 			Overlay:          p.VirtualIP,
 			Link:             link,

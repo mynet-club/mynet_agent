@@ -246,6 +246,13 @@ func TestParseGNBStatusRealFormat(t *testing.T) {
 	}
 }
 
+func TestProxyTimeoutDoesNotOverridePeerLink(t *testing.T) {
+	peers := parseGNBStatus("node 88\nproxy_stale:1\nproxy_ingress:open\ntun_ipv4 10.1.0.10\nipv4 Direct Point to Point\n")
+	if len(peers) != 1 || !peers[0].ProxyStale || linkFromStatus(peers[0]) != "direct" {
+		t.Fatalf("peers=%+v", peers)
+	}
+}
+
 // 双栈部分直连：IPv4 Direct + IPv6 InDirect（或反向）必须保持 online/direct，
 // 零流量也不得单独判离线。
 func TestParseGNBStatusDualStackPartialDirectStaysDirect(t *testing.T) {
