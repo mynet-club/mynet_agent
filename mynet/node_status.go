@@ -163,14 +163,13 @@ func ComputeNodeStatus() NodeStatus {
 
 func defaultProbe() statusProbe {
 	home := utils.GetMyNetHome()
+	route, local := statusRouteProbes()
 	return statusProbe{
-		home:     home,
-		gnbPath:  lookGnb(),
-		pidAlive: pidAlive,
-		routeExists: func(dest string) bool {
-			return osRouteExists(dest)
-		},
-		localRouteExists: localRouteExists,
+		home:             home,
+		gnbPath:          lookGnb(),
+		pidAlive:         pidAlive,
+		routeExists:      route,
+		localRouteExists: local,
 		findIface:        ifaceWithAddr,
 		ifaceExists:      ifaceExistsByName,
 		ifaceStats:       ifaceStats,

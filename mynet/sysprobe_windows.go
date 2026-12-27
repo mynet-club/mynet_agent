@@ -22,15 +22,3 @@ func pidAlive(pid int) bool {
 	}
 	return strings.Contains(string(out), strconv.Itoa(pid))
 }
-
-func osRouteExists(dest string) bool {
-	out, err := exec.Command("route", "print", "-4").Output()
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(out), dest)
-}
-
-func localRouteExists(host string) bool {
-	return osRouteExists(host)
-}

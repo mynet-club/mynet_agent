@@ -64,3 +64,7 @@ func darwinRouteGet(host string) bool {
 	}
 	return strings.Contains(string(out), "interface:")
 }
+
+func statusRouteProbes() (func(string) bool, func(string) bool) {
+	return osRouteExists, localRouteExists
+}
