@@ -104,7 +104,11 @@ void mynet_mobile_detect_send(gnb_core_t *core, uint64_t peer, gnb_address_t *ad
         // Managed sends already consume the shared 20/s budget per socket.
         // Sleeping here also stalls ordinary replies and signed PUSH processing
         // on the same index worker until the grant has expired.
+#ifdef GNB_NO_PROBE
+        const uint32_t delay = interval_usec;
+#else
         const uint32_t delay = (core->probe && peer) ? 0 : interval_usec;
+#endif
         gnb_send_detect_probe(core, peer, address, payload, delay);
         remember_exit_probe(core, peer, address, payload);
     }
