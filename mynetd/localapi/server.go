@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/utc/provision"
@@ -57,6 +58,7 @@ type Server struct {
 	mux                   *http.ServeMux
 	ln                    net.Listener
 	srv                   *http.Server
+	drained               chan struct{}
 	// Ops 执行器命令分派（mynet <子命令>），由 mynetd 装配注入。
 	Ops func(argv []string) (any, error)
 	// Relay 向导登录等平台调用：经 gateway 打后端。可注入便于测试。
@@ -274,7 +276,29 @@ func (s *Server) ServeListener(ln net.Listener) error {
 	s.ln = ln
 	s.startNetworkMonitor()
 	s.srv = &http.Server{Handler: s.withAccessLog(s.withSecurity(s.mux))}
-	go func() { _ = s.srv.Serve(ln) }()
+	// Count the accept loop as well as its connections. Serve reports
+	// StateNew before returning, so the count cannot reach zero while
+	// an accepted connection is still waiting to be registered.
+	s.drained = make(chan struct{})
+	var live atomic.Int64
+	live.Store(1)
+	done := func() {
+		if live.Add(-1) == 0 {
+			close(s.drained)
+		}
+	}
+	s.srv.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			live.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			done()
+		}
+	}
+	go func() {
+		defer done()
+		_ = s.srv.Serve(ln)
+	}()
 	return nil
 }
 
@@ -293,12 +317,19 @@ func (s *Server) Drain(ctx context.Context) error {
 	if s.srv == nil {
 		return os.ErrInvalid
 	}
-	err := s.srv.Shutdown(ctx)
-	if err != nil {
+	// Shutdown sets inShutdown before closing the listener. net/http then
+	// discards even a complete first request if readRequest returns after
+	// that point. Close only our listener copy; the successor owns a dup.
+	defer s.network.close()
+	_ = s.ln.Close()
+	s.srv.SetKeepAlivesEnabled(false)
+	select {
+	case <-s.drained:
+		return nil
+	case <-ctx.Done():
 		_ = s.srv.Close()
+		return ctx.Err()
 	}
-	s.network.close()
-	return err
 }
 
 func (s *Server) Addr() string {
