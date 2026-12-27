@@ -1,14 +1,96 @@
 """Run under unshare -n on a disposable Linux build host. No host routes."""
 import argparse
 import os
+import re
 from pathlib import Path
+import shutil
 import socket
 import subprocess as sp
 import tempfile
 import time
 
 
-def run(client, peer, root, processes):
+class Service:
+    """Exercise the installed unit's driver-run command in a transient network lab."""
+
+    def __init__(self, root, keeper, agent, client, peer):
+        self.root = root
+        self.keeper = keeper
+        self.namespace = f'/proc/{keeper}/ns/net'
+        self.name = 'mynet-lab-' + root.name + '.service'
+        self.active = root / 'active'
+        self.started = False
+        shutil.copy2(agent, root / 'mynet')
+        for version, source in [('legacy', client), ('beta', peer)]:
+            (root / version).mkdir()
+            for name in ('gnb', 'gnb_ctl', 'gnb_es', 'gnb_crypto'):
+                shutil.copy2(source / name, root / version / name)
+        self.active.symlink_to('legacy')
+
+    def check_version(self):
+        version = self.active.resolve().name
+        banner = sp.check_output([self.active/'gnb', '--version'], text=True,
+                                 stderr=sp.STDOUT, timeout=5)
+        match = re.search(r'GNB version (?:Dev )?([0-9.]+)\s', banner)
+        if not match or match[1] != {'legacy': '1.6.9', 'beta': '1.7.0'}[version]:
+            raise RuntimeError('expected legacy 1.6.9 and Beta 1.7.0 suites')
+
+    def start(self):
+        self.check_version()
+        sp.run(['systemd-run', '--collect', '--unit', self.name,
+                '-p', 'NetworkNamespacePath=' + self.namespace, '-p', 'PrivateTmp=yes',
+                '-p', 'Restart=always', '-p', 'RestartSec=3', '-p', 'TimeoutStopSec=15',
+                '-p', 'RuntimeMaxSec=210', '-p', 'LimitNOFILE=65536',
+                '--setenv', f'MYNET_HOME={self.root}', self.root/'mynet', 'utc', 'driver-run',
+                '--binary', self.active/'gnb', '-c', self.root/'1', '--systemd'], check=True)
+        self.started = True
+        self.wait_for_gnb(0)
+
+    def pid(self):
+        return int(sp.check_output(['systemctl', 'show', self.name, '-p', 'MainPID',
+                                    '--value'], text=True).strip() or 0)
+
+    def wait_for_gnb(self, previous):
+        for _ in range(100):
+            pid = self.pid()
+            try:
+                if pid and pid != previous and os.path.samefile(f'/proc/{pid}/exe', self.active/'gnb'):
+                    if not os.path.samefile(f'/proc/{pid}/ns/net', self.namespace):
+                        raise RuntimeError('unexpected service network namespace')
+                    self.current = pid
+                    print('PASS running', self.active.resolve().name, pid, flush=True)
+                    return
+            except FileNotFoundError:
+                pass
+            time.sleep(.1)
+        raise RuntimeError('systemd did not launch expected GNB')
+
+    def poll(self):
+        return None if self.pid() == self.current else 1
+
+    def change(self, action):
+        if action == 'crash':
+            sp.run(['systemctl', 'kill', '--kill-whom=main', '--signal=KILL', self.name],
+                   check=True)
+        else:
+            link = self.root / 'next'
+            link.symlink_to('beta' if action == 'upgrade' else 'legacy')
+            link.replace(self.active)
+            self.check_version()
+            sp.run(['systemctl', 'restart', self.name], check=True)
+        self.wait_for_gnb(self.current)
+
+    def stop(self):
+        if self.started:
+            sp.run(['systemctl', 'stop', self.name], check=True)
+            links = sp.check_output(['nsenter', '-t', self.keeper, '-n', 'ip', '-o', 'link'],
+                                    text=True)
+            if 'natgnb1' in links:
+                raise RuntimeError('client TUN still present after service stop')
+            print('PASS systemd stop removed client TUN')
+
+
+def run(client, peer, root, processes, agent=None):
     if (os.geteuid() or os.path.samefile('/proc/self/ns/net', '/proc/1/ns/net')
             or socket.if_nameindex() != [(1, 'lo')]):
         raise SystemExit('Use a fresh, isolated network namespace')
@@ -18,6 +100,8 @@ def run(client, peer, root, processes):
     endpoints = []
     for i, address in enumerate(['192.168.80', '198.51.100'], 1):
         keeper = sp.Popen(['unshare', '-n', 'sleep', '240'])
+        if i == 1:
+            client_keeper = str(keeper.pid)
         processes.append(keeper)
         for _ in range(100):
             if not os.path.samefile('/proc/self/ns/net', f'/proc/{keeper.pid}/ns/net'):
@@ -46,12 +130,6 @@ table ip lab {
  }
 }
 """)
-    # Wait for the outbound mapping before the peer sends its first probe.
-    # Reverse traffic before SNAT can otherwise claim the translated tuple.
-    def translated():
-        table = sp.check_output(['nft', 'list', 'chain', 'ip', 'lab', 'post'], text=True)
-        return 'counter packets ' in table and 'counter packets 0 ' not in table
-
     for i in [1, 2]:
         d = root / str(i)
         (d/'security').mkdir(parents=True)
@@ -70,6 +148,9 @@ table ip lab {
         table = sp.check_output(['nft', 'list', 'chain', 'ip', 'lab', 'post'], text=True)
         return 'counter packets ' in table and 'counter packets 0 ' not in table
 
+    if agent:
+        service = Service(root, client_keeper, agent, client, peer)
+        processes.append(service)
     for i in [1, 2]:
         if i == 2:
             for _ in range(150):
@@ -80,9 +161,24 @@ table ip lab {
                 raise RuntimeError('no outbound mapping')
         d = root / str(i)
         os.link(root/str(3-i)/f'security/{3-i}.public', d/f'ed25519/{3-i}.public')
+        if agent and i == 1:
+            service.start()
+            continue
         binary = (client if i == 1 else peer)/'gnb'
         processes.append(sp.Popen([*endpoints[i-1], binary, '-c', d],
                                    stdout=sp.DEVNULL, stderr=sp.DEVNULL))
+    check_path(endpoints, processes)
+    if agent:
+        for action in ('upgrade', 'crash', 'rollback'):
+            service.change(action)
+            check_path(endpoints, processes)
+            print('PASS', action, flush=True)
+    if not translated():
+        raise RuntimeError('NAT rule was not exercised')
+    print('PASS bidirectional TUN through kernel SNAT with port translation')
+
+
+def check_path(endpoints, processes):
     for attempt in range(60):
         if attempt % 8 == 0:
             print(f"waiting for overlay, attempt {attempt}", flush=True)
@@ -95,23 +191,26 @@ table ip lab {
     else:
         raise RuntimeError('no tunneled reply through NAT')
     for i, ns in enumerate(endpoints, 1):
-        router(*ns, 'ping', '-I', f'natgnb{i}', '-c5', '-i0.2', '-W1', '-w6', f'10.156.56.{3-i}')
-    if not translated():
-        raise RuntimeError('NAT rule was not exercised')
-    print('PASS bidirectional TUN through kernel SNAT with port translation')
+        sp.run([*ns, 'ping', '-I', f'natgnb{i}', '-c5', '-i0.2', '-W1', '-w6',
+                f'10.156.56.{3-i}'], check=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('client', type=Path)
     parser.add_argument('peer', type=Path)
+    parser.add_argument('--agent', type=Path,
+                        help='use a transient systemd client, client=legacy and peer=Beta')
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as temp:
+    with tempfile.TemporaryDirectory(dir='/run' if args.agent else None) as temp:
         children = []
         try:
-            run(args.client.resolve(), args.peer.resolve(), Path(temp), children)
+            run(args.client.resolve(), args.peer.resolve(), Path(temp), children, args.agent)
         finally:
             for p in reversed(children):
+                if isinstance(p, Service):
+                    p.stop()
+                    continue
                 p.terminate()
                 try:
                     p.wait(3)
