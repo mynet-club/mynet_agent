@@ -29,7 +29,7 @@ func (s *sampler) schedule(host, ticket string) {
 	if err != nil {
 		return
 	}
-	addrs, err := net.InterfaceAddrs()
+	addrs, err := probeInterfaces()
 	if err != nil {
 		return
 	}

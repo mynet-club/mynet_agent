@@ -18,6 +18,7 @@ var errUnavailable = errors.New("probe sync unavailable")
 type probeSync struct {
 	sent    atomic.Uint64
 	hint    atomic.Bool
+	rebound atomic.Bool
 	mu      sync.Mutex
 	applied uint64
 	base    string
@@ -61,6 +62,12 @@ func (c *Client) ProbeEvent(name string) bool {
 	return true
 }
 
+// NetworkRebound invalidates the backoff of outstanding local demand. It
+// does not create demand, renew a grant, or change the negotiated origin.
+func (c *Client) NetworkRebound() {
+	c.fast.rebound.Store(true)
+}
+
 type syncPlan struct {
 	key         string
 	next, limit time.Time
@@ -68,6 +75,11 @@ type syncPlan struct {
 	pending     bool
 	window      time.Time
 	requests    int
+}
+
+// Retain both the minimum spacing and rolling request budget across a handoff.
+func (p *syncPlan) rebound() {
+	p.key, p.attempt, p.next = "", 0, time.Time{}
 }
 
 func (p *syncPlan) due(now time.Time, need []string, hint bool) bool {
@@ -118,6 +130,9 @@ func (c *Client) RunProbeSync(ctx context.Context, current func() bool, send fun
 		need, _, _, ok := readDemand(c.ProbeDir, now)
 		if !ok {
 			continue
+		}
+		if c.fast.rebound.Swap(false) {
+			plan.rebound()
 		}
 		hint := c.fast.hint.Swap(false)
 		if !retry.IsZero() && !now.Before(retry) {

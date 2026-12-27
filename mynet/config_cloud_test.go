@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -36,13 +38,30 @@ func TestDeviceHints(t *testing.T) {
 		if r.Method != "POST" || r.URL.Path != "/api/v1/nodes/deviceinfo" {
 			t.Errorf("unexpected request %s", r.URL.Path)
 		}
-		fmt.Fprint(w, `{"success":true,"data":{"devices":[{"node_id":"12345678901234567","device_info":{"os_name":"Linux","public_ip":"unused"}},{"node_id":23,"device_info":{"os_name":"Windows"}},{"node_id":42,"device_info":null}]}}`)
+		fmt.Fprint(w, `{"success":true,"data":{"devices":[{"node_id":"12345678901234567","device_info":{"os_name":"Linux","public_ip":"unused","local_ips":["192.168.1.2","127.0.0.1","8.8.8.8","fe80::1","invalid"]}},{"node_id":23,"device_info":{"os_name":"Windows"}},{"node_id":42,"device_info":null}]}}`)
 	}))
 	defer srv.Close()
 	first := map[string]any{"node_id": "12345678901234567"}
 	second := map[string]any{"node_id": float64(23)}
-	addDeviceHints(&backClient{base: srv.URL, hc: http.DefaultClient}, []any{first, second, map[string]any{"node_id": "42"}})
+	hints := addDeviceHints(&backClient{base: srv.URL, hc: http.DefaultClient}, []any{first, second, map[string]any{"node_id": "42"}})
+	if got := hints["12345678901234567"]; len(got) != 1 || got[0] != "192.168.1.2" || first["local_ips"] != nil {
+		t.Fatal("unsafe LAN projection")
+	}
 	if first["os_name"] != "Linux" || second["os_name"] != "Windows" || first["public_ip"] != nil {
 		t.Fatal("incorrect platform projection")
+	}
+}
+
+func TestScopedLANHints(t *testing.T) {
+	d := t.TempDir()
+	saveLANHints(d, "123", map[string][]string{"123": {"10.0.0.3"}, "456": {"10.0.0.8"}})
+	path := filepath.Join(d, ".lan-123")
+	b, err := os.ReadFile(path)
+	if err != nil || !strings.HasPrefix(string(b), "123 ") || !strings.HasSuffix(string(b), "\n456 10.0.0.8\n") || strings.Contains(string(b), "10.0.0.3") {
+		t.Fatal("wrong LAN scope")
+	}
+	stat, err := os.Stat(path)
+	if err != nil || stat.Mode().Perm()&0077 != 0 {
+		t.Fatal("non-private LAN cache")
 	}
 }

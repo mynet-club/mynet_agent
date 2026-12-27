@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,7 +23,7 @@ func (s *sampler) probeDemand(dir string, body, signed []byte, now time.Time) ([
 	if !ok {
 		return body, signed
 	}
-	addrs, err := net.InterfaceAddrs()
+	addrs, err := probeInterfaces()
 	if err != nil {
 		return body, signed
 	}
@@ -35,6 +34,7 @@ func (s *sampler) probeDemand(dir string, body, signed []byte, now time.Time) ([
 	sort.Strings(names)
 	digest := sha256.Sum256([]byte(strings.Join(names, ",")))
 	nat, until := s.classify(sample, addrs, now)
+	probeNote(len(addrs), len(need), nat)
 	data, _ := json.Marshal(struct {
 		NAT      string   `json:"nat,omitempty"`
 		NATUntil int64    `json:"nat_until,omitempty"`

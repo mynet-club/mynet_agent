@@ -153,3 +153,57 @@ func TestEmbeddedRuntimeScope(t *testing.T) {
 		})
 	}
 }
+
+func TestAndroidExplicitPause(t *testing.T) {
+	dir, boot, change := runtimeFixture(t)
+	path := writeRuntimeConfig(t, dir)
+	d := driver.GNBDriver{ConfDir: dir}
+	if err := d.MarkUTCManaged(); err != nil {
+		t.Fatal(err)
+	}
+	var r EmbeddedRuntime
+	marker := filepath.Join(dir, "utc", "paused")
+	check := func(ok bool) {
+		t.Helper()
+		p, e := r.PrepareAndroid(dir, boot, true, true)
+		if p.Generation != 0 {
+			r.Stop(p.Generation)
+			t.Fatal("unexpected daemon")
+		}
+		if (e == nil) != ok || p.Paused != ok || !p.History || p.ConfigPath != "" {
+			t.Fatal(p, e)
+		}
+	}
+	for _, v := range []string{"", "1", "0\n", "1\n"} {
+		if e := os.WriteFile(marker, []byte(v), 0600); e != nil {
+			t.Fatal(e)
+		}
+		check(v == "1\n")
+	}
+	if _, e := r.Prepare(dir, boot, true, true); e == nil {
+		t.Fatal("other hosts must not opt in")
+	}
+	if _, e := r.PrepareAndroid(dir, boot, false, true); e == nil {
+		t.Fatal("ignored managed history")
+	}
+	if e := os.Remove(marker); e != nil {
+		t.Fatal(e)
+	}
+	p, e := r.PrepareAndroid(dir, boot, true, true)
+	if e != nil || p.Generation == 0 || p.Paused {
+		t.Fatal(p, e)
+	}
+	r.Stop(p.Generation)
+	if e := os.Symlink(path, marker); e != nil {
+		t.Fatal(e)
+	}
+	check(false)
+	if e := os.Remove(marker); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(marker, []byte("1\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	change("a", "other", "42", "fixture")
+	check(false)
+}

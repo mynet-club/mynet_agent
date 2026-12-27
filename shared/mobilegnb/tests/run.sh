@@ -8,3 +8,6 @@ trap 'rm -rf "$t"' EXIT
   -I"$g/src" -I"$g/libs" -I"$g/mynet/utc" -I"$g/mynet/integration" -I"$g/mynet/probe" \
   endpoint_test.c "$g/src/gnb_payload16.c" -o "$t/endpoint"
 "$t/endpoint"
+"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  traffic_test.c -o "$t/traffic"
+"$t/traffic"

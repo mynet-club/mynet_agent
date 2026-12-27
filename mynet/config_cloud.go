@@ -3,8 +3,13 @@ package mynet
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/mynet-club/mynet_agent/shared/utils"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"time"
 )
 
 // allCloudNodes follows the API paginator instead of confusing cached profiles
@@ -44,14 +49,19 @@ func configFaceCloud() int {
 		return printJSON(map[string]any{"error": err.Error()})
 	}
 	if runtime.GOOS == "android" && len(rows) > 0 {
-		addDeviceHints(newBackClientQuick(c), rows)
+		form, self := utils.ActiveNodeInfo()
+		ips := addDeviceHints(newBackClientQuick(c), rows)
+		if dir, e := utils.NodeRuntimePath(form, self); e == nil && ips != nil {
+			saveLANHints(filepath.Dir(dir), self, ips)
+		}
 	}
 	return printJSON(map[string]any{"nodes": rows, "total": len(rows)})
 }
 
 // Match desktop device classification without forwarding the full hardware or
 // network snapshot. Optional metadata must not prevent loading the inventory.
-func addDeviceHints(c *backClient, rows []any) {
+func addDeviceHints(c *backClient, rows []any) map[string][]string {
+	hints := make(map[string][]string)
 	byID := make(map[string]map[string]any)
 	var ids []string
 	for _, v := range rows {
@@ -73,7 +83,7 @@ func addDeviceHints(c *backClient, rows []any) {
 		n := min(len(ids), 100)
 		raw, code, err := c.doJSON("POST", "/api/v1/nodes/deviceinfo", map[string]any{"node_ids": ids[:n]})
 		if err != nil || code != 200 {
-			return
+			return nil
 		}
 		var reply struct {
 			Success bool
@@ -85,12 +95,20 @@ func addDeviceHints(c *backClient, rows []any) {
 			}
 		}
 		if json.Unmarshal(raw, &reply) != nil || !reply.Success {
-			return
+			return nil
 		}
 		for _, device := range reply.Data.Devices {
 			row := byID[device.ID.String()]
 			if row == nil {
 				continue
+			}
+			if ips, ok := device.Info["local_ips"].([]any); ok {
+				for _, v := range ips {
+					raw, _ := v.(string)
+					if ip, err := netip.ParseAddr(raw); err == nil && ip.Is4() && ip.IsPrivate() && len(hints[device.ID.String()]) < 8 {
+						hints[device.ID.String()] = append(hints[device.ID.String()], ip.String())
+					}
+				}
 			}
 			for _, key := range []string{"os_name", "hardware_model", "device_model", "device_type", "kernel_version", "virtualization", "cloud_provider"} {
 				if value, ok := device.Info[key].(string); ok && value != "" {
@@ -99,5 +117,36 @@ func addDeviceHints(c *backClient, rows []any) {
 			}
 		}
 		ids = ids[n:]
+	}
+	return hints
+}
+
+// Only the app-private GNB runtime sees these short-lived candidate addresses.
+// They are never added to the UI inventory or treated as authenticated routes.
+func saveLANHints(dir, self string, hints map[string][]string) {
+	if id, e := strconv.ParseUint(self, 10, 64); e != nil || id == 0 {
+		return
+	}
+	f, e := os.CreateTemp(dir, ".lan-*")
+	if e != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, e = fmt.Fprintln(f, self, time.Now().Unix()+600); e != nil {
+		return
+	}
+	for peer, ips := range hints {
+		if peer == self {
+			continue
+		}
+		for _, ip := range ips {
+			if _, e = fmt.Fprintln(f, peer, ip); e != nil {
+				return
+			}
+		}
+	}
+	if f.Close() == nil {
+		_ = os.Rename(f.Name(), filepath.Join(dir, ".lan-"+self))
 	}
 }

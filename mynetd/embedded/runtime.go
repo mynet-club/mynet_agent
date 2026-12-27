@@ -407,6 +407,7 @@ func (r *Runtime) NetworkRebound(generation uint64) {
 		return
 	}
 	s.lastRebind = time.Now()
+	s.client.relay.NetworkRebound()
 	s.signal(s.beat)
 }
 

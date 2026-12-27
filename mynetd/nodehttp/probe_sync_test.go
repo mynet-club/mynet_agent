@@ -123,3 +123,28 @@ func TestProbeSyncExcludesUTCExportAndBlocked(t *testing.T) {
 		t.Fatal(string(data), err)
 	}
 }
+
+func TestReboundReschedulesOutstandingDemandWithinBudget(t *testing.T) {
+	var p syncPlan
+	now := time.Unix(1000, 0)
+	need := []string{"2"}
+	for _, sec := range []int{0, 3, 9, 21} {
+		if !p.due(now.Add(time.Duration(sec)*time.Second), need, false) {
+			t.Fatalf("no request at %d", sec)
+		}
+	}
+	p.rebound()
+	if p.due(now.Add(22*time.Second), need, false) {
+		t.Fatal("rebind bypassed minimum spacing")
+	}
+	if !p.due(now.Add(24*time.Second), need, false) || !p.due(now.Add(27*time.Second), need, false) {
+		t.Fatal("same peer stayed in backoff on the new network")
+	}
+	p.rebound()
+	if p.requests != 6 || !p.window.Equal(now.Add(30*time.Second)) {
+		t.Fatal("rebind reset the request budget")
+	}
+	if p.due(now.Add(31*time.Second), nil, false) {
+		t.Fatal("rebind created traffic without local demand")
+	}
+}

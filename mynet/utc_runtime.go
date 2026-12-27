@@ -21,6 +21,7 @@ type EmbeddedRuntime struct{ owner session.Owner }
 
 type EmbeddedLaunch struct {
 	History    bool
+	Paused     bool   // explicit Android pause, never inferred from an unavailable service
 	ConfigPath string // empty only for a successful ordinary launch
 	Generation uint64
 }
@@ -105,6 +106,16 @@ func embeddedConfig(dir string) (string, error) {
 // Prepare checks launcher history even on hosts built without embedded utcd.
 // Never interpret an error or missing capability as permission for direct mode.
 func (r *EmbeddedRuntime) Prepare(dir, boot string, managed, capable bool) (EmbeddedLaunch, error) {
+	return r.prepare(dir, boot, managed, capable, false)
+}
+
+// PrepareAndroid recognizes only the explicit pause written after SetEnabled(false).
+// Other hosts keep their existing launch contract.
+func (r *EmbeddedRuntime) PrepareAndroid(dir, boot string, managed, capable bool) (EmbeddedLaunch, error) {
+	return r.prepare(dir, boot, managed, capable, true)
+}
+
+func (r *EmbeddedRuntime) prepare(dir, boot string, managed, capable, allowPause bool) (EmbeddedLaunch, error) {
 	var plan EmbeddedLaunch
 	home := os.Getenv("MYNET_HOME")
 	if home == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
@@ -143,6 +154,23 @@ func (r *EmbeddedRuntime) Prepare(dir, boot string, managed, capable bool) (Embe
 	// Reject redirected parents before endpoint code reads any configuration.
 	for _, p := range []string{filepath.Join(home, "conf"), filepath.Dir(dir), dir} {
 		if fi, e := os.Lstat(p); e != nil || !fi.IsDir() {
+			return plan, session.ErrUnavailable
+		}
+	}
+	if allowPause && m.Current() {
+		marker := filepath.Join(dir, "utc", "paused")
+		if fi, e := os.Lstat(marker); e == nil {
+			if !fi.Mode().IsRegular() || fi.Size() != 2 {
+				return plan, session.ErrUnavailable
+			}
+			raw, e := os.ReadFile(marker)
+			cfg, parseErr := endpoint.ParseConfig(path)
+			if e != nil || string(raw) != "1\n" || parseErr != nil || cfg.StateDir != endpoint.EmbeddedStateDir(dir, m.Tenant) || len(cfg.Peers) != 1 || !m.Current() {
+				return plan, session.ErrUnavailable
+			}
+			plan.Paused = true
+			return plan, nil
+		} else if !os.IsNotExist(e) {
 			return plan, session.ErrUnavailable
 		}
 	}
