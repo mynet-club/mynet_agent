@@ -281,10 +281,11 @@ func (d *GNBDriver) WriteIntent(g *domain.GnbIntent) error {
 	if err := writeFile(d.ConfDir+"/route.conf", []byte(RenderGNBRouteConf(g)), 0o644); err != nil {
 		return err
 	}
-	if addr := RenderGNBAddressConf(g); addr != "" {
-		if err := writeFile(d.ConfDir+"/address.conf", []byte(addr), 0o644); err != nil {
-			return err
-		}
+	// 即使发现列表已清空也要覆盖旧的静默标志。移动端还要求此文件存在。
+	_, probeErr := os.Stat(filepath.Join(d.ConfDir, "probe.enabled"))
+	addresses := renderGNBAddresses(g, runtime.GOOS, probeErr == nil)
+	if err := writeFile(d.ConfDir+"/address.conf", []byte(addresses), 0o644); err != nil {
+		return err
 	}
 
 	return d.writeGnbKeys(g)
@@ -1039,14 +1040,24 @@ func RenderGNBNodeConf(g *domain.GnbIntent) string {
 	return renderGNBNodeConf(g, runtime.GOOS)
 }
 
+func mobileGNBPlatform(platform string) bool {
+	return platform == "ios" || platform == "android"
+}
+
 func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "nodeid %s\n", g.Identity.NodeID)
-	if g.Options != nil && g.Options.LimitedProbe {
+	mobile := mobileGNBPlatform(platform)
+	// 首次上报系统之前及旧 bundle 缺少 limited_probe 时也限制端口探测。
+	if mobile || (g.Options != nil && g.Options.LimitedProbe) {
 		// Keep the exact index-provided endpoint. Disable adjacent probes and
 		// bound the sequential sweep to one configured port.
 		port := 9001
 		for _, ln := range g.Listeners {
+			ln = strings.TrimSpace(ln)
+			if _, p, err := net.SplitHostPort(ln); err == nil {
+				ln = p
+			}
 			if n, err := strconv.ParseUint(ln, 10, 16); err == nil && n > 0 {
 				port = int(n)
 				break
@@ -1077,11 +1088,10 @@ func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 			fmt.Fprintf(&b, "passcode %s\n", p)
 		}
 	}
-	mobile := platform == "ios" || platform == "android"
 	if mobile {
-		// 关闭全端口扫描和中转，保留索引发现、直连与保活。首次上报 OS 前也生效。
+		// 统一转发同时控制使用和公告，移动端关闭它，保留直连及显式指定的转发节点。
 		b.WriteString("node-detect-worker off\n")
-		b.WriteString("direct-forwarding on\nstandard-forwarding off\nunified-forwarding off\n")
+		b.WriteString("direct-forwarding on\nstandard-forwarding off\nunified-forwarding off\nforward off\n")
 	} else if g.Forwarding != nil {
 		fmt.Fprintf(&b, "direct-forwarding %s\n", onOff(g.Forwarding.Direct))
 		fmt.Fprintf(&b, "standard-forwarding %s\n", onOff(g.Forwarding.Standard))
@@ -1365,13 +1375,37 @@ func splitCIDR(cidr string) (string, string, bool) {
 // 没有 address.conf 时 gnb 直接 return（:59-63），不报错 —— 但节点就**没有任何
 // 对端传输地址**，只能靠 index 发现。这是「配置写成功了却连不上」的又一形态。
 func RenderGNBAddressConf(g *domain.GnbIntent) string {
+	return renderGNBAddressConf(g, runtime.GOOS)
+}
+
+func renderGNBAddressConf(g *domain.GnbIntent, platform string) string {
+	return renderGNBAddresses(g, platform, false)
+}
+
+func renderGNBAddresses(g *domain.GnbIntent, platform string, probeEnabled bool) string {
 	if g.Discovery == nil {
 		return ""
 	}
 	var b strings.Builder
 
-	limited := g.Options != nil && g.Options.LimitedProbe
+	mobile := mobileGNBPlatform(platform)
+	limited := mobile || (g.Options != nil && g.Options.LimitedProbe)
+	// 非移动端保留原有纯中继策略。手机可使用 f 候选，不自动进入静默。
+	silent := limited && !mobile
+	if mobile {
+		silent = g.Options != nil && g.Options.RelayOnly
+	}
 	via := map[string]bool{}
+	// Probe can check an active direct path early only if it has a warm FWD.
+	// A desktop standby must not enable silence or override an explicit route.
+	standby := platform == "darwin" && probeEnabled && !limited &&
+		g.Options != nil && g.Options.SafeIndex && g.Forwarding != nil &&
+		g.Forwarding.Direct && len(g.Forwarding.RelayRoutes) == 0 && len(g.Discovery.ForwardNodes) > 0
+	if (mobile && silent) || standby {
+		for _, id := range g.Discovery.ForwardNodes {
+			via[id] = true
+		}
+	}
 	if limited && g.Forwarding != nil {
 		for _, route := range g.Forwarding.RelayRoutes {
 			via[route.ViaNodeID] = true
@@ -1379,7 +1413,7 @@ func RenderGNBAddressConf(g *domain.GnbIntent) string {
 	}
 	// Only route.conf host rows create nodes in the native UUID map.
 	hosts := map[string]bool{}
-	if limited {
+	if limited || standby {
 		for _, n := range g.Nodes {
 			if ip, _, ok := splitCIDR(n.TunAddress); ok && isRouteConfHostIP(ip) {
 				hosts[n.NodeID] = true
@@ -1392,18 +1426,24 @@ func RenderGNBAddressConf(g *domain.GnbIntent) string {
 		}
 	}
 	hasForward := false
+	var relayAddresses strings.Builder
 	for _, s := range g.Discovery.StaticNodes {
 		host, port, ok := splitHostPort(s.Endpoint)
 		if !ok || s.NodeID == "" {
 			continue
 		}
 		role := strings.TrimSpace(s.Role)
+		if mobile && s.NodeID == g.Identity.NodeID {
+			// 旧的本机静态地址不能绕过显式开关或下方的 FWD 可用性校验。
+			role = strings.ReplaceAll(role, "s", "")
+		}
 		if role == "" {
 			role = "n"
 		}
 		ip := net.ParseIP(host)
 		p, err := strconv.ParseUint(port, 10, 16)
-		if limited && hosts[s.NodeID] && s.NodeID != g.Identity.NodeID && ip.IsGlobalUnicast() && err == nil && p > 0 {
+		validPeer := hosts[s.NodeID] && s.NodeID != g.Identity.NodeID && ip.IsGlobalUnicast() && err == nil && p > 0
+		if (limited || standby) && validPeer {
 			if via[s.NodeID] && role == "n" {
 				role = "f"
 			}
@@ -1411,11 +1451,21 @@ func RenderGNBAddressConf(g *domain.GnbIntent) string {
 				hasForward = true
 			}
 		}
-		fmt.Fprintf(&b, "%s|%s|%s|%s\n", role, s.NodeID, host, port)
+		line := fmt.Sprintf("%s|%s|%s|%s\n", role, s.NodeID, host, port)
+		b.WriteString(line)
+		// Native STATIC and PONG share a bit. Ordinary static addresses can
+		// otherwise be selected as direct paths before the first heartbeat.
+		if mobile && silent && (strings.Contains(role, "i") || (validPeer && strings.Contains(role, "f"))) {
+			relayAddresses.WriteString(line)
+		}
 	}
 	// GNB ignores non-FWD peers in SLIENCE mode. Without a usable forwarder
 	// this would disconnect the node. The parser requires an IP even for self.
-	if limited && hasForward && g.Identity.NodeID != "" {
+	if silent && hasForward && g.Identity.NodeID != "" {
+		if mobile {
+			b.Reset()
+			b.WriteString(relayAddresses.String())
+		}
 		fmt.Fprintf(&b, "s|%s|0.0.0.0|0\n", g.Identity.NodeID)
 	}
 	// index 服务：uuid 用 0（与上游官方示例一致），attrib 必须是 i 才会进
