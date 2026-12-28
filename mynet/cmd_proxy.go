@@ -11,6 +11,7 @@ package mynet
 // 没有这个子命令时整条链 exit 2（macOS 实测）。
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -29,6 +30,24 @@ func cmdProxy(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "exits":
+		if len(args) != 2 || args[1] != "--json" {
+			return 2
+		}
+		var exits []domain.ProxyExit
+		if policy := EffectiveProxyPolicy(); policy != nil {
+			exits = policy.Exits
+		}
+		if len(exits) == 0 {
+			if plugin := loadPluginProxyConfig(); plugin != nil {
+				exits = plugin.EffectiveExits()
+			}
+		}
+		report := map[string]any{"pc": pcRuntimeForOS(runtimeOS()), "summary": ProbeMultiExits(exits, time.Now())}
+		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
+			return 1
+		}
+		return 0
 	case "check-global":
 		if _, err := livePCGlobalPrefixes(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

@@ -48,12 +48,13 @@ func (s *Server) registerProxyRoutes() {
 }
 
 type proxyStatusBody struct {
-	SourceACL *domain.SourceACL          `json:"source_acl,omitempty"`
-	Effective *domain.StampedProxyPolicy `json:"effective,omitempty"`
-	Local     *domain.StampedProxyPolicy `json:"local,omitempty"`
-	Cloud     *domain.StampedProxyPolicy `json:"cloud,omitempty"`
-	Status    domain.ProxyWriteback      `json:"status"`
-	Describe  string                     `json:"describe"`
+	ExitRuntime json.RawMessage            `json:"exit_runtime,omitempty"`
+	SourceACL   *domain.SourceACL          `json:"source_acl,omitempty"`
+	Effective   *domain.StampedProxyPolicy `json:"effective,omitempty"`
+	Local       *domain.StampedProxyPolicy `json:"local,omitempty"`
+	Cloud       *domain.StampedProxyPolicy `json:"cloud,omitempty"`
+	Status      domain.ProxyWriteback      `json:"status"`
+	Describe    string                     `json:"describe"`
 	// PluginExits 插件壳里实际生效的出口。intent 的 Exits 允许为空
 	// （SyncPluginProxyFromPolicy 在 intent 空时保留插件已有值），
 	// 界面据此显示「已在用哪些出口」，而不是误报「尚未选择」。
@@ -103,6 +104,18 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 			if exits, maxExits, xerr := s.ProxyPluginExits(); xerr == nil {
 				body.PluginExits = exits
 				body.PluginMaxExits = maxExits
+			}
+		}
+		// Preserve the configuration response if a legacy executor lacks runtime status.
+		if r.URL.Query().Get("runtime") == "1" {
+			out, err := s.readOps([]string{"proxy", "exits", "--json"})
+			env, _ := out.(map[string]any)
+			raw, _ := env["stdout"].(string)
+			var report struct {
+				Summary map[string]any `json:"summary"`
+			}
+			if err == nil && json.Unmarshal([]byte(raw), &report) == nil && report.Summary != nil {
+				body.ExitRuntime = json.RawMessage(raw)
 			}
 		}
 		writeJSON(w, 200, map[string]any{"success": true, "data": body})
