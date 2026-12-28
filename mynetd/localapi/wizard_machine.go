@@ -70,6 +70,9 @@ func (s *Server) handleWizardResolveMachine(w http.ResponseWriter, r *http.Reque
 	s.forwardCloudWizardJSON(w, code, raw, cred.TenantID, mid)
 }
 
+// BindingRevision lets a paused daemon notice a successful local rebind.
+func (s *Server) BindingRevision() uint64 { return s.bindingRevision.Load() }
+
 // handleWizardBindMachine 将云端已有节点（待认领或换机迁移）绑定到本机机器码。
 //
 // POST {"node_id":"123456","force":false}
@@ -130,6 +133,9 @@ func (s *Server) handleWizardBindMachine(w http.ResponseWriter, r *http.Request)
 	if current, _, err := creds.LoadCredentialStatus(); err != nil || !creds.SameAccount(cred, current) {
 		writeJSON(w, 409, map[string]any{"success": false, "code": "account_changed", "message": "账号或网络区已切换，请重新检测"})
 		return
+	}
+	if code >= 200 && code < 300 {
+		defer s.bindingRevision.Add(1)
 	}
 	if connect && code >= 200 && code < 300 {
 		if !s.commitSeparateMachine(w, raw, mid, nodeID, commit) {

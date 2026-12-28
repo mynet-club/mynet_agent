@@ -305,6 +305,7 @@ func (s *Server) finishWizardLogin(w http.ResponseWriter, raw []byte, code int, 
 		return
 	}
 
+	s.runtimeReads.invalidate()
 	writeJSON(w, 200, map[string]any{
 		"success": true,
 		"data": map[string]any{
@@ -324,6 +325,7 @@ func (s *Server) handleWizardLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// auth logout 会先吊销服务端会话再删本地凭证（见 mynet/cmd_auth.go）
+	defer s.runtimeReads.invalidate()
 	out, err := s.execMynetStd([]string{"auth", "logout"})
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"success": false, "message": err.Error(), "data": sanitizeWizardOut(out)})

@@ -150,3 +150,33 @@ func TestPU10IndexTrust(t *testing.T) {
 		t.Fatal("offline trust")
 	}
 }
+
+func TestOpenWrtIndexTransportRetry(t *testing.T) {
+	t.Setenv("MYNET_OPENWRT", "1")
+	if !IsOpenWrtV2() {
+		t.Skip("OpenWrt Linux only")
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			calls.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "32")
+		}
+		_, _ = w.Write([]byte("response"))
+	}))
+	defer server.Close()
+	c, err := newIndexClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := c.indexBytes("/test"); err != nil || string(raw) != "response" || calls.Load() != 2 {
+		t.Fatalf("retry failed %v", err)
+	}
+	if _, err := c.indexBytes("/missing"); err == nil || calls.Load() != 3 {
+		t.Fatalf("unexpected retry on HTTP error: %v", err)
+	}
+}

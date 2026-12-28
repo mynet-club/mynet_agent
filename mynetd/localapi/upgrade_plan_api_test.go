@@ -154,3 +154,44 @@ func TestDesktopApprovalBoundToLocalPlan(t *testing.T) {
 		t.Fatal("untrusted request prompted")
 	}
 }
+
+func TestLuCIPlanPreviewSharesOneReadAndDoesNotCacheAcrossRebind(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	s := &Server{UpgradePlan: func(ch, pkg string) (any, error) {
+		started <- struct{}{}
+		<-release
+		return "checked", nil
+	}}
+	check := func() string {
+		r := httptest.NewRequest("GET", "/api/v1/upgrade/plan?background=1", nil)
+		w := httptest.NewRecorder()
+		s.handleUpgradePlan(w, r)
+		return w.Body.String()
+	}
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(check(), `"checking":true`) {
+			t.Fatal("expected outstanding check")
+		}
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(check(), "checked") {
+		if time.Now().After(deadline) {
+			t.Fatal("result not delivered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(started) != 0 || !strings.Contains(check(), "checked") {
+		t.Fatal("duplicate check")
+	}
+	s.bindingRevision.Add(1)
+	if !strings.Contains(check(), `"checking":true`) {
+		t.Fatal("stale result after rebind")
+	}
+}

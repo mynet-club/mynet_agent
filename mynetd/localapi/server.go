@@ -43,6 +43,7 @@ type Config struct {
 }
 
 type Server struct {
+	bindingRevision       atomic.Uint64
 	notifications         notificationCache
 	xfer                  xferService
 	runtimeReads          runtimeReads
@@ -126,6 +127,7 @@ type Server struct {
 	DesktopConfirm       func(context.Context, string) error
 	UpgradeExecuteV2     func(ctx context.Context, action string, req upgradeprotocol.ExecuteRequest) (any, error)
 	UpgradeStatusV2      func(ctx context.Context) (any, bool, error)
+	planPreview          upgradePlanPreview
 	UpgradePlan          func(channel, product string) (any, error)
 	UpgradeStatus        func() UpgradeStatusResponse
 	UpgradeCheck         func() (UpgradeStatusResponse, error)

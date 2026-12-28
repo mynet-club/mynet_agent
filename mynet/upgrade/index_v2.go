@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -105,6 +108,20 @@ func LoadIndexTrustV2(state string) (IndexTrustV2, error) {
 	return t, nil
 }
 
+// A stalled connection can consume the entire LuCI check budget. Retry
+// only transport failures, never HTTP status, signature or policy errors.
+func (c *indexClient) indexBytes(path string) ([]byte, error) {
+	raw, err := c.getBytes(path)
+	if err == nil || !IsOpenWrtV2() {
+		return raw, err
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() || errors.Is(err, io.ErrUnexpectedEOF) {
+		return c.getBytes(path)
+	}
+	return raw, err
+}
+
 func (c *indexClient) signedIndex(scope IndexScopeV2, keys []string) (indexDocument, []byte, error) {
 	path, q, domain, err := scope.endpoint()
 	if err != nil {
@@ -119,11 +136,11 @@ func (c *indexClient) signedIndex(scope IndexScopeV2, keys []string) (indexDocum
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			raw, rawErr = c.getBytes(path + q)
+			raw, rawErr = c.indexBytes(path + q)
 		}()
 		go func() {
 			defer wg.Done()
-			sig, sigErr = c.getBytes(path + ".sig" + q)
+			sig, sigErr = c.indexBytes(path + ".sig" + q)
 		}()
 		wg.Wait()
 		if rawErr != nil {
@@ -173,6 +190,9 @@ func fetchSnapshot(base, state string, scopes []IndexScopeV2, keys []string, clo
 	c, err := newIndexClient(base, nil)
 	if err != nil {
 		return empty, err
+	}
+	if IsOpenWrtV2() {
+		c.hc = &http.Client{Timeout: 6 * time.Second}
 	}
 	if err = os.MkdirAll(state, 0700); err != nil {
 		return empty, err

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -183,6 +184,7 @@ func (m *utcManager) Pairs() ([]localapi.UTCPairState, error) {
 	home := utils.GetMyNetHome()
 	stateDir := m.stateDir()
 	now := uint64(time.Now().Unix())
+	_, localID := utils.ActiveNodeInfo()
 	paths := endpoint.DiscoverUTCConfPaths(home)
 	if len(paths) == 0 {
 		// No projection yet: still surface local intents as pending.
@@ -196,6 +198,9 @@ func (m *utcManager) Pairs() ([]localapi.UTCPairState, error) {
 			return nil, err
 		}
 		for _, view := range views {
+			if view.LocalID != 0 && localID != "" && strconv.FormatUint(view.LocalID, 10) != localID {
+				continue
+			}
 			if seen[view.PeerID] {
 				continue
 			}
