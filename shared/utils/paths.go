@@ -592,3 +592,23 @@ func PrefixDir() string {
 func PrefixBinDir() string {
 	return filepath.Join(PrefixDir(), "bin")
 }
+
+// OpenWrtGNBSuiteDir follows procd's root choice even during a partial install.
+// A missing tool in the selected tree must fail there, never fall through PATH.
+func OpenWrtGNBSuiteDir() string {
+	if !isOpenWrtSystem() {
+		return ""
+	}
+	return openWrtGNBSuiteDir("/usr/lib/mynet", GetMyNetHome())
+}
+
+func openWrtGNBSuiteDir(prefix, home string) string {
+	if _, err := os.Stat(filepath.Join(prefix, "active")); !os.IsNotExist(err) {
+		return filepath.Join(prefix, "bin")
+	}
+	dir := filepath.Join(home, "driver", "gnb", "bin")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		return dir
+	}
+	return "/usr/bin"
+}

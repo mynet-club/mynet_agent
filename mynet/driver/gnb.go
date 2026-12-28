@@ -493,6 +493,9 @@ func resolveGNBBinary() string {
 	if v := os.Getenv("MYNET_GNB_BIN"); v != "" {
 		return v
 	}
+	if dir := utils.OpenWrtGNBSuiteDir(); dir != "" {
+		return filepath.Join(dir, name)
+	}
 	home := utils.GetMyNetHome()
 	cands := []string{
 		filepath.Join(utils.PrefixBinDir(), name),
@@ -522,6 +525,9 @@ func resolveGNBBinary() string {
 
 // gnbCtlBinary 解析 gnb_ctl 可执行文件。空则 resolveGNBCtlBinary。
 func (d *GNBDriver) gnbCtlBinary() string {
+	if utils.OpenWrtGNBSuiteDir() != "" {
+		return filepath.Join(filepath.Dir(d.gnbBinary()), utils.ExeName("gnb_ctl"))
+	}
 	return resolveGNBCtlBinary()
 }
 
@@ -533,6 +539,9 @@ func (d *GNBDriver) gnbCtlBinary() string {
 // ping 10.182.236.180 正常，GUI 加速页却报「节点不可达」）。
 func resolveGNBCtlBinary() string {
 	name := utils.ExeName("gnb_ctl")
+	if dir := utils.OpenWrtGNBSuiteDir(); dir != "" {
+		return filepath.Join(dir, name)
+	}
 	home := utils.GetMyNetHome()
 	cands := []string{
 		filepath.Join(utils.PrefixBinDir(), name),

@@ -280,13 +280,14 @@ func TestOpenWrtInitGnbEsCleanupUsesVerifiableOwnership(t *testing.T) {
 		t.Fatal("mynet init 未嵌入")
 	}
 	for _, want := range []string{
-		`[ "$exe" = "$es_bin" ] || continue`,
+		`"$MYNET_HOME/driver/gnb/bin/gnb_es"|/usr/bin/gnb_es|/usr/lib/mynet/bin/gnb_es)`,
 		`case " $owned " in`,
 		`[ "$ppid" = "1" ] ||`,
-		`"/proc/${pid}/cmdline"`,
 		`match=""`,
-		`*"$confdir"*) match=1`,
-		`*"$nativedir"*) match=1`,
+		`for d in "$confdir" "$nativedir"`,
+		`"/proc/${pid}/cmdline"`,
+		`map="$d/gnb.map"`,
+		`prev == "-b"`,
 		`[ -n "$match" ] || { log "skip gnb_es`,
 		`continue; }`,
 		`kill `,

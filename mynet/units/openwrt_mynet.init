@@ -231,8 +231,8 @@ converge_stale_gnb() {
 		# 判据目录可多个：投影目录 + 原生目录（覆盖升级前 -c 指原生的旧实例）
 		for d in "$@"; do
 			[ -n "$d" ] || continue
-			case "$cmd" in
-				*"$d"*)
+			case " $cmd " in
+				*" $d "*)
 					reclaim_gnb_pid "$p" "procd 未托管，$d"
 					break
 					;;
@@ -247,12 +247,25 @@ start_gnb_instance() {
 	# 两层目录模型：gnb -c 直接打开唯一节点配置目录 conf/<form>/<nodeId>
 	confdir=$(gnb_confdir)
 	legacydir=$(legacy_gnb_rundir)
-	if [ -f /usr/lib/mynet/active ] && [ -x /usr/lib/mynet/bin/gnb ]; then
-		bin="/usr/lib/mynet/bin/gnb"
+	# Select one root. A partial managed install must never fall back to PATH.
+	local suite tool
+	if [ -f /usr/lib/mynet/active ]; then
+		suite=/usr/lib/mynet/bin
+	elif [ -d "$MYNET_HOME/driver/gnb/bin" ]; then
+		suite="$MYNET_HOME/driver/gnb/bin"
 	else
-		bin="${MYNET_HOME}/driver/gnb/bin/gnb"
-		[ -x "$bin" ] || bin="$(command -v gnb)"
+		suite=/usr/bin
 	fi
+	for tool in gnb gnb_es gnb_ctl gnb_crypto; do
+		[ -x "$suite/$tool" ] || { log "ERROR: incomplete GNB suite: $suite/$tool"; return 1; }
+	done
+	if [ -f "$suite/../suite.sha256" ]; then
+		(cd "$suite" && sha256sum -c ../suite.sha256 >/dev/null) || {
+			log "ERROR: GNB suite checksum mismatch"
+			return 1
+		}
+	fi
+	bin="$suite/gnb"
 	if [ -f /usr/lib/mynet/active ] && [ -x /usr/lib/mynet/bin/mynet ]; then
 		launcher="/usr/lib/mynet/bin/mynet"
 	else
@@ -276,7 +289,7 @@ start_gnb_instance() {
 	# MYNET_UTC_LAUNCH_V1。--systemd = gnb 前台运行，生命周期归 procd（E-2）——
 	# 不再 sed 改 node.conf：daemon off 由 --systemd 承担，配置文件保持只读。
 	procd_set_param command "$launcher" utc driver-run --binary "$bin" -c "$confdir" --systemd
-	procd_set_param env MYNET_HOME="$MYNET_HOME" MYNET_INSTALL_ROOT=/usr/lib/mynet
+	procd_set_param env MYNET_HOME="$MYNET_HOME" MYNET_INSTALL_ROOT=/usr/lib/mynet PATH="$suite:$PATH" GNB_BIN_DIR="$suite"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -285,13 +298,11 @@ start_gnb_instance() {
 }
 
 stop_gnb_instance() {
-	local nid confdir nativedir es_bin gnb_pids gnb_pid owned pid exe ppid cmd match
+	local nid confdir nativedir d gnb_pids gnb_pid owned pid exe ppid cmd match
 	nid=$(get_node_id_from_conf)
 	# 同 start_gnb_instance：confdir=唯一配置目录，nativedir 兼顾旧 /var/run/mynet 进程归属
 	confdir=$(gnb_confdir)
 	nativedir=$(legacy_gnb_rundir)
-	es_bin="${MYNET_HOME}/driver/gnb/bin/gnb_es"
-	[ -x "$es_bin" ] || es_bin="$(command -v gnb_es)"
 
 	# 归属判据（G-9）：gnb_es 必须 (a) exe 是本部署的 gnb_es，(b) **父进程是本实例 gnb**
 	# —— 后者按「gnb 的 cmdline 指向本实例 confdir」认定（投影/原生两个口径都认）。
@@ -304,10 +315,10 @@ stop_gnb_instance() {
 			cmd=$(tr '\0' ' ' < "/proc/${gnb_pid}/cmdline" 2>/dev/null) || continue
 			match=""
 			if [ -n "$confdir" ]; then
-				case "$cmd" in *"$confdir"*) match=1 ;; esac
+				case " $cmd " in *" $confdir "*) match=1 ;; esac
 			fi
 			if [ -z "$match" ] && [ -n "$nativedir" ]; then
-				case "$cmd" in *"$nativedir"*) match=1 ;; esac
+				case " $cmd " in *" $nativedir "*) match=1 ;; esac
 			fi
 			[ -n "$match" ] && owned="$owned $gnb_pid"
 		done
@@ -319,7 +330,11 @@ stop_gnb_instance() {
 		# 不剥掉它，下面的路径比对恒失败 —— 旧 gnb_es 会继续持着旧 ctl block 存活，
 		# 重启后的新 gnb 全部 InDirect（2026-12-03 n182 整套升级实测）。
 		exe=${exe% (deleted)}
-		[ "$exe" = "$es_bin" ] || continue
+		# During migration the old root can differ from the next startup root.
+		case "$exe" in
+			"$MYNET_HOME/driver/gnb/bin/gnb_es"|/usr/bin/gnb_es|/usr/lib/mynet/bin/gnb_es) ;;
+			*) continue ;;
+		esac
 		ppid=$(awk '{print $4}' "/proc/${pid}/stat" 2>/dev/null) || continue
 		case " $owned " in
 			*" $ppid "*) ;;
@@ -328,14 +343,15 @@ stop_gnb_instance() {
 				# 投影/原生目录时归属可证。这类孤儿会继承旧 gnb 的 tun fd，
 				# 留着会让重启后的 gnb 打不开 tun（/dev/net/tun: Resource busy）。
 				[ "$ppid" = "1" ] || { log "skip gnb_es pid=$pid（父进程 $ppid 非本实例 gnb，归属不可证）"; continue; }
-				cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null) || { log "skip gnb_es pid=$pid（cmdline 不可读）"; continue; }
 				match=""
-				if [ -n "$confdir" ]; then
-					case "$cmd" in *"$confdir"*) match=1 ;; esac
-				fi
-				if [ -z "$match" ] && [ -n "$nativedir" ]; then
-					case "$cmd" in *"$nativedir"*) match=1 ;; esac
-				fi
+				for d in "$confdir" "$nativedir"; do
+					[ -n "$d" ] || continue
+					tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null | awk -v map="$d/gnb.map" '
+						(prev == "-b" || prev == "--ctl-block") && $0 == map { found=1 }
+						$0 == "--ctl-block=" map || $0 == "-b" map { found=1 }
+						{ prev=$0 }
+						END { exit !found }' && match=1
+				done
 				[ -n "$match" ] || { log "skip gnb_es pid=$pid（孤儿但 cmdline 不指向本节点）"; continue; }
 				;;
 		esac
@@ -369,10 +385,10 @@ stop_gnb_instance() {
 			cmd=$(tr '\0' ' ' < "/proc/${gnb_pid}/cmdline" 2>/dev/null) || continue
 			match=""
 			if [ -n "$confdir" ]; then
-				case "$cmd" in *"$confdir"*) match=1 ;; esac
+				case " $cmd " in *" $confdir "*) match=1 ;; esac
 			fi
 			if [ -z "$match" ] && [ -n "$nativedir" ]; then
-				case "$cmd" in *"$nativedir"*) match=1 ;; esac
+				case " $cmd " in *" $nativedir "*) match=1 ;; esac
 			fi
 			[ -n "$match" ] && reclaim_gnb_pid "$gnb_pid" "stop 后残留孤儿，释放 utc.lock"
 		done
