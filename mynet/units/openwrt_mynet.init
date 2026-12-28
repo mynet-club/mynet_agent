@@ -251,10 +251,16 @@ start_gnb_instance() {
 	local suite tool
 	if [ -f /usr/lib/mynet/active ]; then
 		suite=/usr/lib/mynet/bin
-	elif [ -d "$MYNET_HOME/driver/gnb/bin" ]; then
-		suite="$MYNET_HOME/driver/gnb/bin"
 	else
+		# opkg can leave empty directories after removal. A receipt, manifest
+		# or any surviving role still owns the selection during a partial update.
 		suite=/usr/bin
+		for tool in /usr/lib/opkg/info/mynet-gnb.list "$MYNET_HOME/driver/gnb/suite.sha256" "$MYNET_HOME/driver/gnb/bin"/gnb*; do
+			if [ -e "$tool" ] || [ -L "$tool" ]; then
+				suite="$MYNET_HOME/driver/gnb/bin"
+				break
+			fi
+		done
 	fi
 	for tool in gnb gnb_es gnb_ctl gnb_crypto; do
 		[ -x "$suite/$tool" ] || { log "ERROR: incomplete GNB suite: $suite/$tool"; return 1; }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 const (
@@ -607,8 +608,19 @@ func openWrtGNBSuiteDir(prefix, home string) string {
 		return filepath.Join(prefix, "bin")
 	}
 	dir := filepath.Join(home, "driver", "gnb", "bin")
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+	for _, file := range []string{filepath.Join(filepath.Dir(prefix), "opkg/info/mynet-gnb.list"), filepath.Join(filepath.Dir(dir), "suite.sha256")} {
+		if _, err := os.Lstat(file); !os.IsNotExist(err) {
+			return dir
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
 		return dir
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "gnb") {
+			return dir
+		}
 	}
 	return "/usr/bin"
 }

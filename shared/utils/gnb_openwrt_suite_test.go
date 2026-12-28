@@ -19,6 +19,11 @@ func TestOpenWrtSuiteMigration(t *testing.T) {
 	if err := os.MkdirAll(ipk, 0755); err != nil {
 		t.Fatal(err)
 	}
+	check("/usr/bin") // opkg may leave an empty directory
+	helper := filepath.Join(ipk, "gnb_es")
+	if err := os.WriteFile(helper, nil, 0755); err != nil {
+		t.Fatal(err)
+	}
 	check(ipk) // even an incomplete managed suite suppresses fallback
 	active := filepath.Join(prefix, "active")
 	if err := os.WriteFile(active, nil, 0600); err != nil {
@@ -29,6 +34,10 @@ func TestOpenWrtSuiteMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(ipk)
+	if err := os.Remove(helper); err != nil {
+		t.Fatal(err)
+	}
+	check("/usr/bin")
 	if err := os.Remove(ipk); err != nil {
 		t.Fatal(err)
 	}
