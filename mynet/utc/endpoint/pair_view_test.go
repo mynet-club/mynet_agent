@@ -223,3 +223,45 @@ func TestPairViewFallbackReportsRealReasonWhenDirectWithPairID(t *testing.T) {
 		t.Fatalf("healthy direct view wrong: err=%v views=%+v", err, views)
 	}
 }
+
+func TestPairViewRejectsEarlierBridgeGeneration(t *testing.T) {
+	home := t.TempDir()
+	dir := writePairState(t, 3000, 4, 1900000000)
+	views, err := BuildPairViews(dir, writeProjection(t, adRow(2000, 3000)), home, 1800000000)
+	if err != nil || len(views) != 1 || views[0].BridgeUp || views[0].LeaseValid || views[0].State == PairStateTCP || views[0].LocalID != 1000 {
+		t.Fatalf("stale bridge or missing observer: %+v %v", views, err)
+	}
+}
+
+func TestPairViewReboundUsesExactInstalledLeaseAndLiveBridge(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		gen, bridgeGen, source, expiration uint64
+		manifest                           string
+		wantTCP                            bool
+	}{
+		{"reexport", 4, 4, 2000, 1900000000, testManifest, true},
+		{"different peer", 4, 4, 2001, 1900000000, testManifest, false},
+		{"different digest", 4, 4, 2000, 1900000000, strings.Repeat("2", 64), false},
+		{"different window", 4, 4, 2000, 1900000001, testManifest, false},
+		{"stale bridge", 4, 3, 2000, 1900000000, testManifest, false},
+		{"bridge echoes projection", 4, 5, 2000, 1900000000, testManifest, false},
+		{"stale projection", 6, 6, 2000, 1900000000, testManifest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			state := writePairState(t, 3000, tc.bridgeGen, tc.expiration)
+			conf := writeProjection(t, adRow(2000, 3000))
+			body := fmt.Sprintf(`{"pair_id":3000,"pair_gen":%d,"source_transport_id":"%d","target_peer_id":1000,"expires_at":%d,"manifest":"%s"}`, tc.gen, tc.source, tc.expiration, tc.manifest)
+			for _, f := range []string{"lease-a-to-b.json", "lease-b-to-a.json"} {
+				if err := os.WriteFile(filepath.Join(state, "pairs", "3000-b", f), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			views, err := BuildPairViews(state, conf, home, 1800000000)
+			if err != nil || len(views) != 1 || (views[0].State == PairStateTCP) != tc.wantTCP || views[0].PairGen != 5 {
+				t.Fatalf("unexpected pair: %+v, err %v", views, err)
+			}
+		})
+	}
+}

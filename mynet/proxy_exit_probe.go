@@ -414,6 +414,7 @@ func FormatExitProbeStatus(res ExitProbeResult, ok bool) string {
 		" method=" + res.Method +
 		" link=" + res.Link +
 		" monitoring=true" +
+		" recovering=" + strconv.FormatBool(res.Recovering) +
 		" reachable=" + strconv.FormatBool(res.Reachable) +
 		" rtt_ms=" + strconv.FormatFloat(res.RTTMs, 'f', 1, 64) +
 		" age_ms=" + strconv.FormatInt(age, 10) +

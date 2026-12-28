@@ -101,6 +101,10 @@ func TestWizardBindMachineAndAutoCreate(t *testing.T) {
 		t.Fatalf("bind-machine status=%d body=%s", rec1.Code, rec1.Body.String())
 	}
 
+	if s.BindingRevision() != 1 {
+		t.Fatal("successful bind must release a paused startup")
+	}
+
 	// 2. auto-create
 	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/wizard/auto-create", strings.NewReader(`{"node_name":"Office-Mac"}`))
 	rec2 := httptest.NewRecorder()

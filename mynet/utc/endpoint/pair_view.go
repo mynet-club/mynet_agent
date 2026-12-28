@@ -25,6 +25,7 @@ const (
 // utc-v2 projection (what the cloud authorized), and the runtime lease/bridge
 // (whether the TCP bridge is actually up).
 type PairView struct {
+	LocalID     uint64 `json:"-"`
 	PeerID      uint64 `json:"peer_id"`
 	PairID      uint64 `json:"pair_id,omitempty"`
 	PairGen     uint64 `json:"pair_gen,omitempty"`
@@ -70,14 +71,24 @@ func BuildPairViews(stateDir, utcConfPath, myNetHome string, nowUnix uint64) ([]
 	for _, peer := range projection.Peers {
 		lease, hasLease := leases[peer.PairID]
 		bridge, hasBridge := bridges[peer.PairID]
+		// GNB's projection generation also advances on local fallback, rebind
+		// and re-export. It can exceed the Core generation without a renewal.
+		// Only join such a row to the exact installed lease for this peer.
+		// This read-only view never changes GNB watermarks or lease material.
+		samePair := (lease.SourceID == projection.LocalID && lease.PeerID == peer.PeerID) ||
+			(lease.SourceID == peer.PeerID && lease.PeerID == projection.LocalID)
+		rebound := peer.Mode == 2 && peer.PairGen > lease.PairGen && samePair &&
+			lease.Manifest != "" && lease.Manifest == peer.Manifest && lease.ExpiresAt == peer.ExpiresAt
+		bound := hasLease && (lease.PairGen == peer.PairGen || rebound)
 		view := PairView{
+			LocalID:    projection.LocalID,
 			PeerID:     peer.PeerID,
 			PairID:     peer.PairID,
 			PairGen:    peer.PairGen,
 			Mode:       peer.Mode,
 			ExpiresAt:  peer.ExpiresAt,
-			LeaseValid: hasLease && lease.ExpiresAt > nowUnix,
-			BridgeUp:   hasBridge && bridge.BridgeUp && bridge.Alive,
+			LeaseValid: bound && lease.ExpiresAt > nowUnix && (peer.ExpiresAt == 0 || peer.ExpiresAt > nowUnix),
+			BridgeUp:   bound && hasBridge && bridge.PairGen == lease.PairGen && bridge.BridgeUp && bridge.Alive && bridge.ExpiresAt > nowUnix,
 		}
 		byPeer[peer.PeerID] = view
 	}
