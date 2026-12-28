@@ -79,6 +79,8 @@ type Client struct {
 
 	mu              sync.Mutex
 	stop            bool
+	redial          chan struct{}
+	endDial         context.CancelFunc
 	dialer          Dialer
 	lastConnectedAt time.Time
 	lastErr         string
@@ -171,7 +173,7 @@ func New(cfg Config, h Handlers, logf func(string, ...any)) (*Client, error) {
 	// 始终过一遍 mergeDefaults：拨号实现现在会**用** IdleTimeout 判连接死活
 	// （见 dial_websocket.go 的 pong 超时），漏配不能再退化成「恒为 0 → 一连就判死」。
 	cfg = mergeDefaults(cfg)
-	cl := &Client{cfg: cfg, handlers: h, logf: logf, dialer: WebSocketDialer}
+	cl := &Client{redial: make(chan struct{}, 1), cfg: cfg, handlers: h, logf: logf, dialer: WebSocketDialer}
 	return cl, nil
 }
 
@@ -202,6 +204,23 @@ func (c *Client) ConnectHeaders() http.Header {
 	return h
 }
 
+// NetworkRebound retires only the current connection. Run remains the sole
+// owner of dialing, including when a network change interrupts backoff.
+func (c *Client) NetworkRebound() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stop {
+		return
+	}
+	select {
+	case c.redial <- struct{}{}:
+	default:
+	}
+	if c.endDial != nil {
+		c.endDial()
+	}
+}
+
 // Run 阻塞重连循环，直到 ctx 取消。
 func (c *Client) Run(ctx context.Context) error {
 	backoff := c.cfg.BackoffBase
@@ -214,10 +233,21 @@ func (c *Client) Run(ctx context.Context) error {
 			c.mu.Unlock()
 			return nil
 		}
+		select {
+		case <-c.redial:
+			backoff = c.cfg.BackoffBase
+		default:
+		}
+		attempt, end := context.WithCancel(ctx)
+		c.endDial = end
 		c.mu.Unlock()
 
 		dialStart := time.Now()
-		err := c.dialOnce(ctx)
+		err := c.dialOnce(attempt)
+		end()
+		c.mu.Lock()
+		c.endDial = nil
+		c.mu.Unlock()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -233,6 +263,9 @@ func (c *Client) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-c.redial:
+			backoff = c.cfg.BackoffBase
+			continue
 		case <-time.After(jitter(backoff)):
 		}
 		backoff *= 2

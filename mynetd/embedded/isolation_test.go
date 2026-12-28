@@ -259,3 +259,47 @@ func TestHeartbeatWaitsForControl(t *testing.T) {
 	awaitSignal(t, released)
 	t.Log("VPN start queued until grant, lease released after Stop")
 }
+
+func TestAndroidReboundInterruptsOldHeartbeat(t *testing.T) {
+	testHome(t, "42", "t")
+	active, canceled, fresh := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
+	var first sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("path") != heartbeatPath {
+			http.NotFound(w, req)
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		old := false
+		first.Do(func() { old = true; close(active) })
+		if old {
+			select {
+			case <-req.Context().Done():
+				close(canceled)
+			case <-time.After(6 * time.Second):
+			}
+			return
+		}
+		fmt.Fprint(w, "{}")
+		select {
+		case fresh <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("MYNET_GATEWAYS", srv.URL)
+	var r Runtime
+	if err := r.Start(Config{Platform: "android", Apply: func() error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+	gen := r.Status().Generation
+	r.UpdateVPN(gen, VPNStats{Running: true})
+	awaitSignal(t, active)
+	r.NetworkRebound(gen)
+	awaitSignal(t, canceled)
+	awaitSignal(t, fresh)
+	if r.Status().Generation != gen {
+		t.Fatal("rebound retired the control session")
+	}
+}

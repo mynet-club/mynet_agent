@@ -187,6 +187,9 @@ func (r *Runtime) watch(ctx context.Context, done chan struct{}) {
 func (r *Runtime) retire() {
 	if old := r.active.Swap(nil); old != nil {
 		old.jobs.Stop()
+		if old.client.hc.Transport != nil {
+			old.client.hc.CloseIdleConnections()
+		}
 		if old.release != nil {
 			old.release()
 		}
@@ -294,7 +297,12 @@ func (r *Runtime) reconcile() {
 		// control. Keep the signal queued until the lease has been acquired.
 		s.jobs.Go(func(ctx context.Context) {
 			s.client.relay.RunProbeSync(ctx, s.current, func(ctx context.Context, path string, body []byte) error {
-				code, _, _, err := s.client.doSigned(ctx, s.id, s.scope.gateways, "POST", path, body, body, nil)
+				s.mu.Lock()
+				req, cancel := context.WithCancel(ctx)
+				s.cancelProbe = cancel
+				s.mu.Unlock()
+				defer cancel()
+				code, _, _, err := s.client.doSigned(req, s.id, s.scope.gateways, "POST", path, body, body, nil)
 				if err == nil && code != 200 {
 					return fmt.Errorf("probe sync HTTP %d", code)
 				}
@@ -321,6 +329,8 @@ type session struct {
 	mu                    sync.RWMutex
 	state                 Status
 	lastRebind            time.Time
+	cancelBeat            context.CancelFunc
+	cancelProbe           context.CancelFunc
 }
 
 func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64, onAuthReload func()) *session {
@@ -328,8 +338,12 @@ func newSession(v scope, id *nodeIdentity, cfg Config, generation uint64, onAuth
 		resolved, err := cfg.resolve()
 		return err == nil && resolved.equal(v)
 	})
+	hc := &http.Client{Timeout: 15 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && cfg.Platform == "android" {
+		hc.Transport = base.Clone()
+	}
 	return &session{scope: v, cfg: cfg, id: id, ctx: jobs.Context(), jobs: jobs,
-		client:   &nodeHTTPClient{relay: nodehttp.Client{ProbeDir: v.dir}, current: jobs.Current, hc: &http.Client{Timeout: 15 * time.Second}, onAuthReload: onAuthReload},
+		client:   &nodeHTTPClient{relay: nodehttp.Client{ProbeDir: v.dir}, current: jobs.Current, hc: hc, onAuthReload: onAuthReload},
 		requests: make(chan request), refresh: make(chan struct{}, 1), beat: make(chan struct{}, 1), report: make(chan struct{}, 1),
 		state: Status{Generation: generation, Account: v.account, Tenant: v.tenant, Node: v.node, Gateway: v.gateways[0]}}
 }
@@ -407,6 +421,22 @@ func (r *Runtime) NetworkRebound(generation uint64) {
 		return
 	}
 	s.lastRebind = time.Now()
+	// A stale pooled POST can occupy the full heartbeat deadline on LTE.
+	// Cancel only the two read/sync operations, never a config mutation.
+	if s.cfg.Platform == "android" {
+		if s.cancelBeat != nil {
+			s.cancelBeat()
+		}
+		if s.cancelProbe != nil {
+			s.cancelProbe()
+		}
+		if s.client.hc.Transport != nil {
+			s.client.hc.CloseIdleConnections()
+		}
+		if s.ws != nil {
+			s.ws.NetworkRebound()
+		}
+	}
 	s.client.relay.NetworkRebound()
 	s.signal(s.beat)
 }
@@ -438,16 +468,21 @@ func (r *Runtime) UpdateVPN(generation uint64, st VPNStats) {
 }
 
 func (s *session) heartbeat(parent context.Context) {
-	s.mu.RLock()
-	st := s.state.VPN
-	s.mu.RUnlock()
+	s.mu.Lock()
+	st, epoch := s.state.VPN, s.lastRebind
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	s.cancelBeat = cancel
+	s.mu.Unlock()
 	obs, err := s.client.sendHeartbeat(ctx, s.id, s.scope.gateways, st, s.cfg.Interface)
 	cancel()
 	if !s.current() {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastRebind != epoch {
+		return
+	}
 	s.state.HeartbeatOK = err == nil
 	if err != nil {
 		s.state.LastError = fmt.Sprintf("heartbeat: %v", err)
@@ -458,7 +493,6 @@ func (s *session) heartbeat(parent context.Context) {
 			s.state.ObservedIP = obs
 		}
 	}
-	s.mu.Unlock()
 }
 
 // WithSession joins a host operation to the session visible at entry. Do not

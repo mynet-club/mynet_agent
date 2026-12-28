@@ -203,3 +203,59 @@ func TestFireOnConnectRecoversPanicAndLogs(t *testing.T) {
 	}
 	t.Fatalf("OnConnect panic 必须记日志，实际: %q", got)
 }
+
+func TestNetworkReboundRetiresDialAndBackoff(t *testing.T) {
+	c, err := New(Config{Gateways: []string{"ws://gw"}, NodeID: "test", BackoffBase: time.Hour}, Handlers{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan context.Context, 3)
+	count := 0
+	c.SetDialer(func(d context.Context, _ *Client) error {
+		count++
+		started <- d
+		if count == 2 {
+			return errors.New("offline")
+		}
+		<-d.Done()
+		return d.Err()
+	})
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	next := func() context.Context {
+		select {
+		case d := <-started:
+			return d
+		case <-time.After(2 * time.Second):
+			t.Fatal("dial timed out")
+			return nil
+		}
+	}
+	old := next()
+	c.NetworkRebound()
+	failed := next()
+	if old.Err() == nil {
+		t.Fatal("old dial still active")
+	}
+	select {
+	case <-failed.Done():
+	case <-time.After(time.Second):
+		t.Fatal("failed dial retained")
+	}
+	c.NetworkRebound()
+	fresh := next()
+	if fresh.Err() != nil {
+		t.Fatal("fresh dial canceled")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not stop")
+	}
+}

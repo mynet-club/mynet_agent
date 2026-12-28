@@ -7,6 +7,26 @@
 #include "gnb_unified_forwarding.h"
 #include "gnb_address.h"
 #include "gnb_utc.h"
+#ifdef __ANDROID__
+#include "mobile_handoff.h"
+#include <android/log.h>
+extern unsigned mynet_android_peer_missed(uint32_t addr);
+
+static inline int mobile_node_slot(gnb_core_t *core, const gnb_node_t *n) {
+    if (!core || !core->ctl_block || !core->ctl_block->node_zone || !n) return -1;
+    const gnb_node_t *base = core->ctl_block->node_zone->node;
+    size_t num = core->ctl_block->node_zone->node_num;
+    if (n < base || n >= base + num) return -1;
+    return (int)(n - base);
+}
+
+static inline long long mobile_via_rx_age(const gnb_node_t *via, uint64_t now) {
+    if (!via) return -1;
+    uint64_t ts = via->addr4_update_ts_sec > via->addr6_update_ts_sec
+        ? via->addr4_update_ts_sec : via->addr6_update_ts_sec;
+    return ts && ts <= now ? (long long)(now - ts) : -1;
+}
+#endif
 
 // In silent mode STD names no return hop. A peer with an empty UF cache
 // would wait for the next relay announcement before it could reply. Keep
@@ -53,21 +73,61 @@ static int mobile_return_path(gnb_core_t *core, gnb_pf_t *filter, gnb_pf_ctx_t *
     if (core->local_node->type & GNB_NODE_TYPE_SLIENCE)
         return mobile_relay_request(core, ctx);
     gnb_node_t *dst = ctx->dst_node;
-    if (!dst || ctx->fwd_node || ctx->relay_forwarding || ctx->universal_udp4_relay ||
+    if (!dst || ctx->relay_forwarding || ctx->universal_udp4_relay ||
         core->fwd_node_ring.num || core->conf->lite_mode ||
         !core->conf->direct_forwarding || core->conf->unified_forwarding != GNB_UNIFIED_FORWARDING_OFF ||
         (dst->node_relay_mode & GNB_NODE_RELAY_FORCE) ||
         gnb_utc_action(core, dst->uuid64) != GNB_UTC_NATIVE)
         return ctx->pf_status;
 
+#ifdef __ANDROID__
+    unsigned missed = mynet_android_peer_missed(dst->tun_addr4.s_addr);
+    if (ctx->fwd_node && (ctx->fwd_node != dst || !ctx->direct_forwarding ||
+        ctx->std_forwarding || missed < 3 || mynet_mobile_measured_family(dst, core->now_time_sec)))
+        return ctx->pf_status;
+#else
+    if (ctx->fwd_node) return ctx->pf_status;
+#endif
     size_t size = GNB_PAYLOAD16_FRAME_SIZE(ctx->fwd_payload);
     if (size < GNB_PAYLOAD16_HEAD_SIZE + sizeof(gnb_route_frame_head_t) ||
         size + sizeof(gnb_unified_forwarding_frame_foot_t) > core->conf->payload_block_size ||
         size + sizeof(gnb_unified_forwarding_frame_foot_t) > UINT16_MAX)
-        return GNB_PF_ERROR;
+        return ctx->fwd_node ? ctx->pf_status : GNB_PF_ERROR;
 
+#ifdef __ANDROID__
+    uint64_t previous = dst->unified_forwarding_nodeid;
+    mobile_hop_diag diag;
+    int ready = mobile_select_measured_hop_diag(core, dst, missed, &diag);
+    int override_direct = ctx->fwd_node != NULL;
+    if (ctx->fwd_node) {
+        if (!ready) return ctx->pf_status;
+        ctx->fwd_node = NULL;
+        ctx->direct_forwarding = 0;
+    }
+    int sent = gnb_unified_forwarding_tun(core, ctx);
+    static uint64_t last_diag_sec;
+    int changed = previous != dst->unified_forwarding_nodeid;
+    int periodic_miss = !ready && missed >= 4 && missed % 4 == 0 && last_diag_sec != core->now_time_sec;
+    if (changed || periodic_miss) {
+        if (periodic_miss) last_diag_sec = core->now_time_sec;
+        gnb_node_t *via = dst->unified_forwarding_nodeid
+            ? GNB_HASH32_UINT64_GET_PTR(core->uuid_node_map, dst->unified_forwarding_nodeid) : NULL;
+        gnb_node_t *prev_via = previous
+            ? GNB_HASH32_UINT64_GET_PTR(core->uuid_node_map, previous) : NULL;
+        int fam = via ? mynet_mobile_measured_family(via, core->now_time_sec) : 0;
+        long long via_age = mobile_via_rx_age(via, core->now_time_sec);
+        long long peer_rx_age = dst->relay_receive_ts_sec && dst->relay_receive_ts_sec <= core->now_time_sec
+            ? (long long)(core->now_time_sec - dst->relay_receive_ts_sec) : -1;
+        __android_log_print(ANDROID_LOG_INFO, "GnbPath",
+            "peer=#%d via=#%d(prev=#%d) reason=%s cands=%u/%u fam=%d via_age=%lld peer_rx_age=%lld direct_ov=%d missed=%u sent=%d",
+            mobile_node_slot(core, dst), mobile_node_slot(core, via), mobile_node_slot(core, prev_via),
+            diag.reason, diag.measured, diag.total, fam, via_age, peer_rx_age, override_direct, missed, sent);
+    }
+    return sent > 0 ? GNB_PF_FINISH : GNB_PF_DROP;
+#else
     // fwd_node stays NULL. No ordinary path will send the packet again.
     return gnb_unified_forwarding_tun(core, ctx) > 0 ? GNB_PF_FINISH : GNB_PF_DROP;
+#endif
 }
 
 static int mobile_local_only(gnb_core_t *core, gnb_pf_t *filter, gnb_pf_ctx_t *ctx) {
