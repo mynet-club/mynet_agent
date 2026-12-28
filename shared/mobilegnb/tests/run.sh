@@ -11,3 +11,7 @@ trap 'rm -rf "$t"' EXIT
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
   traffic_test.c -o "$t/traffic"
 "$t/traffic"
+"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I"$g/src" -I"$g/libs" -I"$g/mynet/utc" -I"$g/mynet/integration" -I"$g/mynet/probe" \
+  handoff_test.c -o "$t/handoff"
+"$t/handoff"
