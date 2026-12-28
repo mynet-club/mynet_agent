@@ -52,7 +52,7 @@ func TestNetworkClientParity(t *testing.T) {
 		return result["structuredContent"].(netArgs)
 	}
 	tools := rpc("list", "", nil)
-	if len(tools["tools"].([]any)) != 48 {
+	if len(tools["tools"].([]any)) != len(mcpToolDefinitions()) {
 		t.Fatal("tool registry drift")
 	}
 	rpc("topology", "get_network_topology", netArgs{"limit": 10})

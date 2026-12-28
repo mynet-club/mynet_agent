@@ -12,8 +12,8 @@ import (
 
 func TestMCPActionRegistryCompletenessAndClassification(t *testing.T) {
 	defs := mcpToolDefinitions()
-	if len(defs) != 48 {
-		t.Fatalf("expected 48 MCP tools, got %d", len(defs))
+	if len(defs) != 51 {
+		t.Fatalf("expected 51 MCP tools, got %d", len(defs))
 	}
 
 	seenActionIDs := make(map[string]bool, len(mcpActionRegistry))
@@ -141,7 +141,7 @@ func TestMCPActionRegistryProjectionAndActionsList(t *testing.T) {
 	if err := json.Unmarshal(actRec.Body.Bytes(), &actResp); err != nil {
 		t.Fatalf("unmarshal actions/list: %v", err)
 	}
-	if actResp.Error != nil || actResp.Result.SchemaVersion != "1.0.0" || actResp.Result.RegistryVersion != "1.0.0" {
+	if actResp.Error != nil || actResp.Result.SchemaVersion != "1.0.0" || actResp.Result.RegistryVersion != mcpActionRegistryVersion {
 		t.Fatalf("unexpected actions/list response: %+v", actResp)
 	}
 	if len(actResp.Result.Actions) != len(mcpActionRegistry) {

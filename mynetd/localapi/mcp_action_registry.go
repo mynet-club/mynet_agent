@@ -9,7 +9,7 @@ import (
 
 const (
 	mcpActionSchemaVersion   = "1.0.0"
-	mcpActionRegistryVersion = "1.0.0"
+	mcpActionRegistryVersion = "1.1.0"
 )
 
 type ActionAccess string
