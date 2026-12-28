@@ -37,6 +37,7 @@ type ProxyWritebackFunc func(policy domain.ProxyPolicy, revision int64) (cloudRe
 // 空则用默认 conf/local。
 
 func (s *Server) registerProxyRoutes() {
+	s.mux.HandleFunc("/api/v1/smart-gateway/", s.withConfigMutation(s.handleSmartGateway))
 	// POST 必须与 config/nodes 写面共用同一把 configMutation：
 	// 本端点直调 s.Ops（不经 dispatch → 不触发 isContextMutation 的加锁），
 	// 若不加锁就与 config/apply、LuCI 写、后台 stamp 并发改同一份
@@ -57,6 +58,7 @@ type proxyStatusBody struct {
 	// PluginExits 插件壳里实际生效的出口。intent 的 Exits 允许为空
 	// （SyncPluginProxyFromPolicy 在 intent 空时保留插件已有值），
 	// 界面据此显示「已在用哪些出口」，而不是误报「尚未选择」。
+	ExitRuntime    map[string]any     `json:"exit_runtime,omitempty"`
 	PluginExits    []domain.ProxyExit `json:"plugin_exits,omitempty"`
 	PluginMaxExits int                `json:"plugin_max_exits,omitempty"`
 }
@@ -105,6 +107,9 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 				body.PluginMaxExits = maxExits
 			}
 		}
+		if s.Ops != nil && r.URL.Query().Get("runtime") == "1" {
+			body.ExitRuntime, _ = s.opsJSON([]string{"proxy", "exits", "--json"})
+		}
 		writeJSON(w, 200, map[string]any{"success": true, "data": body})
 	case http.MethodPost:
 		s.postPluginProxy(w, r)
@@ -127,7 +132,8 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	var body struct {
-		Policy json.RawMessage `json:"policy"`
+		Policy               json.RawMessage `json:"policy"`
+		AccelerationConsumer *string         `json:"acceleration_consumer_node_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, 400, map[string]any{"success": false, "message": "bad json"})
@@ -139,6 +145,46 @@ func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Account-managed selections need current grants. A local-only router edit
+	// without a cloud selection retains its independent policy semantics.
+	if body.AccelerationConsumer != nil && len(p.Exits) > 0 && s.Ops != nil {
+		if form, err := s.opsJSON([]string{"config", "form", "--json"}); err == nil && form["mode"] == "pc" {
+			active := domain.RuntimeExits(p.Exits, false)
+			if len(active) > 3 {
+				writeJSON(w, 400, map[string]any{"success": false, "message": "PC 最多启用三个顺位"})
+				return
+			}
+			for i, e := range active {
+				if e.Order != i+1 {
+					writeJSON(w, 400, map[string]any{"success": false, "message": "PC 顺位必须从 1 开始连续且不重复"})
+					return
+				}
+			}
+		}
+	}
+	if body.AccelerationConsumer != nil && len(p.Exits) > 0 {
+		consumer := strings.TrimSpace(*body.AccelerationConsumer)
+		if consumer == "" {
+			writeJSON(w, 400, map[string]any{"success": false, "message": "请先选择本机配置"})
+			return
+		}
+		auth, ok := s.requireConsumerAcceleration(w, r, "选择加速设备", consumer)
+		if !ok || stale() {
+			return
+		}
+		allowed := make(map[string]bool)
+		for _, d := range auth.Data.Devices {
+			if d.Selectable && (d.Bound == nil || *d.Bound) && d.NodeID != "" && d.NodeID != consumer {
+				allowed[d.NodeID] = true
+			}
+		}
+		for _, e := range p.Exits {
+			if e.Enabled && !allowed[e.NodeID] {
+				writeJSON(w, http.StatusForbidden, map[string]any{"success": false, "reason_code": "DEVICE_NOT_SELECTABLE", "message": "所选加速设备不可用或授权已变化，请重新选择"})
+				return
+			}
+		}
+	}
 	st, dir, err := s.loadProxyState()
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"success": false, "message": err.Error()})

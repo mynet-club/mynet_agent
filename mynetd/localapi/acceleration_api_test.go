@@ -121,13 +121,16 @@ func TestDesktopAccelerationApplyIsIdempotent(t *testing.T) {
 }
 
 func TestParseDesktopHookStatusWithExitProbe(t *testing.T) {
-	got := parseDesktopHookStatus("dns-hook: pid=42 alive=true wanted=true state=running active=true listen_default=127.0.0.1:5353 pins=2 domains=7 routes=3\nexit_probe: node=1001 target=10.182.236.180 driver=gnb method=gnb_map link=direct monitoring=true reachable=true rtt_ms=1.5 age_ms=200 fails=0\nlast_error=none")
+	got := parseDesktopHookStatus("dns-hook: pid=42 alive=true wanted=true state=running active=true listen_default=127.0.0.1:5353 pins=2 domains=7 routes=3\nexit_probe: node=1001 target=10.182.236.180 driver=gnb method=gnb_map link=direct pc_order=2 monitoring=true reachable=true rtt_ms=1.5 age_ms=200 fails=0\nlast_error=none")
 	if got["alive"] != true {
 		t.Fatalf("alive=%v", got["alive"])
 	}
 	probe, ok := got["exit_probe"].(map[string]any)
 	if !ok {
 		t.Fatalf("缺少 exit_probe: %#v", got)
+	}
+	if probe["pc_order"] != 2 {
+		t.Fatal(probe)
 	}
 	if probe["node_id"] != "1001" {
 		t.Fatalf("node_id=%v", probe["node_id"])
@@ -267,5 +270,23 @@ func TestDesktopGlobalModeWithoutDNS(t *testing.T) {
 	request("POST", "/apply", "")
 	if strings.Join(commands, ",") != "proxy dns-hook status,proxy dns-hook stop --preserve-intent,proxy dns-hook start" {
 		t.Fatal(commands)
+	}
+}
+
+func TestActiveExitRequiresCurrentReachableProbe(t *testing.T) {
+	st := &domain.ProxyIntentState{Desktop: &domain.DesktopAccelerationConfig{Enabled: true}, Local: &domain.StampedProxyPolicy{Policy: domain.ProxyPolicy{Exits: []domain.ProxyExit{{NodeID: "1", Enabled: true}, {NodeID: "2", Enabled: true}}}}}
+	probe := map[string]any{"node_id": "2", "reachable": true}
+	rt := map[string]any{"active": true, "exit_probe": probe}
+	if activeAccelerationExitNodeID(st, nil) != "" || activeAccelerationExitNodeID(st, rt) != "2" {
+		t.Fatal("configured first exit shadowed probe")
+	}
+	probe["reachable"] = false
+	if activeAccelerationExitNodeID(st, rt) != "" {
+		t.Fatal("unreachable shown active")
+	}
+	probe["reachable"] = true
+	probe["node_id"] = "3"
+	if activeAccelerationExitNodeID(st, rt) != "" {
+		t.Fatal("stale selection shown active")
 	}
 }

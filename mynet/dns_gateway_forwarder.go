@@ -16,8 +16,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -51,6 +53,7 @@ type GatewayDNSServer struct {
 	cache            *dnsRespCache
 	forward          func(upstream string, query []byte, timeout time.Duration) ([]byte, error)
 	nftSink          GatewayNFTSink
+	viewResolver     func(netip.AddrPort) (GatewayDNSView, bool)
 }
 
 // NewGatewayDNSServer 构造网关 DNS 转发器。
@@ -181,6 +184,10 @@ func (s *GatewayDNSServer) upstreamsForLocked(action GatewayDomainAction) []stri
 //   - 命中强制直连 / 强制代理且返回 A 记录 → 注入对应 nftables 动态集合
 //   - 默认智能域名 → 直接回包，不污染任何强制集合
 func (s *GatewayDNSServer) Answer(query []byte) []byte {
+	return s.answerFrom(query, netip.AddrPort{})
+}
+
+func (s *GatewayDNSServer) answerFrom(query []byte, source netip.AddrPort) []byte {
 	qname, err := parseDNSQuestion(query)
 	if err != nil {
 		return nil
@@ -194,6 +201,7 @@ func (s *GatewayDNSServer) Answer(query []byte) []byte {
 	upstreams := s.upstreamsForLocked(action)
 	fwd := s.forward
 	sink := s.nftSink
+	resolve := s.viewResolver
 	s.mu.RUnlock()
 
 	if action == GatewayDomainBlock {
@@ -201,6 +209,18 @@ func (s *GatewayDNSServer) Answer(query []byte) []byte {
 	}
 
 	key := dnsCacheKey(qname, queryType(query))
+	if resolve != nil {
+		// SG03 has no per-source nft sink. Never inject a view's answer globally.
+		if !source.IsValid() || action != GatewayDomainSmart {
+			return dnsFailure(query)
+		}
+		view, ok := resolve(source)
+		if !ok || view.ID == "" || view.Upstream == "" {
+			return dnsFailure(query)
+		}
+		upstreams = []string{view.Upstream}
+		key = view.cacheKey(query)
+	}
 	answer := cache.get(key, binary.BigEndian.Uint16(query[:2]))
 	cached := answer != nil
 
@@ -219,6 +239,12 @@ func (s *GatewayDNSServer) Answer(query []byte) []byte {
 		}
 	}
 	if answer == nil {
+		return dnsFailure(query)
+	}
+	s.mu.RLock()
+	obsolete := cache != s.cache && (resolve != nil || s.viewResolver != nil)
+	s.mu.RUnlock()
+	if obsolete {
 		return dnsFailure(query)
 	}
 	if block != nil && block.blockedAlias(answer) {
@@ -258,7 +284,10 @@ func (s *GatewayDNSServer) Serve(ctx context.Context, listenAddr string) error {
 		return fmt.Errorf("gateway dns listen %s: %w", listenAddr, err)
 	}
 	defer pc.Close()
+	return s.servePacket(ctx, pc)
+}
 
+func (s *GatewayDNSServer) servePacket(ctx context.Context, pc net.PacketConn) error {
 	go func() {
 		<-ctx.Done()
 		_ = pc.Close()
@@ -280,7 +309,12 @@ func (s *GatewayDNSServer) Serve(ctx context.Context, listenAddr string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if resp := s.Answer(q); len(resp) > 0 {
+			var source netip.AddrPort
+			if peer, ok := addr.(*net.UDPAddr); ok {
+				source = peer.AddrPort()
+				source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+			}
+			if resp := s.answerFrom(q, source); len(resp) > 0 {
 				_, _ = pc.WriteTo(resp, addr)
 			}
 		}()
@@ -308,6 +342,20 @@ func gatewayDNSSignature(cfg domain.GatewayDNSConfig, rules *domain.ProxyDomainR
 // RunGatewayDNSForwarder 前台运行网关 DNS 转发器（默认 127.0.0.1:1953），
 // 支持周期性热重载与 SIGHUP 立即热重载（零中断更新上游/规则），收到 SIGINT/SIGTERM 优雅退出。
 func RunGatewayDNSForwarder(ctx context.Context, listenOverride string, refreshInterval time.Duration) error {
+	if version := os.Getenv("MYNET_SMART_DNS_GENERATION"); version != "" {
+		st, e := os.Stat(smartPlanPath())
+		if e != nil {
+			return e
+		}
+		plan, e := ReadSmartDNSPlan()
+		if e != nil {
+			return e
+		}
+		if version != strconv.FormatUint(plan.Generation, 10) || listenOverride != plan.Listen {
+			return fmt.Errorf("smart DNS generation mismatch")
+		}
+		return runSmartDNS(ctx, plan, st)
+	}
 	if refreshInterval <= 0 {
 		refreshInterval = 10 * time.Second
 	}

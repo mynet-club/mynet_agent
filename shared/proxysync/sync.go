@@ -66,8 +66,8 @@ func SyncPluginProxyFromPolicy(p *domain.ProxyPolicy) error {
 	if err != nil {
 		raw = &domain.PluginProxyConfig{}
 	}
-	// 出口列表：intent 有则以 intent 为准；intent 空则保留插件已有（避免 enable 清掉 exits）
-	if len(p.Exits) > 0 {
+	// 出口列表：intent 有则以 intent 为准；省略时保留插件已有，显式 [] 清空（避免 enable 清掉 exits）
+	if p.Exits != nil {
 		var exits []domain.ProxyExit
 		for _, e := range p.Exits {
 			if e.NodeID == "" {

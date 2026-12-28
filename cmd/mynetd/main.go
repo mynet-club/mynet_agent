@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -242,6 +243,14 @@ func runAgent(ctx context.Context) {
 	// 网关侧 DNS 轻转发器（mynet:1953）后台托管：仅在 Linux 网关且 takeover 模式下运行。
 	gwDNSMgr := newGatewayDNSManager(ctx)
 	gwDNSMgr.loadIntent = api.ProxyLoad
+	isLinuxGateway := func() bool {
+		if runtime.GOOS != "linux" {
+			return false
+		}
+		mode, err := config.LoadRuntimeMode("linux", isOpenWrtHost())
+		return err == nil && mode == config.RuntimeGW
+	}
+	gwDNSMgr.isGateway = isLinuxGateway
 	api.OnGatewayDNSChanged = gwDNSMgr.TriggerReconcile
 
 	// 静默安全升级管理器：启动看门狗自检（崩溃回滚）+ Local API + 后台巡检。
@@ -420,6 +429,9 @@ func runAgent(ctx context.Context) {
 		utcRelayMgr.StartIfEnabled()
 		defer utcRelayMgr.Stop()
 		go gwDNSMgr.Run(ctx)
+		if runtime.GOOS == "linux" {
+			go superviseSmartGateway(ctx, isLinuxGateway)
+		}
 		defer gwDNSMgr.Stop()
 	}
 
@@ -473,7 +485,18 @@ func runAgent(ctx context.Context) {
 					if selected == nodeID {
 						c.relay.ProbeDir, _ = utils.NodeRuntimePath(form, nodeID)
 					}
-					if !c.bindingMatches(nodeCtx, creds.MachineID()) || !current() {
+					revision := api.BindingRevision()
+					confirmed, conflict := c.checkBinding(nodeCtx, creds.MachineID())
+					if conflict {
+						logger.Warn("设备绑定冲突，已暂停自动连接。请在本地重新绑定或切换配置", "node_id", nodeID)
+						if !*flagOnce {
+							waitForBindingChange(nodeCtx, func() bool {
+								return current() && api.BindingRevision() == revision
+							}, time.Second)
+						}
+						return false
+					}
+					if !confirmed || !current() {
 						logger.Warn("未确认本机配置绑定，暂停自动连接，等待重试")
 						return false
 					}
@@ -572,6 +595,13 @@ func runAgent(ctx context.Context) {
 			if bc != nil {
 				store = newBundleStore(bc)
 				client := bc
+				if !*flagOnce {
+					wake := make(chan struct{}, 1)
+					dispatcher.friendLANWake = wake
+					jobs.Go(func(ctx context.Context) {
+						dispatcher.friendLANLoop(ctx, client, store.path, wake)
+					})
+				}
 				dispatcher.setBundleSyncer(func(ctx context.Context) (string, error) {
 					return store.Sync(ctx, client.fetchBundle)
 				})

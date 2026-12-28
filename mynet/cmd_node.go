@@ -565,7 +565,7 @@ func downloadBundleOutputWithForce(c *backClient, nodeID string, verbose, force 
 		fmt.Fprintln(os.Stderr, "下载期间活动配置发生变化")
 		return 1
 	}
-	if err := bundle.WriteAtomic(path, envelope, 0o600); err != nil {
+	if err := bundle.StoreEnvelope(path, envelope, 0o600); err != nil {
 		fmt.Fprintln(os.Stderr, "写 bundle.json 失败:", err)
 		return 1
 	}

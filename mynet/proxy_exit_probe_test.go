@@ -182,6 +182,38 @@ func TestExitProbeConsecutiveFailsAccumulate(t *testing.T) {
 	}
 }
 
+func TestExitProbePublishOnTransition(t *testing.T) {
+	setupExitProbeHome(t)
+	p := ExitProbeResult{NodeID: "9", PCOrder: 1, Reachable: true, At: time.Now().UTC()}
+	read := func() ExitProbeResult {
+		b, err := os.ReadFile(dnsHookExitProbeFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r ExitProbeResult
+		if err = json.Unmarshal(b, &r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	recordExitProbe(p)
+	recordExitProbe(p)
+	if read().Probed != 1 {
+		t.Fatal("stable snapshot rewritten")
+	}
+	p.PCOrder = 2
+	recordExitProbe(p)
+	if read().PCOrder != 2 {
+		t.Fatal("missed priority change")
+	}
+	p.PCOrder = 0
+	p.Reachable = false
+	recordExitProbe(p)
+	if read().Reachable {
+		t.Fatal("missed failure")
+	}
+}
+
 func TestLoadExitProbeResultFromDisk(t *testing.T) {
 	setupExitProbeHome(t)
 	path := dnsHookExitProbeFile()
@@ -265,4 +297,54 @@ func TestProbeMultiExitsActiveTierAndWeightShare(t *testing.T) {
 	if sum.Entries[2].ActiveTier || sum.Entries[3].ActiveTier || sum.Entries[4].ActiveTier {
 		t.Fatalf("unexpected active tier flags: %+v", sum.Entries)
 	}
+}
+
+func TestExitPriorityAndIngressRecovery(t *testing.T) {
+	setupExitProbeHome(t)
+	now := time.Now()
+	closed := false
+	peers := map[int64]driver.PeerLink{}
+	for _, id := range []int64{11, 22, 33} {
+		peers[id] = driver.PeerLink{NodeID: id, Link: "direct", LastPing: now}
+	}
+	calls := 0
+	gnbExitPeerLinks = func(string) map[int64]driver.PeerLink { calls++; return peers }
+	source := []domain.ProxyExit{{NodeID: "33", Order: 2, Enabled: true}, {NodeID: "22", Order: 1, Enabled: true}, {NodeID: "11", Order: 0, Enabled: true}, {NodeID: "44", Order: 3, Enabled: true}}
+	plan := domain.RuntimeExits(source, true)
+	if len(plan) != 3 || plan[0].NodeID != "11" || source[2].Order != 0 {
+		t.Fatal(plan, source)
+	}
+	check := func(order int) {
+		t.Helper()
+		calls = 0
+		sum := ProbeMultiExits(plan, now)
+		if sum.currentProbe(true).PCOrder != max(order, 0) || sum.currentProbe(false).PCOrder != 0 {
+			t.Fatal("wrong tray priority")
+		}
+		if calls != 1 || sum.ActiveOrder != order || sum.HasActiveExit != (order != -1) {
+			t.Fatalf("calls=%d summary=%+v", calls, sum)
+		}
+	}
+	check(1)
+	p := peers[11]
+	p.ProxyStale = true
+	peers[11] = p
+	check(2)
+	p.ProxyStale = false
+	p.ProxyIngressOpen = &closed
+	peers[11] = p
+	check(2)
+	delete(peers, 22)
+	check(3)
+	delete(peers, 33)
+	check(-1)
+	closed = true
+	p.ProxyRecovering = true
+	peers[11] = p
+	check(1)
+	peers[22] = driver.PeerLink{NodeID: 22, Link: "direct", LastPing: now}
+	check(2)
+	p.ProxyRecovering = false
+	peers[11] = p
+	check(1)
 }

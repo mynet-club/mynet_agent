@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/shared"
 	"github.com/mynet-club/mynet_agent/shared/domain"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 // DynamicIPSet 域名解析出的动态 IP（带 TTL）。
@@ -355,17 +357,17 @@ func proxyExitVias(p *domain.ProxyPolicy) []string {
 		out = append(out, via)
 	}
 	if p != nil {
-		for _, e := range p.Exits {
+		for _, e := range domain.RuntimeExits(p.Exits, pcRuntimeForOS(runtime.GOOS)) {
 			if e.Enabled {
 				add(e)
 			}
 		}
 	}
-	if len(out) == 0 {
+	if p == nil || len(p.Exits) == 0 {
 		if base, _, err := activePluginBase(); err == nil {
 			if pc, err := loadPluginAt(base, domain.PluginNameProxy); err == nil {
 				if pp, err := domain.DecodePluginProxy(pc); err == nil {
-					for _, e := range pp.EffectiveExits() {
+					for _, e := range domain.RuntimeExits(pp.EffectiveExits(), pcRuntimeForOS(runtime.GOOS)) {
 						add(e)
 					}
 				}
@@ -1151,7 +1153,7 @@ func serveDNSHook(server *dnsHookServer, listen string, done <-chan struct{}) er
 			hookLogf("release: %v", err)
 		}
 	}()
-	// 加速运行期间每 15s 探测出口（PC 单出口），状态落盘供 status/API 读取。
+	// 按运行顺位探测出口，状态变化后立即落盘供 status/API 读取。
 	startExitProbeLoop(stop)
 	hookLogf("listening %s foreign=%v domestic=%v", listen, rules.foreign, rules.domestic)
 	host, port, _ := net.SplitHostPort(listen)
@@ -1419,18 +1421,49 @@ func hookIndex(dev string) int {
 
 func hookTunDevice() string {
 	env, err := loadBundleEnvelope()
-	if err != nil || env == nil {
-		return ""
+	if err == nil && env != nil {
+		if dev, derr := env.TunDevice(); derr == nil && dev != "" {
+			snap, _ := shared.ReadSnapshot(shared.DefaultSnapshotPath())
+			if snap == nil {
+				return dev
+			}
+			return resolveDevice(dev, env.Network.Addresses)
+		}
 	}
-	dev, err := env.TunDevice()
-	if err != nil {
-		return ""
+	return localNodeTunDevice()
+}
+
+func localNodeTunDevice() string {
+	var dirs []string
+	if form, id := utils.ActiveNodeInfo(); id != "" {
+		if p, err := utils.NodeRuntimePath(form, id); err == nil && p != "" {
+			dirs = append(dirs, p)
+		}
 	}
-	snap, _ := shared.ReadSnapshot(shared.DefaultSnapshotPath())
-	if snap == nil {
-		return dev
+	if p, err := utils.ActiveRunProjectionPath(); err == nil && p != "" {
+		dirs = append(dirs, p)
 	}
-	return resolveDevice(dev, env.Network.Addresses)
+	for _, dir := range dirs {
+		raw, err := os.ReadFile(filepath.Join(dir, "node.conf"))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			s := strings.TrimSpace(line)
+			if s == "" || strings.HasPrefix(s, "#") {
+				continue
+			}
+			if idx := strings.IndexByte(s, '#'); idx >= 0 {
+				s = strings.TrimSpace(s[:idx])
+			}
+			fields := strings.FieldsFunc(s, func(r rune) bool { return r == ' ' || r == '\t' || r == '=' })
+			if len(fields) >= 2 && (fields[0] == "ifname" || fields[0] == "if-name") {
+				return strings.TrimSpace(fields[1])
+			}
+		}
+		return "gnb_tun"
+	}
+	return ""
 }
 
 // ── CLI ────────────────────────────────────────────────────────
@@ -1487,20 +1520,7 @@ func cmdProxyDNSHookUnlocked(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		if err := accelerationStartGate(); err != nil {
-			fmt.Println("✓ 已记住加速偏好，" + err.Error())
-			return 0
-		}
-		// 先更新驱动出口投影，再启动 DNS，避免仅启动了一个无策略的转发器。
-		if err := ApplyFromActive(false); err != nil {
-			fmt.Fprintln(os.Stderr, "加速策略准备失败:", err)
-			return 1
-		}
-		if err := dnsHookStartGate(); err != nil {
-			fmt.Println("✓ 加速节点已就绪，" + err.Error())
-			return 0
-		}
-		return dnsHookStartUnlocked(listen)
+		return startPCAcceleration(listen, ApplyFromActive, dnsHookStartUnlocked)
 	case "stop":
 		preserveIntent := len(args) > 1 && args[1] == "--preserve-intent"
 		if !preserveIntent {
@@ -1921,7 +1941,7 @@ func dnsHookStatus(asJSON bool) int {
 	}
 	fmt.Printf("dns-hook: pid=%d alive=%v wanted=%v state=%s active=%v listen_default=%s pins=%d domains=%d routes=%d\n",
 		pid, alive, DNSHookWanted(), state, active, DNSHookListenDefault, len(LoadDNSHookPins()), len(pins.Domains), len(pins.Routes))
-	// 出口探测（加速启用时每 15s）；未启用/无出口时输出空目标行。
+	// 出口探测（加速启用时按运行顺位）；未启用/无出口时输出空目标行。
 	probe, probeOK := LoadExitProbeResult()
 	if !alive || !DNSHookWanted() {
 		probeOK = false

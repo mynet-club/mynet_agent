@@ -369,14 +369,11 @@ func planFromLocalIntent(li *domain.LocalIntent) (ApplyPlan, error) {
 	return plan, nil
 }
 
-// firstEnabledExit 策略路由只认**第一个**启用出口。
-// PC 形态（2026-10-28 用户裁定）只支持单出口；GW 多出口走 gnb proxy.conf w=/order=，
-// 这里的 via 只是把流量推进隧道的下一跳，不做 OS 加权 ECMP（mac/win 无此能力）。
+// The OS next hop only injects traffic into the tunnel. GNB selects per flow.
 func firstEnabledExit(p *domain.ProxyPolicy) *domain.ProxyExit {
-	for i := range p.Exits {
-		if p.Exits[i].Enabled && p.Exits[i].NodeID != "" {
-			return &p.Exits[i]
-		}
+	exits := domain.RuntimeExits(p.Exits, false)
+	if len(exits) > 0 {
+		return &exits[0]
 	}
 	return nil
 }

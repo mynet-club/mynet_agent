@@ -41,7 +41,7 @@ func TestLiveGatewayManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := ProbeCandidate(context.Background(), hc, "cand.newself.example", "1000000000002001", 1); err == nil {
+	if _, err := ProbeCandidate(context.Background(), hc, "cand.newself.example", "9007199254740991", 1); err == nil {
 		t.Error("wrong tenant accepted")
 	}
 	req, _ := http.NewRequest("GET", "https://gwmn.dsplat.com/v1/relay?path=/api/v1/system/zone-context", nil)
@@ -51,7 +51,7 @@ func TestLiveGatewayManifest(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	p, e := readPolicy()
-	if e != nil || resp.StatusCode != 200 || p.Tenant != "1000000000002001" {
+	if e != nil || resp.StatusCode != 200 || p.Tenant != "9007199254740991" {
 		t.Fatalf("status=%d tenant=%s err=%v", resp.StatusCode, p.Tenant, e)
 	}
 }

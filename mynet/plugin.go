@@ -130,7 +130,7 @@ func pluginExits(args []string) int {
 	switch args[0] {
 	case "list":
 		fmt.Printf("proxy exits（enabled=%v max=%d）\n", pc.Enabled, pp.MaxExits)
-		eff := pp.EffectiveExits()
+		eff := domain.RuntimeExits(pp.EffectiveExits(), isPCDNSPlatform())
 		for i, e := range eff {
 			fmt.Printf("  %d. %s  weight=%d order=%d  ← 生效\n", i+1, e.NodeID, e.Weight, e.Order)
 		}
@@ -210,6 +210,10 @@ func pluginExits(args []string) int {
 		return 2
 	}
 
+	if err := (&domain.ProxyPolicy{Exits: pp.Exits}).Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	// 写回
 	raw, err := json.Marshal(pp)
 	if err != nil {

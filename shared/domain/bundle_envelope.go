@@ -67,15 +67,31 @@ type OsRoute struct {
 	Source string `json:"source,omitempty"`
 }
 
+// FriendLANPolicy binds overlay sources to the precise approved directions.
+type FriendLANPolicy struct {
+	Stamp string          `json:"stamp"`
+	Peers []FriendLANPeer `json:"peers"`
+}
+
+type FriendLANPeer struct {
+	NodeID  string   `json:"node_id"`
+	Host    string   `json:"host"`
+	Allow   []string `json:"allow"`
+	Receive []string `json:"receive"`
+	Issue   []string `json:"issue"`
+	Accept  []string `json:"accept"`
+}
+
 // GnbIntent GNB 专属意图。
 type GnbIntent struct {
-	Identity   GnbIdentity    `json:"identity"`
-	Listeners  []string       `json:"listeners,omitempty"`
-	Nodes      []GnbNode      `json:"nodes,omitempty"`
-	Routes     []GnbRoute     `json:"routes,omitempty"`
-	Discovery  *GnbDiscovery  `json:"discovery,omitempty"`
-	Forwarding *GnbForwarding `json:"forwarding,omitempty"`
-	Options    *GnbOptions    `json:"options,omitempty"`
+	FriendLAN  *FriendLANPolicy `json:"friend_lan,omitempty"`
+	Identity   GnbIdentity      `json:"identity"`
+	Listeners  []string         `json:"listeners,omitempty"`
+	Nodes      []GnbNode        `json:"nodes,omitempty"`
+	Routes     []GnbRoute       `json:"routes,omitempty"`
+	Discovery  *GnbDiscovery    `json:"discovery,omitempty"`
+	Forwarding *GnbForwarding   `json:"forwarding,omitempty"`
+	Options    *GnbOptions      `json:"options,omitempty"`
 }
 
 // GnbIdentity GNB Ed25519 身份。与 WireGuard Curve25519 不可互转。

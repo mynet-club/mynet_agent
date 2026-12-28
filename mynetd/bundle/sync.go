@@ -101,7 +101,7 @@ func (c *Cache) Sync(ctx context.Context, t Target, force bool, fetch Fetch) (bo
 		return false, err
 	}
 	*c = Cache{}
-	if err = WriteAtomic(t.Path, body, t.Mode); err != nil {
+	if err = StoreEnvelope(t.Path, body, t.Mode); err != nil {
 		return false, err
 	}
 	if err = check(); err != nil {

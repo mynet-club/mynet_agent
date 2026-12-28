@@ -28,7 +28,7 @@ func (s *Server) readOps(argv []string) (any, error) {
 	}
 	key := strings.Join(argv, " ")
 	switch key {
-	case "config identity --json", "node-status --json", "node-status --json --activity", "proxy dns-hook status":
+	case "config identity --json", "node-status --json", "node-status --json --activity", "proxy dns-hook status", "proxy exits --json":
 	default:
 		return run(argv)
 	}
@@ -68,14 +68,18 @@ func (c *runtimeReads) invalidate() {
 	}
 }
 
-func (s *Server) runtimeRevision(w http.ResponseWriter, r *http.Request) {
-	c := &s.runtimeReads
+func (c *runtimeReads) watch() (<-chan struct{}, uint64) {
 	c.mu.Lock()
 	if c.changed == nil {
 		c.changed = make(chan struct{})
 	}
-	changed, rev := c.changed, c.revision
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.changed, c.revision
+}
+
+func (s *Server) runtimeRevision(w http.ResponseWriter, r *http.Request) {
+	c := &s.runtimeReads
+	changed, rev := c.watch()
 	if r.URL.Query().Get("since") == strconv.FormatUint(rev, 10) {
 		timer := time.NewTimer(15 * time.Second)
 		defer timer.Stop()

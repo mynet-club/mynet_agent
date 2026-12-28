@@ -260,6 +260,10 @@ func (d *GNBDriver) WriteIntent(g *domain.GnbIntent) error {
 		return err
 	}
 
+	guard, err := renderFriendLAN(g)
+	if err != nil {
+		return err
+	}
 	ordinary, err := renderOrdinary(g)
 	if err != nil {
 		return err
@@ -278,7 +282,7 @@ func (d *GNBDriver) WriteIntent(g *domain.GnbIntent) error {
 	}
 	// route.conf 必须存在：缺文件 gnb 直接退出（gnb_conf_file.c:897-901）。
 	// 没有对端时也要写个空文件，而不是不写。
-	if err := writeFile(d.ConfDir+"/route.conf", []byte(RenderGNBRouteConf(g)), 0o644); err != nil {
+	if err := writeFile(d.ConfDir+"/route.conf", []byte(guard+RenderGNBRouteConf(g)), 0o644); err != nil {
 		return err
 	}
 	// 即使发现列表已清空也要覆盖旧的静默标志。移动端还要求此文件存在。

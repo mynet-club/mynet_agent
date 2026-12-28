@@ -343,3 +343,43 @@ func TestProxySaveFailureDoesNotExecute(t *testing.T) {
 		t.Fatalf("response=%s", rr.Body.String())
 	}
 }
+
+func TestExitRuntimeOptInAndExplicitClear(t *testing.T) {
+	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	wireProxyStore(s)
+	reads := 0
+	s.Ops = func(args []string) (any, error) {
+		if strings.Join(args, " ") == "proxy exits --json" {
+			reads++
+			return map[string]any{"stdout": `{"pc":true,"summary":{"active_order":2}}`}, nil
+		}
+		return nil, nil
+	}
+	for i, path := range []string{"/api/v1/plugin/proxy", "/api/v1/plugin/proxy?runtime=1"} {
+		rr := httptest.NewRecorder()
+		s.mux.ServeHTTP(rr, httptest.NewRequest("GET", path, nil))
+		if rr.Code != 200 || reads != i || strings.Contains(rr.Body.String(), "exit_runtime") != (i == 1) {
+			t.Fatalf("reads=%d body=%s", reads, rr.Body)
+		}
+	}
+	for _, explicit := range []bool{false, true} {
+		policy := map[string]any{"role": "client", "local_only": true}
+		if explicit {
+			policy["exits"] = []any{}
+		}
+		b, _ := json.Marshal(map[string]any{"policy": policy})
+		called := false
+		s.ProxySyncPlugin = func(p *domain.ProxyPolicy) error {
+			called = true
+			if (p.Exits != nil) != explicit {
+				t.Fatalf("clear lost: %+v", p)
+			}
+			return nil
+		}
+		rr := httptest.NewRecorder()
+		s.mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/v1/plugin/proxy", bytes.NewReader(b)))
+		if rr.Code != 200 || !called {
+			t.Fatal(rr.Body)
+		}
+	}
+}

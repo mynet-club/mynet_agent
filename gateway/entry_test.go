@@ -56,7 +56,7 @@ func TestVerifiedSourceAndSeparateUDP(t *testing.T) {
 	for _, host := range []string{"", "probe-dsplat.mynet.club"} {
 		s.ProbeHost = host
 		r := httptest.NewRequest("POST", "/v1/relay?path=/api/v1/node/heartbeat", nil)
-		r.Host = "gw-dsplat.mynet.club"
+		r.Host = "gw-mp.mynet.club"
 		r.Header.Set(hopKey, s.EntrySecret)
 		r.Header.Set("X-MyNet-Verified-External-Host", "gwmn.dsplat.com")
 		r.Header.Set("X-MyNet-Verified-Client-IP", "2001:db8::42")

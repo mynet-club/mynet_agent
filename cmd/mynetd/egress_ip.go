@@ -41,8 +41,8 @@ func (c *egressIPCache) Update(newIP string) (bool, string) {
 	return true, old
 }
 
-// collectLocalNonLoopbackIPs 采集本机真实网卡的非回环 IPv4（跳过 TUN/utun 虚拟口），
-// 仅在开机上报 deviceinfo 时调用一次，不引入外部命令或重型依赖。
+// collectLocalNonLoopbackIPs 供 deviceinfo 与出口变更监测共用。
+// 隧道自身的创建与销毁不能再次触发服务重载。
 func collectLocalNonLoopbackIPs() []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -57,7 +57,8 @@ func collectLocalNonLoopbackIPs() []string {
 		name := strings.ToLower(iface.Name)
 		if strings.HasPrefix(name, "utun") || strings.HasPrefix(name, "tun") ||
 			strings.HasPrefix(name, "gnb") || strings.HasPrefix(name, "wg") ||
-			strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") {
+			strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") ||
+			isPlatformTunnel(iface) {
 			continue
 		}
 		addrs, err := iface.Addrs()

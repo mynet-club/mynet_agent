@@ -77,6 +77,9 @@ func setRuntimeMode(mode string) error {
 		}
 	}
 	if old == config.RuntimeGW {
+		if err := retireSmartGateway(); err != nil {
+			return fmt.Errorf("清理智能网关失败: %w", err)
+		}
 		snap, readErr := shared.ReadSnapshot(shared.DefaultSnapshotPath())
 		if readErr == nil {
 			if sourceInstalled(utils.GetMyNetHome()) {

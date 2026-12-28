@@ -315,12 +315,19 @@ func (s *Server) handleAccelerationApply(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	if st.Desktop.Enabled && !s.syncDesktopExits(w, st) {
+		return
+	}
 	if s.Ops != nil {
 		wanted := st.Desktop.Enabled && (st.Desktop.DNSEnabled || st.Desktop.GlobalMode)
 		if err := s.applyDesktopHook(wanted, st.Desktop.GlobalMode && !st.Desktop.DNSEnabled, st.Desktop.Enabled); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"success": false, "reason_code": "DNS_HOOK_APPLY_FAILED", "retryable": true, "message": err.Error()})
 			return
 		}
+	}
+	// Always stop the hook before attempting a driver refresh on disable.
+	if !st.Desktop.Enabled && !s.syncDesktopExits(w, st) {
+		return
 	}
 	_ = dir
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": st.Desktop})
@@ -345,7 +352,7 @@ func (s *Server) handleAccelerationStatus(w http.ResponseWriter, r *http.Request
 		} else if envelope, ok := out.(map[string]any); ok {
 			stdout, _ := envelope["stdout"].(string)
 			runtime := parseDesktopHookStatus(stdout)
-			// 出口探测优先用 mynetd 内存态（15s 循环）；无注入时才看 stdout 行。
+			// 出口探测优先用 mynetd 内存态；无注入时才看 stdout 行。
 			if s.ExitProbe != nil {
 				if probe := s.ExitProbe(); probe != nil {
 					runtime["exit_probe"] = probe
@@ -441,6 +448,10 @@ func parseExitProbeLine(stdout string) map[string]any {
 			case "age_ms":
 				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 					probe["age_ms"] = n
+				}
+			case "pc_order":
+				if n := parseStatusInt(v); n >= 1 && n <= 3 {
+					probe["pc_order"] = n
 				}
 			case "fails":
 				probe["fails"] = parseStatusInt(v)
@@ -557,7 +568,7 @@ func (s *Server) localConsumerNodeID() string {
 	if s.Ops == nil {
 		return ""
 	}
-	data, err := s.opsJSON([]string{"node-status"})
+	data, err := s.opsJSON([]string{"node-status", "--json"})
 	if err != nil || data == nil {
 		return ""
 	}
@@ -577,21 +588,39 @@ func (s *Server) localConsumerNodeID() string {
 }
 
 func activeAccelerationExitNodeID(st *domain.ProxyIntentState, runtime map[string]any) string {
-	if st != nil && st.Local != nil {
-		for _, ex := range st.Local.Policy.Exits {
-			if ex.Enabled && strings.TrimSpace(ex.NodeID) != "" {
-				return strings.TrimSpace(ex.NodeID)
+	if runtime["active"] != true || st == nil || st.Desktop == nil || !st.Desktop.Enabled {
+		return ""
+	}
+	probe, _ := runtime["exit_probe"].(map[string]any)
+	if probe["reachable"] != true || probe["monitoring"] == false {
+		return ""
+	}
+	id, _ := probe["node_id"].(string)
+	if st.Local != nil && len(st.Local.Policy.Exits) > 0 {
+		for _, e := range domain.RuntimeExits(st.Local.Policy.Exits, true) {
+			if e.NodeID == id {
+				return id
 			}
 		}
+		return ""
 	}
-	if runtime != nil {
-		if probe, ok := runtime["exit_probe"].(map[string]any); ok {
-			if nid, _ := probe["node_id"].(string); strings.TrimSpace(nid) != "" {
-				return strings.TrimSpace(nid)
-			}
-		}
+	return id
+}
+
+// Sync the driver even when the DNS hook is already running.
+func (s *Server) syncDesktopExits(w http.ResponseWriter, st *domain.ProxyIntentState) bool {
+	if st.Local == nil || s.ProxySyncPlugin == nil {
+		return true
 	}
-	return ""
+	err := s.ProxySyncPlugin(&st.Local.Policy)
+	if err == nil && s.Ops != nil && (len(st.Local.Policy.Exits) > 0 || s.ProxyPluginExits != nil) {
+		_, err = s.Ops([]string{"proxy", "sync-exits"})
+	}
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"success": false, "message": "配置已保存，出口同步失败：" + err.Error()})
+		return false
+	}
+	return true
 }
 
 // handleAccelerationDevices —— 代理转发云端权威 GET /api/v1/acceleration/devices。
@@ -654,6 +683,7 @@ type authoritativeAccelCapability struct {
 type authoritativeAccelDevice struct {
 	NodeID            string `json:"node_id"`
 	NodeName          string `json:"node_name"`
+	Bound             *bool  `json:"bound"`
 	Selectable        bool   `json:"selectable"`
 	UnavailableReason string `json:"unavailable_reason"`
 }
@@ -700,6 +730,10 @@ func (s *Server) fetchAuthoritativeAcceleration(ctx context.Context, cred *mcpCr
 
 // requireAccelerationAllowed 在 localapi 层统一强制校验云端登录与权威能力门控（fail-closed）。
 func (s *Server) requireAccelerationAllowed(w http.ResponseWriter, r *http.Request, actionLabel string) (*authoritativeAccelResponse, bool) {
+	return s.requireConsumerAcceleration(w, r, actionLabel, "")
+}
+
+func (s *Server) requireConsumerAcceleration(w http.ResponseWriter, r *http.Request, actionLabel, consumer string) (*authoritativeAccelResponse, bool) {
 	cred := s.activeCloudCredential()
 	if cred == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -710,7 +744,13 @@ func (s *Server) requireAccelerationAllowed(w http.ResponseWriter, r *http.Reque
 		})
 		return nil, false
 	}
-	_, code, parsed, err := s.fetchAuthoritativeAcceleration(r.Context(), cred, "", "1")
+	if consumer != "" {
+		if current := s.localConsumerNodeID(); current != "" && current != consumer {
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "message": "当前设备已切换，请重新选择加速设备"})
+			return nil, false
+		}
+	}
+	_, code, parsed, err := s.fetchAuthoritativeAcceleration(r.Context(), cred, consumer, "1")
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"success":     false,
@@ -766,7 +806,8 @@ func (s *Server) handleAccelerationDeviceSelect(w http.ResponseWriter, r *http.R
 		return
 	}
 	var body struct {
-		NodeID string `json:"node_id"`
+		NodeID   string `json:"node_id"`
+		Consumer string `json:"consumer_node_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
@@ -777,7 +818,7 @@ func (s *Server) handleAccelerationDeviceSelect(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "reason_code": "INVALID_NODE_ID", "message": "加速设备 node_id 不能为空"})
 		return
 	}
-	authResp, ok := s.requireAccelerationAllowed(w, r, "切换加速设备")
+	authResp, ok := s.requireConsumerAcceleration(w, r, "切换加速设备", strings.TrimSpace(body.Consumer))
 	if !ok {
 		return
 	}
@@ -796,7 +837,7 @@ func (s *Server) handleAccelerationDeviceSelect(w http.ResponseWriter, r *http.R
 		})
 		return
 	}
-	if !matched.Selectable {
+	if !matched.Selectable || (matched.Bound != nil && !*matched.Bound) {
 		reason := strings.TrimSpace(matched.UnavailableReason)
 		if reason == "" {
 			reason = "目标加速设备当前不可选"
@@ -833,23 +874,38 @@ func (s *Server) handleAccelerationDeviceSelect(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	nextExits := make([]domain.ProxyExit, 0, len(policy.Exits)+1)
 	preferred := domain.ProxyExit{NodeID: nodeID, Enabled: true, Weight: 10, Order: 1}
-	for _, ex := range policy.Exits {
-		if strings.TrimSpace(ex.NodeID) == nodeID {
-			if ex.Weight > 0 {
-				preferred.Weight = ex.Weight
-			}
+	if len(policy.Exits) == 0 && s.ProxyPluginExits != nil {
+		policy.Exits, _, err = s.ProxyPluginExits()
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+	}
+	var dormant []domain.ProxyExit
+	for _, e := range policy.Exits {
+		if e.NodeID == nodeID {
+			preferred = e
+			preferred.Enabled = true
+			preferred.Order = 1
+		} else if !e.Enabled {
+			dormant = append(dormant, e)
+		}
+	}
+	ordered := []domain.ProxyExit{preferred}
+	for _, e := range domain.RuntimeExits(policy.Exits, false) {
+		if e.NodeID == nodeID {
 			continue
 		}
-		nextExits = append(nextExits, ex)
+		if len(ordered) >= 3 {
+			e.Enabled = false
+			dormant = append(dormant, e)
+			continue
+		}
+		e.Order = len(ordered) + 1
+		ordered = append(ordered, e)
 	}
-	ordered := make([]domain.ProxyExit, 0, len(nextExits)+1)
-	ordered = append(ordered, preferred)
-	for i, ex := range nextExits {
-		ex.Order = i + 2
-		ordered = append(ordered, ex)
-	}
+	ordered = append(ordered, dormant...)
 	policy.Exits = ordered
 
 	if err := st.ApplyLocal(policy, time.Now()); err != nil {
@@ -860,8 +916,8 @@ func (s *Server) handleAccelerationDeviceSelect(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
-	if s.ProxySyncPlugin != nil {
-		_ = s.ProxySyncPlugin(&policy)
+	if !s.syncDesktopExits(w, st) {
+		return
 	}
 	if st.Desktop != nil && st.Desktop.Enabled && s.Ops != nil {
 		wanted := st.Desktop.DNSEnabled || st.Desktop.GlobalMode

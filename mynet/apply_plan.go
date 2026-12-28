@@ -25,6 +25,7 @@ import (
 // （后端从 node_ips 投影），**不是** gnb 的 route.conf —— 后者是 L5 地址宣告，
 // 不进内核。平台只分叉 routeCmds 的命令方言，策略全在 executeApply。
 type ApplyPlan struct {
+	friendEnvelope *domain.BundleEnvelope
 	// 保留本节点隧道名，即使撤销后无 Proxy/Routes，也能精确清理出口规则。
 	ProxyExitDevice string       `json:"proxy_exit_device,omitempty"`
 	LegacyProxyExit bool         `json:"legacy_proxy_exit,omitempty"`
@@ -538,6 +539,12 @@ func executeApply(snap *shared.SystemSnapshot, plan *ApplyPlan, dry bool) int {
 		}
 	}
 
+	if fail == 0 && !dry {
+		if err := recordFriendRoutes(plan.friendEnvelope, applied.routes); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 	if fail == 0 {
 		log.Info("apply 完成", "dry", dry)
 	} else {

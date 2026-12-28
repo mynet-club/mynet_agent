@@ -408,6 +408,23 @@ func (p *ProxyPolicy) Validate() error {
 		return nil
 	}
 	p.NormalizeSplitFields()
+	seen := map[string]bool{}
+	count := 0
+	for _, e := range p.Exits {
+		if e.NodeID == "" || seen[e.NodeID] {
+			return fmt.Errorf("出口节点不能为空或重复")
+		}
+		seen[e.NodeID] = true
+		if e.Order < 0 || e.Order > 99 || e.Weight < 0 || e.Weight > 100 {
+			return fmt.Errorf("出口层级应为 0–99，权重应为 1–100（省略默认 10）")
+		}
+		if e.Enabled {
+			count++
+		}
+	}
+	if count > 8 {
+		return fmt.Errorf("最多启用 8 个出口")
+	}
 	if !p.Enabled {
 		return nil
 	}

@@ -1,8 +1,8 @@
 package mynet
 
 // PC 加速出口探测（2026-10-28 用户裁定）：
-//   - PC 形态**只支持单出口**（UI/保存路径写死单选；多出口只属 GW + gnb proxy.conf）。
-//   - 加速启用期间，每 15s 探测一次加速节点（出口）状况。
+//   - PC 按三个顺位探测，网关按层级与权重探测。
+//   - 加速启用期间，每 2s 探测一次加速节点（出口）状况。
 //
 // **探测方式用驱动自身探活，不 TCP 拨 VIP:53**（2026-10-28 用户纠正）：
 //   - gnb：`gnb_ctl -b <conf>/gnb.map -c -s`（经 driver.GnbPeerLinks）取出口 peer 的
@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,11 +26,11 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-// ExitProbeInterval 出口探测周期。用户裁定 15 秒。
-const ExitProbeInterval = 15 * time.Second
+// ExitProbeInterval 出口探测周期，与 GNB 快速心跳对齐。
+const ExitProbeInterval = 2 * time.Second
 
 // exitLastPingStale gnb lastping 超过该年龄视为不新鲜（探活窗口）。
-// gnb 自身 ping 周期约数十秒；15s 探测下放宽到 75s（与 domain.VPNPeer.IsActive 同窗）。
+// gnb 自身 ping 周期约数十秒；兼容旧版，放宽到 75s（与 domain.VPNPeer.IsActive 同窗）。
 const exitLastPingStale = 75 * time.Second
 
 // wgHandshakeFresh wg latest-handshake 有效窗口（与 parseWGDump 一致）。
@@ -37,6 +38,7 @@ const wgHandshakeFresh = 2 * time.Minute
 
 // ExitProbeResult 一次到加速节点的探测结果（驱动探活，非主动 TCP）。
 type ExitProbeResult struct {
+	PCOrder    int  `json:"pc_order,omitempty"`
 	Recovering bool `json:"recovering,omitempty"`
 	// NodeID 出口节点 ID（与 ProxyExit.NodeID 同形）。
 	NodeID string `json:"node_id,omitempty"`
@@ -81,29 +83,24 @@ func dnsHookExitProbeFile() string {
 	return filepath.Join(varDir(), "proxy", "dns-hook-exit-probe.json")
 }
 
-// currentExitProbe 出口选点：PC 单出口，取第一个 enabled exit（NodeID + Via）。
-func currentExitProbe() (nodeID, via string) {
-	p := EffectiveProxyPolicy()
-	if p != nil {
-		for _, e := range p.Exits {
-			if !e.Enabled || strings.TrimSpace(e.NodeID) == "" {
-				continue
+func currentProbeExits() []domain.ProxyExit {
+	pc := pcRuntimeForOS(runtime.GOOS)
+	if p := EffectiveProxyPolicy(); p != nil && len(p.Exits) > 0 {
+		return domain.RuntimeExits(p.Exits, pc)
+	}
+	if base, _, err := activePluginBase(); err == nil {
+		if cfg, err := loadPluginAt(base, domain.PluginNameProxy); err == nil {
+			if pp, err := domain.DecodePluginProxy(cfg); err == nil {
+				return domain.RuntimeExits(pp.EffectiveExits(), pc)
 			}
-			return strings.TrimSpace(e.NodeID), strings.TrimSpace(e.Via)
 		}
 	}
-	// 插件壳兜底（intent 无 exits 时）
-	if base, _, err := activePluginBase(); err == nil {
-		if pc, err := loadPluginAt(base, domain.PluginNameProxy); err == nil {
-			if pp, err := domain.DecodePluginProxy(pc); err == nil {
-				for _, e := range pp.EffectiveExits() {
-					if strings.TrimSpace(e.NodeID) == "" {
-						continue
-					}
-					return strings.TrimSpace(e.NodeID), strings.TrimSpace(e.Via)
-				}
-			}
-		}
+	return nil
+}
+
+func currentExitProbe() (string, string) {
+	if exits := currentProbeExits(); len(exits) > 0 {
+		return exits[0].NodeID, exits[0].Via
 	}
 	return "", ""
 }
@@ -300,7 +297,7 @@ func formatNodeID(n int64) string {
 }
 
 // recordExitProbe 更新进程内状态并落盘。失败探测累计 consecutive_fails。
-func recordExitProbe(res ExitProbeResult) {
+func recordExitProbe(res ExitProbeResult) ExitProbeResult {
 	if res.At.IsZero() {
 		res.At = time.Now().UTC()
 	}
@@ -317,7 +314,13 @@ func recordExitProbe(res ExitProbeResult) {
 	}
 	exitProbeLatest = res
 	exitProbeMu.Unlock()
-	saveExitProbeResult(res)
+	// Publish transitions immediately. Avoid rewriting the status file every
+	// two seconds for stable paths on flash-backed gateways.
+	if prev.NodeID != res.NodeID || prev.Reachable != res.Reachable || prev.Link != res.Link ||
+		prev.PCOrder != res.PCOrder || prev.Error != res.Error || prev.Recovering != res.Recovering || res.Probed%7 == 0 || prev.At.IsZero() {
+		saveExitProbeResult(res)
+	}
+	return res
 }
 
 func saveExitProbeResult(res ExitProbeResult) {
@@ -371,7 +374,7 @@ func ClearExitProbeResult() {
 	_ = os.Remove(dnsHookExitProbeFile())
 }
 
-// startExitProbeLoop 在 dns-hook worker 内启动 15s 出口探测。done 关闭后退出。
+// startExitProbeLoop 在 dns-hook worker 内启动 2s 出口探测。done 关闭后退出。
 func startExitProbeLoop(done <-chan struct{}) {
 	go func() {
 		runExitProbeTick()
@@ -389,15 +392,32 @@ func startExitProbeLoop(done <-chan struct{}) {
 }
 
 func runExitProbeTick() {
-	nodeID, via := currentExitProbe()
-	if nodeID == "" && via == "" {
+	sum := ProbeMultiExits(currentProbeExits(), time.Now())
+	if len(sum.Entries) == 0 {
+		ClearExitProbeResult()
 		return
 	}
-	res := probeExitOnce(nodeID, via, time.Now())
-	recordExitProbe(res)
-	if !res.Reachable {
+	res := recordExitProbe(sum.currentProbe(pcRuntimeForOS(runtime.GOOS)))
+	if !res.Reachable && (res.ConsecutiveFails == 1 || res.ConsecutiveFails%7 == 0) {
 		hookLogf("exit-probe node=%s via=%s unreachable: %s", res.NodeID, res.Target, res.Error)
 	}
+}
+
+func (sum MultiExitProbeSummary) currentProbe(pc bool) ExitProbeResult {
+	if len(sum.Entries) == 0 {
+		return ExitProbeResult{}
+	}
+	res := sum.Entries[0].ExitProbeResult
+	for _, entry := range sum.Entries {
+		if entry.ActiveTier {
+			res = entry.ExitProbeResult
+			if pc && res.Reachable {
+				res.PCOrder = entry.Order
+			}
+			break
+		}
+	}
+	return res
 }
 
 // FormatExitProbeStatus 状态输出一行，供 parseDesktopHookStatus 解析。
@@ -413,6 +433,7 @@ func FormatExitProbeStatus(res ExitProbeResult, ok bool) string {
 		" driver=" + res.Driver +
 		" method=" + res.Method +
 		" link=" + res.Link +
+		" pc_order=" + strconv.Itoa(res.PCOrder) +
 		" monitoring=true" +
 		" recovering=" + strconv.FormatBool(res.Recovering) +
 		" reachable=" + strconv.FormatBool(res.Reachable) +

@@ -82,7 +82,8 @@ type NodeStatus struct {
 	// ── ⑤ 对端与路由区（P2）────────────────────────────────
 	// Peers 含本机那一行 + 每个对端一行。每行三件事：
 	// 配置里有没有、OS 路由装没装、链路通不通（gnb_ctl 有则给）。
-	Peers []PeerRow `json:"peers"`
+	Peers             []PeerRow `json:"peers"`
+	TransportObserved bool      `json:"transport_observed,omitempty"`
 	// IndexNodes 本机 address.conf 中配置的 GNB Index 索引/协调节点，供拓扑图展示。
 	IndexNodes []IndexNodeRow `json:"index_nodes,omitempty"`
 	// RouteConfText route.conf 原文（本机在前、节点一律 /32），供「配置」折叠区
@@ -103,6 +104,7 @@ type IndexNodeRow struct {
 // ConnectionStatus/LocalNodeID/LastConfirmedAt/ObservedAt 为双状态模型标准字段，
 // Link/LatencyMs 保留向后兼容。
 type PeerRow struct {
+	Transport   string `json:"transport,omitempty"`
 	LocalNodeID string `json:"local_node_id,omitempty"`
 	NodeID      string `json:"node_id"`
 	Overlay     string `json:"overlay,omitempty"`
@@ -158,7 +160,12 @@ type statusProbe struct {
 
 // ComputeNodeStatus 算一次本机节点状态。
 func ComputeNodeStatus() NodeStatus {
-	return computeNodeStatus(defaultProbe())
+	st := computeNodeStatus(defaultProbe())
+	if st.ProcessUp && st.TunUp && st.Driver == "gnb" && st.NodeID != "" {
+		st.TransportObserved = true
+		attachUTCTransport(&st)
+	}
+	return st
 }
 
 func defaultProbe() statusProbe {

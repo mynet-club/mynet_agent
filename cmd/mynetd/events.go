@@ -90,6 +90,7 @@ type eventDispatcher struct {
 	// onLifecycleDone 在 bundle 落地链（可能重载驱动/改隧道）结束后回调，
 	// 用于通知 heartbeatLoop 失效一次启动快照以刷新 vpn_interfaces 运行态。
 	onLifecycleDone func()
+	friendLANWake   chan<- struct{}
 
 	// isDriverRunning 经组合根注入的执行器判活（mynet service status），
 	// 遵守 B2 边界且兼容 macOS launchd 与 OpenWrt procd / WireGuard。
@@ -302,7 +303,14 @@ func (d *eventDispatcher) applyBundle() bool {
 			d.onLifecycleDone()
 		}
 	}
-	return d.runLifecycleStep("装内核路由", commands.OpRouteUpdate)
+	if !d.runLifecycleStep("装内核路由", commands.OpRouteUpdate) {
+		return false
+	}
+	select {
+	case d.friendLANWake <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (d *eventDispatcher) scheduleDeferredReload() {

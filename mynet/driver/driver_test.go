@@ -391,7 +391,7 @@ func TestMobileNodeConfTraffic(t *testing.T) {
 	}
 	for _, platform := range []string{"ios", "android"} {
 		conf := renderGNBNodeConf(g, platform)
-		for _, line := range []string{"node-detect-worker off", "direct-forwarding on", "standard-forwarding off", "unified-forwarding off", "keepalive 25"} {
+		for _, line := range []string{"node-detect-worker off", "direct-forwarding on", "standard-forwarding off", "unified-forwarding off", "forward off", "keepalive 25"} {
 			if !strings.Contains(conf, "\n"+line+"\n") {
 				t.Fatalf("%s missing %q in %s", platform, line, conf)
 			}

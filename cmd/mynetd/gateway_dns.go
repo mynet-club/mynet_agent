@@ -4,8 +4,7 @@ package main
 //
 // 职责边界（B2）：
 //   - mynetd 不 import mynet 包，仅通过拉起与监护 `mynet dns gateway serve` 子进程完成托管；
-//   - 仅在 Linux 网关模式（config form --json 返回 mode=="gw"）且代理处于客户端分流态、
-//     网关 DNS 接管模式为 takeover 时运行；PC 端（darwin/windows/非 gw Linux）或 passthrough 模式永不拉起；
+//   - 只在 Linux 网关运行。智能网关有独立版本化方案，普通模式沿用原客户端接管条件。
 //   - 配置/规则变更但监听地址未变时发送 SIGHUP 零中断热重载；监听地址变更时重启；
 //   - 子进程异常退出时按退避间隔（1s → 2s → 5s）自动拉起。
 
@@ -16,18 +15,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/mynet-club/mynet_agent/shared"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 type gatewayDNSDesired struct {
+	version    uint64
 	want       bool
 	listenAddr string
 	reason     string
@@ -45,8 +45,14 @@ type execGatewayDNSProcess struct {
 }
 
 func startExecGatewayDNSProcess(listenAddr string) (gatewayDNSProcess, error) {
+	return startVersionedGatewayDNS(listenAddr, 0)
+}
+func startVersionedGatewayDNS(listenAddr string, version uint64) (gatewayDNSProcess, error) {
 	argv := []string{"dns", "gateway", "serve", "--listen", listenAddr}
 	cmd := exec.Command(mynetBin(), argv...)
+	if version != 0 {
+		cmd.Env = append(os.Environ(), "MYNET_SMART_DNS_GENERATION="+strconv.FormatUint(version, 10))
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -88,6 +94,8 @@ func (p *execGatewayDNSProcess) Done() <-chan struct{} {
 }
 
 type gatewayDNSManager struct {
+	smart     *gatewayDNSManager
+	version   uint64
 	ctx       context.Context
 	triggerCh chan struct{}
 
@@ -98,19 +106,21 @@ type gatewayDNSManager struct {
 	backoff    time.Duration
 
 	// 依赖注入点（单测覆盖用）
-	isGateway       func() bool
-	loadIntent      func(string) (*domain.ProxyIntentState, error)
-	loadDesired     func() gatewayDNSDesired
-	startProc       func(listenAddr string) (gatewayDNSProcess, error)
-	reconcilePeriod time.Duration
+	isGateway          func() bool
+	loadIntent         func(string) (*domain.ProxyIntentState, error)
+	loadDesired        func() gatewayDNSDesired
+	startProc          func(listenAddr string) (gatewayDNSProcess, error)
+	startVersionedProc func(listenAddr string, version uint64) (gatewayDNSProcess, error)
+	reconcilePeriod    time.Duration
 }
 
 func newGatewayDNSManager(ctx context.Context) *gatewayDNSManager {
 	m := &gatewayDNSManager{
-		ctx:             ctx,
-		triggerCh:       make(chan struct{}, 1),
-		startProc:       startExecGatewayDNSProcess,
-		reconcilePeriod: 15 * time.Second,
+		ctx:                ctx,
+		triggerCh:          make(chan struct{}, 1),
+		startProc:          startExecGatewayDNSProcess,
+		startVersionedProc: startVersionedGatewayDNS,
+		reconcilePeriod:    15 * time.Second,
 	}
 	m.isGateway = defaultIsGatewayMode
 	m.loadDesired = m.defaultLoadDesired
@@ -135,8 +145,8 @@ func defaultIsGatewayMode() bool {
 
 func loadLocalGatewayDNSConfig(policy *domain.ProxyPolicy) domain.GatewayDNSConfig {
 	var cfg domain.GatewayDNSConfig
-	if varDir := shared.VarDir(); strings.TrimSpace(varDir) != "" {
-		path := filepath.Join(varDir, "proxy", "gateway_dns.json")
+	if dir := utils.LocalConfDir(); strings.TrimSpace(dir) != "" {
+		path := filepath.Join(dir, "gateway_dns.json")
 		if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
 			var parsed domain.GatewayDNSConfig
 			if jerr := json.Unmarshal(raw, &parsed); jerr == nil {
@@ -155,6 +165,27 @@ func loadLocalGatewayDNSConfig(policy *domain.ProxyPolicy) domain.GatewayDNSConf
 	cfg.ListenAddr = cfg.EffectiveListenAddr()
 	cfg.UpstreamMode = cfg.EffectiveUpstreamMode()
 	return cfg
+}
+
+func (m *gatewayDNSManager) smartDesired() gatewayDNSDesired {
+	raw, readErr := os.ReadFile(filepath.Join(utils.LocalConfDir(), "smart_dns.json"))
+	if readErr == nil {
+		var plan struct {
+			Generation uint64 `json:"generation"`
+			Listen     string `json:"listen"`
+		}
+		if len(raw) > 2<<20 || json.Unmarshal(raw, &plan) != nil || plan.Generation == 0 || plan.Listen == "" {
+			return gatewayDNSDesired{reason: "smart_dns_invalid"}
+		}
+		if m.isGateway == nil || !m.isGateway() {
+			return gatewayDNSDesired{reason: "not_gateway"}
+		}
+		return gatewayDNSDesired{want: true, listenAddr: plan.Listen, reason: "smart_dns", version: plan.Generation}
+	}
+	if !os.IsNotExist(readErr) {
+		return gatewayDNSDesired{reason: "smart_dns_unreadable"}
+	}
+	return gatewayDNSDesired{reason: "smart_dns_absent"}
 }
 
 func (m *gatewayDNSManager) defaultLoadDesired() gatewayDNSDesired {
@@ -189,6 +220,12 @@ func (m *gatewayDNSManager) TriggerReconcile() {
 	case m.triggerCh <- struct{}{}:
 	default:
 	}
+	m.mu.Lock()
+	child := m.smart
+	m.mu.Unlock()
+	if child != nil {
+		child.TriggerReconcile()
+	}
 }
 
 // Reconcile 按当前期望状态同步子进程（启动 / SIGHUP 热重载 / 换端口重启 / 停止）。
@@ -204,11 +241,13 @@ func (m *gatewayDNSManager) Reconcile() {
 		case <-m.proc.Done():
 			m.proc = nil
 			m.listenAddr = ""
+			m.version = 0
 		default:
 		}
 	}
 	curProc := m.proc
 	curListen := m.listenAddr
+	curVersion := m.version
 	m.mu.Unlock()
 
 	desired := m.loadDesired()
@@ -220,6 +259,7 @@ func (m *gatewayDNSManager) Reconcile() {
 			if m.proc == curProc {
 				m.proc = nil
 				m.listenAddr = ""
+				m.version = 0
 				m.backoff = 0
 			}
 			m.mu.Unlock()
@@ -228,26 +268,37 @@ func (m *gatewayDNSManager) Reconcile() {
 		return
 	}
 
-	if curProc != nil && curListen == desired.listenAddr {
+	if curProc != nil && curListen == desired.listenAddr && curVersion == desired.version {
 		if err := curProc.Reload(); err != nil {
 			logger.Warn("网关 DNS 转发器热重载信号失败", "listen", curListen, "err", err)
 		}
 		return
 	}
 
-	// 监听地址发生变化：先摘除当前句柄再停旧实例，避免 watchProcess 误判为意外退出
+	// 监听地址或代次发生变化：先摘除当前句柄再停旧实例，避免 watchProcess 误判为意外退出
 	if curProc != nil {
-		logger.Info("网关 DNS 转发器监听地址变更，准备重启", "old_listen", curListen, "new_listen", desired.listenAddr)
+		logger.Info("网关 DNS 转发器配置变更，准备重启", "old_listen", curListen, "new_listen", desired.listenAddr, "old_version", curVersion, "new_version", desired.version)
 		m.mu.Lock()
 		if m.proc == curProc {
 			m.proc = nil
 			m.listenAddr = ""
+			m.version = 0
 		}
 		m.mu.Unlock()
 		_ = curProc.Stop()
 	}
 
-	proc, err := m.startProc(desired.listenAddr)
+	var proc gatewayDNSProcess
+	var err error
+	if desired.version != 0 {
+		starter := m.startVersionedProc
+		if starter == nil {
+			starter = startVersionedGatewayDNS
+		}
+		proc, err = starter(desired.listenAddr, desired.version)
+	} else {
+		proc, err = m.startProc(desired.listenAddr)
+	}
 	if err != nil {
 		logger.Warn("启动网关 DNS 转发器失败", "listen", desired.listenAddr, "err", err)
 		m.scheduleBackoffRetry()
@@ -262,6 +313,7 @@ func (m *gatewayDNSManager) Reconcile() {
 	}
 	m.proc = proc
 	m.listenAddr = desired.listenAddr
+	m.version = desired.version
 	m.backoff = 0
 	m.mu.Unlock()
 
@@ -283,6 +335,7 @@ func (m *gatewayDNSManager) watchProcess(proc gatewayDNSProcess, listenAddr stri
 	if wasCurrent {
 		m.proc = nil
 		m.listenAddr = ""
+		m.version = 0
 	}
 	m.mu.Unlock()
 	if wasCurrent && !stopped {
@@ -321,9 +374,40 @@ func (m *gatewayDNSManager) scheduleBackoffRetry() {
 
 // Run 后台循环：启动即协调，随后响应即时触发或周期巡检。
 func (m *gatewayDNSManager) Run(ctx context.Context) {
+	// The legacy listener may still be dnsmasq's only upstream. Never take
+	// it down to start, replace or roll back a per-source projection.
+	if runtime.GOOS == "linux" && m.loadIntent != nil {
+		child := newGatewayDNSManager(ctx)
+		child.isGateway = m.isGateway
+		child.loadDesired = child.smartDesired
+		child.startVersionedProc = m.startVersionedProc
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			return
+		}
+		m.smart = child
+		m.mu.Unlock()
+		go child.supervise(ctx, true)
+	}
+	m.supervise(ctx, false)
+}
+
+func (m *gatewayDNSManager) supervise(ctx context.Context, watch bool) {
+
 	period := m.reconcilePeriod
 	if period <= 0 {
 		period = 15 * time.Second
+	}
+	var smartPath string
+	var snapshot os.FileInfo
+	var changed <-chan time.Time
+	if watch {
+		smartPath = filepath.Join(utils.LocalConfDir(), "smart_dns.json")
+		snapshot, _ = os.Stat(smartPath)
+		changes := time.NewTicker(time.Second)
+		defer changes.Stop()
+		changed = changes.C
 	}
 	m.Reconcile()
 	tick := time.NewTicker(period)
@@ -333,6 +417,12 @@ func (m *gatewayDNSManager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			m.Stop()
 			return
+		case <-changed:
+			current, _ := os.Stat(smartPath)
+			if (snapshot == nil) != (current == nil) || (snapshot != nil && current != nil && (!os.SameFile(snapshot, current) || !snapshot.ModTime().Equal(current.ModTime()) || snapshot.Size() != current.Size())) {
+				snapshot = current
+				m.Reconcile()
+			}
 		case <-m.triggerCh:
 			m.Reconcile()
 		case <-tick.C:
@@ -345,10 +435,15 @@ func (m *gatewayDNSManager) Run(ctx context.Context) {
 func (m *gatewayDNSManager) Stop() {
 	m.mu.Lock()
 	m.stopped = true
+	child := m.smart
 	proc := m.proc
 	m.proc = nil
 	m.listenAddr = ""
+	m.version = 0
 	m.mu.Unlock()
+	if child != nil {
+		child.Stop()
+	}
 	if proc != nil {
 		_ = proc.Stop()
 	}

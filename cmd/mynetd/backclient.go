@@ -402,15 +402,28 @@ func (c *backClient) reportShareStatus(ctx context.Context, running, allowFriend
 }
 
 // Automatic recovery requires a positive answer, including after a key rotation.
-func (c *backClient) bindingMatches(ctx context.Context, machineID string) bool {
+func (c *backClient) checkBinding(ctx context.Context, machineID string) (confirmed, conflict bool) {
 	if machineID == "" {
-		return false
+		return false, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	body, _ := json.Marshal(map[string]any{"check_binding": true, "machine_id": machineID})
 	code, raw, err := c.do(ctx, http.MethodPatch, "/api/v1/node/deviceinfo", body)
-	return err == nil && bindingConfirmed(code, raw)
+	return err == nil && bindingConfirmed(code, raw), code == http.StatusConflict
+}
+
+// While blocked, watch only local state. Never poll the API for a known conflict.
+func waitForBindingChange(ctx context.Context, current func() bool, interval time.Duration) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for current() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 func bindingConfirmed(code int, raw []byte) bool {

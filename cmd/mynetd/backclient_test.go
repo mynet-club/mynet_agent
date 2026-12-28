@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
 )
@@ -416,4 +417,46 @@ func TestSignerTransition(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartupBindingConflictAndRecovery(t *testing.T) {
+	id, err := loadNodeIdentity(writeConf(t, validConf()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PATCH" || r.URL.Query().Get("path") != "/api/v1/node/deviceinfo" {
+			t.Error("wrong startup check")
+		}
+		switch requests.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			w.WriteHeader(http.StatusConflict)
+			io.WriteString(w, `{"binding_matches":false}`)
+		default:
+			io.WriteString(w, `{"binding_matches":true}`)
+		}
+	}))
+	defer srv.Close()
+	c := &backClient{relayBase: srv.URL + "/v1/relay", id: id, hc: srv.Client()}
+	ctx := context.Background()
+	if ok, conflict := c.checkBinding(ctx, "machine"); ok || conflict {
+		t.Fatal("transient failure must remain retryable")
+	}
+	if ok, conflict := c.checkBinding(ctx, "machine"); ok || !conflict {
+		t.Fatal("409 must pause startup")
+	}
+	checks := 0
+	waitForBindingChange(ctx, func() bool { checks++; return checks < 4 }, time.Millisecond)
+	if requests.Load() != 2 || checks != 4 {
+		t.Fatal("expected only local checks during pause")
+	}
+	if ok, conflict := c.checkBinding(ctx, "machine"); !ok || conflict {
+		t.Fatal("rebind failed")
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	waitForBindingChange(stopped, func() bool { return true }, time.Hour)
 }

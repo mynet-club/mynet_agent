@@ -21,7 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"runtime"
 	"strings"
 
 	"github.com/mynet-club/mynet_agent/mynet/driver"
@@ -203,24 +203,7 @@ func RenderGnbProxyConf(c *domain.PluginProxyConfig) string {
 			}
 			fmt.Fprintf(&b, "target %s\n", t)
 		}
-		var gx []domain.ProxyExit
-		for _, e := range g.Exits {
-			if e.Enabled && e.NodeID != "" {
-				gx = append(gx, e)
-			}
-		}
-		sort.SliceStable(gx, func(i, j int) bool {
-			if gx[i].Order != gx[j].Order {
-				if gx[i].Order == 0 {
-					return false
-				}
-				if gx[j].Order == 0 {
-					return true
-				}
-				return gx[i].Order < gx[j].Order
-			}
-			return gx[i].Weight > gx[j].Weight
-		})
+		gx := domain.RuntimeExits(g.Exits, false)
 		if len(gx) > 0 {
 			writeProxyExits(&b, gx)
 		}
@@ -301,6 +284,9 @@ func loadPluginProxyConfig() *domain.PluginProxyConfig {
 		return nil
 	}
 
+	if pcRuntimeForOS(runtime.GOOS) {
+		pp.Exits = domain.RuntimeExits(pp.EffectiveExits(), true)
+	}
 	return pp
 }
 

@@ -136,6 +136,11 @@ func applyCommand(args []string, restarting bool) int {
 				return 1
 			}
 			plan, err = planFromBundle(env)
+			if err == nil && !dry {
+				if err = retireFriendRoutes(snap, env); err == nil {
+					plan.friendEnvelope = env
+				}
+			}
 		}
 		if err != nil {
 			// 计划不成立 = 一条都不装。半装（跳过对不上的路由）会把 FIB
@@ -300,12 +305,19 @@ func cmdService(args []string) int {
 		// 侧车编排（proxy ∥ dns-plan → dns-hook）：只同步**已启用**的，
 		// 失败不回滚隧道。托盘/WebUI 的启停都汇到这里，故挂在此处。
 		SyncSidecarsOnTunnelUp()
+		if err := syncSmartGatewayOnTunnelUp(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠ smart-gateway: %v\n", err)
+		}
 		return 0
 	case "stop":
 		_ = tunnelstate.MarkWant(false, name)
 		// 栈式逆序收侧车：dns-hook → dns-restore（不再单独跑 RestoreSystemDNS，
 		// 已并入 restoreDNSSidecar，避免双跑）。
 		SyncSidecarsOnTunnelDown()
+		// 在停隧道前退役智能网关（清空 gateway.pins 等 GNB 确认、删除 nft 规则、smart_dns.json 与 lo alias）。
+		if err := retireSmartGateway(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠ smart-gateway retire: %v\n", err)
+		}
 		if err := d.Stop(); err != nil {
 			fmt.Fprintf(os.Stderr, "stop %s: %v\n", name, err)
 			return 1
@@ -348,6 +360,9 @@ func cmdService(args []string) int {
 			return code
 		}
 		SyncSidecarsOnTunnelUp()
+		if err := syncSmartGatewayOnTunnelUp(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠ smart-gateway: %v\n", err)
+		}
 		return 0
 	case "status":
 		st, err := d.Status()

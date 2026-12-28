@@ -176,6 +176,21 @@ func TestAccelerationDeviceSelectRejectsUnauthorizedUnselectableAndBlocked(t *te
 		t.Fatalf("不可选设备应 403 且不改配置: code=%d exits=%+v ops=%d body=%s", rr.Code, st2.Local.Policy.Exits, *ops2, rr.Body.String())
 	}
 
+	s4, st4, ops4 := mkServer(`{"success":true,"data":{"capability":{"effective_enabled":true},"devices":[{"node_id":"303","selectable":true,"bound":false,"unavailable_reason":"设备尚未绑定"}]}}`)
+	rr = httptest.NewRecorder()
+	s4.mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/acceleration/device", bytes.NewBufferString(`{"node_id":"303"}`)))
+	if rr.Code != http.StatusForbidden || st4.Local.Policy.Exits[0].NodeID != "101" || *ops4 != 0 {
+		t.Fatalf("未绑定设备应 403 且不改配置: code=%d exits=%+v ops=%d body=%s", rr.Code, st4.Local.Policy.Exits, *ops4, rr.Body.String())
+	}
+
+	// Cloud changes after the picker opens must also block a managed multi-exit write.
+	managed, before, ops := mkServer(`{"success":true,"data":{"capability":{"effective_enabled":true},"devices":[{"node_id":"202","selectable":true}]}}`)
+	rr = httptest.NewRecorder()
+	managed.mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/plugin/proxy", bytes.NewBufferString(`{"acceleration_consumer_node_id":"100","policy":{"enabled":true,"role":"client","exits":[{"node_id":"202","enabled":true},{"node_id":"303","enabled":true}]}}`)))
+	if rr.Code != http.StatusForbidden || before.Local.Policy.Exits[0].NodeID != "101" || *ops != 0 {
+		t.Fatalf("managed write after revoke: %d %s", rr.Code, rr.Body.String())
+	}
+
 	// 3) capability.effective_enabled=false -> 403，禁止写入
 	s3, st3, ops3 := mkServer(`{"success":true,"data":{"capability":{"effective_enabled":false,"blocked_reason":"网络区已关闭 AI 加速"},"devices":[{"node_id":"202","selectable":true}]}}`)
 	rr = httptest.NewRecorder()

@@ -73,7 +73,13 @@ func SetProxyEnabled(on bool) error {
 		if base, _, err2 := activePluginBase(); err2 == nil {
 			if pc2, err3 := loadPluginAt(base, domain.PluginNameProxy); err3 == nil {
 				if c2, err4 := domain.DecodePluginProxy(pc2); err4 == nil {
+					// Preserve inactive metadata without enabling entries past the legacy cap.
+					selected := map[string]bool{}
 					for _, e := range c2.EffectiveExits() {
+						selected[e.NodeID] = true
+					}
+					for _, e := range c2.Exits {
+						e.Enabled = e.Enabled && selected[e.NodeID]
 						p.Exits = append(p.Exits, e)
 					}
 				}

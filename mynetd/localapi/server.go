@@ -47,6 +47,7 @@ type Server struct {
 	notifications         notificationCache
 	xfer                  xferService
 	runtimeReads          runtimeReads
+	events                runtimeEvents
 	desktopLogins         sync.Map // 一次性 state -> *desktopLogin；不落盘
 	network               networkService
 	UpgradeCheckAgent     func() (UpgradeStatusResponse, error)
@@ -86,7 +87,7 @@ type Server struct {
 	ProxyPluginExits func() (exits []domain.ProxyExit, maxExits int, err error)
 	// OnGatewayDNSChanged 网关 DNS 配置或代理开关变更后的通知回调，用于触发 mynetd 立即对账 mynet:1953 常驻进程。
 	OnGatewayDNSChanged func()
-	// ExitProbe 内存态加速节点探测（mynetd 侧 15s 循环）。nil 时 status 回退解析 stdout。
+	// ExitProbe 内存态加速节点探测（若已注入）。nil 时 status 回退解析 stdout。
 	ExitProbe func() map[string]any
 	// DaemonQuit 退出本机服务（停隧道 + 让 mynetd 自身退出/注销）。
 	// 由组合根注入；托盘「退出应用」调用。nil 时端点回 503。
@@ -183,6 +184,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/gui/", s.handleGUI) // mynet_gui 控制台（API 走 relay）
 	// 向导端点是 **API 不是 UI**，不随 embed 构建标签开合：
 	// 没有内嵌 webui 的构建（D-11 的 OpenWrt 形态）照样要能被 LuCI/脚本调用。
+	s.mux.HandleFunc("/api/v1/runtime/events", getOnly(s.streamRuntime))
 	s.mux.HandleFunc("/api/v1/runtime/revision", getOnly(s.runtimeRevision))
 	s.registerWizardRoutes()
 	s.registerXfer()
@@ -322,6 +324,7 @@ func (s *Server) Drain(ctx context.Context) error {
 	// Shutdown sets inShutdown before closing the listener. net/http then
 	// discards even a complete first request if readRequest returns after
 	// that point. Close only our listener copy; the successor owns a dup.
+	s.events.close()
 	defer s.network.close()
 	_ = s.ln.Close()
 	s.srv.SetKeepAlivesEnabled(false)
@@ -342,6 +345,7 @@ func (s *Server) Addr() string {
 }
 
 func (s *Server) Close() error {
+	s.events.close()
 	s.xfer.close()
 	s.network.close()
 	if s.srv != nil {
@@ -388,6 +392,8 @@ type statusWriter struct {
 	http.ResponseWriter
 	status int
 }
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *statusWriter) WriteHeader(code int) {
 	w.status = code

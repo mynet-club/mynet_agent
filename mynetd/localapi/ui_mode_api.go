@@ -101,6 +101,7 @@ func saveUIModeState(mode, source string) (UIModeState, error) {
 func (s *Server) handleUIMode(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,
 			"data":    loadUIModeState(),
@@ -133,6 +134,7 @@ func (s *Server) handleUIMode(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		s.events.signalMode()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success": true,
 			"data":    st,

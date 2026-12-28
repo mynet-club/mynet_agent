@@ -11,10 +11,12 @@ package mynet
 // 没有这个子命令时整条链 exit 2（macOS 实测）。
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -25,10 +27,31 @@ import (
 
 func cmdProxy(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "用法: mynet proxy apply [--dry-run] | dns-split <domestic-csv> <foreign> | resolv <server> | status | migrate [--dry-run] | dns-hook start|stop|status")
+		fmt.Fprintln(os.Stderr, "用法: mynet proxy apply [--dry-run] | disable | dns-split <domestic-csv> <foreign> | resolv <server> | status | migrate [--dry-run] | dns-hook start|stop|status")
 		return 2
 	}
 	switch args[0] {
+	case "gateway":
+		return cmdSmartGateway(args[1:])
+	case "disable":
+		return proxyDisable()
+	case "sync-exits":
+		env, err := loadBundleEnvelope()
+		if err == nil {
+			err = syncGnbProxyConfAndReload(env)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	case "exits":
+		pc := pcRuntimeForOS(runtime.GOOS)
+		summary := ProbeMultiExits(currentProbeExits(), time.Now())
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"pc": pc, "summary": summary}); err != nil {
+			return 1
+		}
+		return 0
 	case "check-global":
 		if _, err := livePCGlobalPrefixes(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -122,14 +145,38 @@ func proxyApplyMode(dry, sources bool) int {
 	plan.Interfaces = nil
 	plan.ProxyOnly = true
 	pc := isPCDNSPlatform()
+	gwProxyActive := !pc && plan.Proxy != nil && plan.Proxy.Policy.Enabled && plan.Proxy.Policy.IsClientLike() && !plan.Proxy.Policy.FullTunnel && plan.Proxy.Policy.DoHMode != "tunnel"
+	if !dry && !pc && !gwProxyActive {
+		if err := retireSmartGateway(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠ smart-gateway retire: %v\n", err)
+		}
+	}
 	rc := orderedProxyApply(pc, dry, func() error { return syncGnbProxyConfAndReload(env) }, func() int { return executeApply(snap, &plan, dry) })
 	if rc == 0 && !dry {
 		syncFirewallAfterTunnelUp()
 		if isPCDNSPlatform() {
 			return applyPCAcceleration()
 		}
+		if gwProxyActive {
+			if err := syncSmartGatewayOnTunnelUp(); err != nil {
+				fmt.Fprintf(os.Stderr, "⚠ smart-gateway: %v\n", err)
+			}
+		}
 	}
 	return rc
+}
+
+func proxyDisable() int {
+	if err := SetProxyEnabled(false); err != nil {
+		fmt.Fprintf(os.Stderr, "proxy disable: %v\n", err)
+		return 1
+	}
+	if !isPCDNSPlatform() {
+		if err := retireSmartGateway(); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠ smart-gateway retire: %v\n", err)
+		}
+	}
+	return proxyApply(false)
 }
 
 func orderedProxyApply(pc, dry bool, reload func() error, apply func() int) int {
@@ -166,7 +213,12 @@ func proxyTunnelReady(local, peers []string) bool {
 	for _, addr := range addrs {
 		for _, want := range local {
 			if strings.Split(addr.String(), "/")[0] == strings.Split(want, "/")[0] {
-				return len(peers) == 0 || routeLookupDev(peers[0]) == dev
+				for _, peer := range peers {
+					if routeLookupDev(peer) == dev {
+						return true
+					}
+				}
+				return len(peers) == 0
 			}
 		}
 	}
@@ -313,19 +365,7 @@ func applyPCAcceleration() int {
 			return 1
 		}
 	}
-	if err := accelerationStartGate(); err != nil {
-		fmt.Println("加速：", err.Error())
-		return 0
-	}
-	if err := ApplyFromActive(false); err != nil {
-		fmt.Fprintln(os.Stderr, "加速策略准备失败:", err)
-		return 1
-	}
-	if err := dnsHookStartGate(); err != nil {
-		fmt.Println("加速：", err.Error())
-		return 0
-	}
-	return dnsHookStart(DNSHookListenDefault)
+	return startPCAcceleration(DNSHookListenDefault, ApplyFromActive, dnsHookStart)
 }
 
 // proxyMigrate 折叠旧 Lua 权威 conf 到统一意图（CLI 入口）。

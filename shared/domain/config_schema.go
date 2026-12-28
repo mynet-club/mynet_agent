@@ -307,7 +307,7 @@ type ProxyExit struct {
 	Via string `json:"via,omitempty"`
 	// Weight 1–100，越大越优先；默认 10。
 	Weight int `json:"weight,omitempty"`
-	// Order 1-based 展示/尝试顺序；0 表示跟在后面。
+	// Order 从 0 开始，数值越小越优先，同层按权重分流。
 	Order int `json:"order,omitempty"`
 	// Enabled 单独开关，便于保留配置但临时下线某出口。
 	Enabled bool `json:"enabled"`
@@ -323,18 +323,32 @@ func (c *PluginProxyConfig) EffectiveExits() []ProxyExit {
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Order != out[j].Order {
-			if out[i].Order == 0 {
-				return false
-			}
-			if out[j].Order == 0 {
-				return true
-			}
 			return out[i].Order < out[j].Order
 		}
-		return out[i].Weight > out[j].Weight
+		weight := func(w int) int {
+			if w == 0 {
+				return 10
+			}
+			return w
+		}
+		return weight(out[i].Weight) > weight(out[j].Weight)
 	})
 	if c.MaxExits > 0 && len(out) > c.MaxExits {
 		out = out[:c.MaxExits]
+	}
+	return out
+}
+
+// RuntimeExits builds an independent projection. PC never rewrites the saved gateway tiers.
+func RuntimeExits(exits []ProxyExit, pc bool) []ProxyExit {
+	out := (&PluginProxyConfig{Exits: exits}).EffectiveExits()
+	if pc {
+		if len(out) > 3 {
+			out = out[:3]
+		}
+		for i := range out {
+			out[i].Order = i + 1
+		}
 	}
 	return out
 }
