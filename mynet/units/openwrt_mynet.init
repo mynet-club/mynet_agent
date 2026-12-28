@@ -287,6 +287,18 @@ start_gnb_instance() {
 		log "ERROR: 节点配置目录 $confdir 缺 node.conf —— 请先同步配置或执行: mynet service start gnb"
 		return 1
 	fi
+	# Older MyNet templates hard-coded /usr/bin/gnb_es. Update only the
+	# generated assignment, preserving custom hooks and node-specific paths.
+	local hook="$confdir/scripts/if_up_linux.sh"
+	if [ -f "$hook" ] && [ ! -L "$hook" ] && [ ! -L "$confdir/scripts" ] &&
+	   grep -Fxq '# rendered by mynet — start the GNB environment service (LAN discovery)' "$hook" &&
+	   grep -Fxq 'ES="/usr/bin/gnb_es"' "$hook" &&
+	   grep -Fxq 'CTL="'"$confdir"'/gnb.map"' "$hook" &&
+	   grep -Fxq '"$ES" -s -L -b "$CTL" >/dev/null 2>&1 &' "$hook"; then
+		sed -i 's|^ES="/usr/bin/gnb_es"$|ES="${GNB_BIN_DIR:-/usr/bin}/gnb_es"|' "$hook" || return 1
+		[ -x "$hook" ] || return 1
+		log "migrated generated ES hook to the selected GNB suite"
+	fi
 	# 收敛：注册 procd 实例前，先停掉本节点上 procd 未托管的遗留 gnb
 	# （同时识别新唯一配置目录与旧 /var/run/mynet 投影目录，保证平滑升级不留孤儿）。
 	converge_stale_gnb "$confdir" "$legacydir"
