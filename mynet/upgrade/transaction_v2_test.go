@@ -160,29 +160,29 @@ func TestTransactionGNBLegacyGuard(t *testing.T) {
 		}
 		return f
 	}
-	update := pack("1.6.9.2", "candidate-linux-amd64")
-	for _, id := range []string{"local-1-linux-amd64-4836db2b457f42e2", "upstream-linux-amd64"} {
-		e := ExecutorV2{Root: t.TempDir(), State: t.TempDir(), Keys: []string{pub}, Target: target, Runtime: &testRuntimeV2{}}
-		old, err := e.Apply([]string{pack("1.6.10", id)}, nil, nil, "base")
-		if err != nil {
-			t.Fatal(err)
-		}
-		tx, err := e.Apply([]string{update}, nil, nil, "update")
-		if id == "upstream-linux-amd64" {
-			if err == nil || err.Error() != "gnb: downgrade or version conflict" {
-				t.Fatalf("unexpected downgrade result %v", err)
-			}
-		} else {
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = e.Rollback(tx.Next, "restore"); err != nil {
-				t.Fatal(err)
-			}
+	e := ExecutorV2{Root: t.TempDir(), State: t.TempDir(), Keys: []string{pub}, Target: target, Runtime: &testRuntimeV2{}}
+	old, err := e.Apply([]string{pack("1.6.9.2", "baseline")}, nil, nil, "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.Apply([]string{pack("1.7.0-beta", "candidate")}, nil, nil, "update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"1.6.9.2", "1.7.0-beta"} {
+		if _, err = e.Apply([]string{pack(v, "other-"+v)}, nil, nil, "reject-"+v); err == nil || err.Error() != "gnb: downgrade or version conflict" {
+			t.Fatalf("unexpected result for %s: %v", v, err)
 		}
 		g, err := LoadGenerationV2(e.Root)
-		if err != nil || g.ID != old.Next || g.Packages["gnb"].BuildID != id {
-			t.Fatal(id, g, err)
+		if err != nil || g.ID != tx.Next || g.Packages["gnb"].BuildID != "candidate" {
+			t.Fatal(v, g, err)
 		}
+	}
+	if _, err = e.Rollback(tx.Next, "restore"); err != nil {
+		t.Fatal(err)
+	}
+	g, err := LoadGenerationV2(e.Root)
+	if err != nil || g.ID != old.Next || g.Packages["gnb"].BuildID != "baseline" {
+		t.Fatal(g, err)
 	}
 }

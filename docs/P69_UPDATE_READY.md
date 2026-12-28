@@ -6,7 +6,7 @@
 |---|---|
 | macOS、Linux 各 amd64/arm64，Windows amd64 | Agent、GUI、Desktop、Tray 统一 0.5.0-rc.18。Tauri 三处版本在独立分支 p6.9-version-prep；GUI 包版本 2.2.0 不作为渠道版本。宿主按原生整包策略升级 |
 | Updater | 1.1.5，保持清单最低 1.0.0。提前独立升级并确认重启。未升级的旧规划器不能假定已有新规则 |
-| GNB / UTC | 维持 1.6.9.2 / 1.3.0-rc.17 兼容基线。核验已有签名包及来源，缺件先阻断相应组合。矩阵产生的同版本输出仅供隔离核验，禁止覆盖或重复上架。GNB 历史误标白名单不扩展 |
+| GNB / UTC | 维持 1.6.9.2 / 1.3.0-rc.17 兼容基线。核验已有签名包及来源，缺件先阻断相应组合。矩阵产生的同版本输出仅供隔离核验，禁止覆盖或重复上架。 |
 | OpenWrt | 受管 Agent、Updater 同上，LuCI 2.2.2。原生 Agent 0.5.0、LuCI/meta 2.2.2、GNB 1.6.9.2，release 取 261224141 和已用最高值加一的较大者。23.05、24.10 用 ipk，25.12 用 apk，各 x86_64/aarch64_generic |
 | Android | arm64-v8a，1.6.10-rc.18，显式 versionCode ≥10612 且超过最高记录；核对 16 KB 对齐、包名和原签名 |
 | iOS | 0.1.0 (4)，App 和 PacketTunnel 同步，保留 App Group、扩展权限与原签名。若 4 已用，先更新两处并重锁 |

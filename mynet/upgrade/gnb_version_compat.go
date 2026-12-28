@@ -1,40 +1,6 @@
 package upgrade
 
-import (
-	"fmt"
-	"strings"
-)
-
-// LegacyMisnamedGNB1610BuildIDs enumerates the exact 11 Beta builds published
-// under the misnamed version "1.6.10" (actually upstream 1.6.9 + MyNet patch).
-// Only these exact build IDs are treated as pre-1.6.9.1 during upgrade
-// comparison so that a genuine future upstream 1.6.10 is never downgraded.
-var LegacyMisnamedGNB1610BuildIDs = map[string]struct{}{
-	"local-1-darwin-amd64-f81061ff87a9fbbb":  {},
-	"local-1-darwin-arm64-b0a3b809e1abd355":  {},
-	"local-1-linux-amd64-4836db2b457f42e2":   {},
-	"local-1-linux-arm64-a3e160e204b6e653":   {},
-	"local-1-openwrt-amd64-845acf3e7ec9027f": {},
-	"local-1-openwrt-amd64-80099ef5065edf3e": {},
-	"local-1-openwrt-amd64-b9b8227e7be24bbc": {},
-	"local-1-openwrt-arm64-f71d918646974c5e": {},
-	"local-1-openwrt-arm64-00bd9adbfe1f7c07": {},
-	"local-1-openwrt-arm64-93a9d1ba4d86c77d": {},
-	"local-1-windows-amd64-f86508115614d1b4": {},
-}
-
-// IsLegacyMisnamedGNB1610 reports whether (pkg, version, buildID) matches one
-// of the exact misnamed Beta GNB 1.6.10 builds.
-func IsLegacyMisnamedGNB1610(pkg, version, buildID string) bool {
-	if pkg != "gnb" {
-		return false
-	}
-	if strings.TrimPrefix(strings.TrimSpace(version), "v") != "1.6.10" {
-		return false
-	}
-	_, ok := LegacyMisnamedGNB1610BuildIDs[strings.TrimSpace(buildID)]
-	return ok
-}
+import "fmt"
 
 // ParsePackageVersionV2 validates a package version according to product rules:
 //   - "gnb" follows <upstreamMajor>.<upstreamMinor>.<upstreamPatch>.<mynetRev>
@@ -54,19 +20,26 @@ func ParsePackageVersionV2(pkg, raw string) (SemVerV2, error) {
 	return ParseVersionV2(raw, false)
 }
 
-// ComparePackageVersionsV2 compares two versions for pkg, treating only the
-// explicitly allowlisted misnamed Beta GNB 1.6.10 builds as 1.6.9.0 during
-// upgrade comparison. Any other 1.6.10 build retains its normal ordering.
-func ComparePackageVersionsV2(pkg, aVer, aBuildID, bVer, bBuildID string) (int, error) {
-	if IsLegacyMisnamedGNB1610(pkg, aVer, aBuildID) && IsLegacyMisnamedGNB1610(pkg, bVer, bBuildID) {
-		return 0, nil
+// Old signed indexes can still advertise withdrawn archives. Exclude the
+// exact bytes from new offers and imports, without reinterpreting installed
+// versions or preventing a device from migrating to a newer signed package.
+func retiredGNBArchive(pkg, digest string) bool {
+	if pkg != "gnb" {
+		return false
 	}
-	normA, normB := aVer, bVer
-	if IsLegacyMisnamedGNB1610(pkg, aVer, aBuildID) {
-		normA = "1.6.9.0"
+	switch digest {
+	case "0145332c48e63ea31807644d61a21be583ef389799dc602352cad9bb0f72ec95",
+		"01a923f0a0a62d35092e07671516f8c26df9853a1b5700175b988377bcf7c286",
+		"218bab25bd5e3d33ade30fb4a528755818aeae6a08653601378eb8a3c52c8f4a",
+		"46e0d2d509d64da593618b1346d4dcf35a919964bb34f2caeed11400599eacb0",
+		"592880623e2ee3c869d9de75be2b07871bc7a21d6947d16a720e418b4407bbf7",
+		"692f211c4b3682c34632ebed1190eb88413f531f913eba2d087aac61b9f4f2f7",
+		"7da4310db17baf956cf2fb68ac8f549640af9f3e34903b0d071dfe6dd1d43da0",
+		"8625f82b12d40f528ed7bf2e0a99e6f06ee5258879992f120b49b4e6d027c6bd",
+		"883662626e2fc679acf8358edeb22852f3e1eddf9e8cfd222fc8057fc0c8f890",
+		"9b9d11b882a33cefa6ad72c196198139596b2452b7e0da46befd375ae1763de6",
+		"aa24b818f57600f864f03a32d4bc9374f48acea9941b767472abed867e4f0adb":
+		return true
 	}
-	if IsLegacyMisnamedGNB1610(pkg, bVer, bBuildID) {
-		normB = "1.6.9.0"
-	}
-	return CompareVersionsV2(normA, normB)
+	return false
 }

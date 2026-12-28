@@ -32,9 +32,8 @@
 2. **Updater 1.1.4 引导**：
    - `UpdaterVersionV2` 保持 `1.1.4`，`cmd/mynet-pack/main.go` 中 `Install.MinUpdaterVersion` 保持 `"1.0.0"`，确保旧 Updater 可直接自升级到 `1.1.4`。
    - `planner_v2.go:276` 保证 `mynet-updater` 独立事务升级，不与组件混合提交。
-3. **GNB 1.6.9.2 与历史 1.6.10 误标迁移**：
+3. **GNB 1.6.9.2**：
    - 正式导出引用锁定 `f5cbfff33a618a14ab3da7ab270768a4a808858f`（较 `90acd7a` 仅变更 `src/gnb_version.h` 和 `version`）。
-   - `LegacyMisnamedGNB1610BuildIDs` 仍严格限定 11 个历史 build_id，未扩大白名单、未放宽防降级或全局比较语义。
 4. **严格排除 `mynet_xfer`**：
    - `mynet_xfer`、`mynet_desktop` 主工作区 xfer Rust/Cargo/权限改动、`mynet_gui` xfer 页面/服务改动、`mynet_api` XferController/路由/配置改动均原样保留，未删除、未回滚、未提交。
    - `mynet_desktop` 通过独立 worktree 从冻结提交 `5842135` 切出分支 `p6.8-version-prep`（`c03aed2`）仅修改三个版本文件。
@@ -61,7 +60,7 @@
 ## 四、升级顺序与回滚方案
 
 1. **阶段 A（只读基线）**：核对线上 API/CTL 兼容新旧端，记录身份目录、服务路径、`current`/`previous` 代与带外管理入口。
-2. **阶段 B（Updater 引导）**：先独立升级旧 `mynet-updater` 至 `1.1.4` 并确认新进程接管（特别是受历史 11 个 GNB 1.6.10 build_id 影响的目标）。
+2. **阶段 B（Updater 引导）**：先独立升级旧 `mynet-updater` 至 `1.1.4` 并确认新进程接管。
 3. **阶段 C（核心组件）**：完整暂存、验签并事务化切换 `gnb 1.6.9.2`、`utc-client 1.3.0-rc.17`、`mynet-agent 0.5.0-rc.17`（LocalAPI `1.4.0`）。
 4. **阶段 D（界面与宿主）**：确认 `localapi 1.4.0` 就绪后，升级受管 `mynet-gui 0.5.0-rc.17`（或原子联合升级 Agent+GUI）、`luci-app-mynet 2.2.1`、`mynet-desktop 0.5.0-rc.17`、`mynet-tray 0.5.0-rc.17`。
 5. **阶段 E（独立原生渠道）**：Android、iOS 使用原签名覆盖安装；OpenWrt 原生包单独按系列/架构/包管理器（opkg/apk）升级，避免与受管组件混用导致版本倒退。

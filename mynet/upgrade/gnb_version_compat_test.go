@@ -17,56 +17,50 @@ func TestGNBFourPartVersionOrdering(t *testing.T) {
 		{"1.7.0.1", "1.7.0.2", -1},
 		{"1.6.9.1", "1.6.9.2", -1},
 		{"1.6.9.9", "1.6.9.10", -1},
-		{"1.6.9.10", "1.6.10.1", -1},
+		{"1.6.9.10", "1.7.0.1", -1},
 		{"1.6.9.1", "1.6.9.1", 0},
-		{"1.6.9.1", "1.6.10", -1},
+		{"1.6.9.1", "1.7.0", -1},
 	}
 	for _, tc := range cases {
-		got, err := ComparePackageVersionsV2("gnb", tc.a, "bid-a", tc.b, "bid-b")
+		got, err := CompareVersionsV2(tc.a, tc.b)
 		if err != nil {
-			t.Fatalf("ComparePackageVersionsV2(%q, %q) error: %v", tc.a, tc.b, err)
+			t.Fatalf("CompareVersionsV2(%q, %q) error: %v", tc.a, tc.b, err)
 		}
 		if got != tc.want {
-			t.Fatalf("ComparePackageVersionsV2(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+			t.Fatalf("CompareVersionsV2(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
 		}
-		rev, err := ComparePackageVersionsV2("gnb", tc.b, "bid-b", tc.a, "bid-a")
+		rev, err := CompareVersionsV2(tc.b, tc.a)
 		if err != nil || rev != -tc.want {
-			t.Fatalf("reverse ComparePackageVersionsV2(%q, %q) = (%d, %v), want (%d, nil)", tc.b, tc.a, rev, err, -tc.want)
+			t.Fatalf("reverse CompareVersionsV2(%q, %q) = (%d, %v), want (%d, nil)", tc.b, tc.a, rev, err, -tc.want)
 		}
 	}
 }
 
-func TestGNBLegacyMisnamed1610Migration(t *testing.T) {
-	legacy := "local-1-linux-amd64-4836db2b457f42e2"
-	other := "future-upstream-1610-build"
-
-	// Legacy misnamed 1.6.10 must upgrade cleanly to 1.6.9.1.
-	got, err := ComparePackageVersionsV2("gnb", "1.6.9.1", "new-1691", "1.6.10", legacy)
-	if err != nil || got != 1 {
-		t.Fatalf("1.6.9.1 vs legacy 1.6.10 = (%d, %v), want (1, nil)", got, err)
+func TestGNBRetiredArchiveSelection(t *testing.T) {
+	target := PackageTargetV2{OS: "linux", Arch: "amd64", Libc: "glibc"}
+	current := PackageManifestV2{Package: "gnb", Version: "1.6.9.2"}
+	candidate := CandidateV2{Version: "1.7.0-beta", BuildID: "candidate", Channel: "beta", Target: target,
+		SHA256: "0145332c48e63ea31807644d61a21be583ef389799dc602352cad9bb0f72ec95", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{"gnb"}}}
+	in := PlanInputV2{Request: PlanRequestV2{Package: "gnb", Channel: "beta"}, Target: target, UpdaterVersion: "1.1.5", IndexAvailable: true,
+		Installed:  map[string]InstalledPackageV2{"gnb": {Version: current.Version, Manifest: &current}},
+		Candidates: map[string][]CandidateV2{"gnb": {candidate}}}
+	bundle := BundleBaselineV2{Recommended: map[string]CandidateV2{"gnb": candidate}}
+	if plan := PlanUpgradeV2(in); len(plan.Changes) != 0 || bundle.usable(in) || retiredGNBArchive("mynet-agent", candidate.SHA256) {
+		t.Fatalf("unexpected archive eligibility: %+v", plan)
 	}
-
-	// Non-allowlisted 1.6.10 must NEVER be downgraded to 1.6.9.1.
-	got, err = ComparePackageVersionsV2("gnb", "1.6.9.1", "new-1691", "1.6.10", other)
-	if err != nil || got != -1 {
-		t.Fatalf("1.6.9.1 vs future 1.6.10 = (%d, %v), want (-1, nil)", got, err)
+	candidate.SHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	in.Candidates["gnb"][0] = candidate
+	bundle.Recommended["gnb"] = candidate
+	if !bundle.usable(in) {
+		t.Fatal("eligible bundle blocked")
 	}
-
-	// Same legacy build checked against itself is equal (no loop).
-	got, err = ComparePackageVersionsV2("gnb", "1.6.10", legacy, "1.6.10", legacy)
-	if err != nil || got != 0 {
-		t.Fatalf("legacy 1.6.10 vs itself = (%d, %v), want (0, nil)", got, err)
-	}
-
-	// Non-GNB package with the same build ID gets no special handling.
-	got, err = ComparePackageVersionsV2("mynet-agent", "1.6.9.1", "new", "1.6.10", legacy)
-	if err != nil || got != -1 {
-		t.Fatalf("non-gnb must not apply legacy mapping, got (%d, %v)", got, err)
+	if plan := PlanUpgradeV2(in); len(plan.Changes) != 1 || plan.Changes[0].To != candidate.Version || plan.Changes[0].Package != "gnb" {
+		t.Fatalf("expected independent upgrade: %+v", plan)
 	}
 }
 
 func TestParsePackageVersionV2RejectsInvalid(t *testing.T) {
-	validGNB := []string{"1.6.9", "1.6.9.1", "1.6.9.10", "1.6.10.1"}
+	validGNB := []string{"1.6.9", "1.6.9.1", "1.6.9.10", "1.7.0.1"}
 	for _, v := range validGNB {
 		if _, err := ParsePackageVersionV2("gnb", v); err != nil {
 			t.Fatalf("expected valid gnb version %q, got %v", v, err)

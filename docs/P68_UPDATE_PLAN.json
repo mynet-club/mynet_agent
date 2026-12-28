@@ -134,7 +134,6 @@
         "features": ["p2_proxy"]
       },
       "min_updater_version": "1.0.0",
-      "legacy_misnamed_1_6_10_allowlist_count": 11,
       "action": "rebuild",
       "upgrade_stage": "C"
     },
@@ -224,7 +223,7 @@
   },
   "upgrade_order": [
     "Stage A: Verify API (270958f) and CTL (8c23899) compatibility, record identity dirs, service paths, previous generations, and backup plans.",
-    "Stage B: Standalone bootstrap upgrade of legacy mynet-updater to 1.1.4 (especially on the 11 allowlisted misnamed GNB 1.6.10 build IDs).",
+    "Stage B: Standalone bootstrap upgrade of legacy mynet-updater to 1.1.4.",
     "Stage C: After Updater 1.1.4 takes over, stage/verify/commit compatible GNB 1.6.9.2, UTC Client 1.3.0-rc.17, and Agent 0.5.0-rc.17 (LocalAPI 1.4.0).",
     "Stage D: After LocalAPI 1.4.0 is active, upgrade managed GUI 0.5.0-rc.17 (or joint atomic Agent+GUI), LuCI 2.2.1, Desktop 0.5.0-rc.17, and Tray 0.5.0-rc.17.",
     "Stage E: Upgrade Android, iOS, and OpenWrt native packages via their respective signed native channels.",
@@ -235,7 +234,7 @@
     "Android highest store/device versionCode cannot be verified offline; confirm >= highest + 1 before signing (must exceed 10610).",
     "iOS highest TestFlight/device build number cannot be verified offline; confirm >= highest + 1 before signing (tentatively 3).",
     "OpenWrt SDKs (23.05, 24.10, 25.12 x x86_64/aarch64_generic) and cross-compilers must be confirmed on build host 192.168.100.20 (local Mac lacks SDKs/cross-compilers).",
-    "Legacy Updater first-time self-upgrade to 1.1.4 still requires live-host verification before rolling out to misnamed GNB 1.6.10 targets.",
+    "Legacy Updater first-time self-upgrade to 1.1.4 still requires live-host verification.",
     "API/CTL live deployment compatibility must be verified read-only before Stage D/E rollout.",
     "Beta signed indices must be re-fetched and re-verified right before actual publication (earliest expiry 2027-01-10T05:48:42Z).",
     "mynet_desktop p6.8-version-prep (c03aed2) is on a separate branch to protect uncommitted mynet_xfer work on main; build must check out c03aed2 explicitly."
