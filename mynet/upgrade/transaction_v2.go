@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"strings"
 	"time"
@@ -237,6 +238,13 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	if tx.Services, err = e.Runtime.Running(changed); err != nil {
 		return tx, err
 	}
+	restart := tx.Services
+	if rollback != "" || p != nil {
+		restart, err = serviceTransitionV2(old, next, tx.Services)
+		if err != nil {
+			return tx, err
+		}
+	}
 	if p != nil {
 		for _, c := range p.Changes {
 			if err = s.CheckActivation(e.State, IndexScopeV2{Product: c.Package, Channel: p.Channel}, c.SHA256, next.Packages[c.Package].Signer); err != nil {
@@ -259,7 +267,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	if err = e.record(&tx, "HEALTH_CHECKING"); err != nil {
 		return tx, err
 	}
-	if err = e.Runtime.StartAndCheck(next, tx.Services); err != nil {
+	if err = e.Runtime.StartAndCheck(next, restart); err != nil {
 		return tx, err
 	}
 	if owner == OpenWrtOwnerStandaloneTgz {
@@ -272,6 +280,23 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	}
 	return tx, e.finalize(tx)
 }
+
+// The receipt owns UTC only after the first install. An existing independent
+// service must be migrated explicitly. On rollback, stop a removed service
+// without restarting it; keep the original service list for failure recovery.
+func serviceTransitionV2(old, next GenerationV2, running []string) ([]string, error) {
+	_, had := old.Packages["utc-client"]
+	_, has := next.Packages["utc-client"]
+	isUTC := func(unit string) bool { return unit == "utcd" || unit == "utc-edge" }
+	if !had && has && slices.ContainsFunc(running, isUTC) {
+		return nil, errors.New("cannot adopt an independently running UTC service during online installation")
+	}
+	if had && !has {
+		return slices.DeleteFunc(slices.Clone(running), isUTC), nil
+	}
+	return running, nil
+}
+
 func randomID() []byte { b := make([]byte, 12); rand.Read(b); return b }
 func (e ExecutorV2) finalize(tx TransactionV2) error {
 	// Also runs on recovery after a crash between COMMITTED and receipt refresh.

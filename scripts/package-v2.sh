@@ -148,6 +148,12 @@ case "$kind" in
                     }
                 }
                 check_xfer
+                actual_xfer=$(awk -F'"' '/^\[/ {pkg=($0=="[workspace.package]")} pkg && /^version *=/ {print $2; exit}' "$xfer_src/Cargo.toml")
+                if [ -z "$actual_xfer" ] || [ "${XFER_VERSION:-$actual_xfer}" != "$actual_xfer" ]; then
+                    echo "Xfer version differs from release input" >&2
+                    exit 1
+                fi
+                export XFER_VERSION="$actual_xfer"
                 case "$os/$arch" in
                     windows/amd64) CC=${XFER_CC:-x86_64-w64-mingw32-gcc} ;;
                     linux/arm64|linux/amd64)

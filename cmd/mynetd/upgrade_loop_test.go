@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -260,5 +262,49 @@ func TestUpgradeManager_StatusPopulatesV2PackagesAndBundleVersion(t *testing.T) 
 		if rows := mgr.Status().ManifestComponents; len(rows) != len(want)-1 || rows[0].Name != "agent" {
 			t.Fatalf("%s unexpectedly includes desktop: %+v", edition, rows)
 		}
+	}
+}
+
+func TestBundledXferVersion(t *testing.T) {
+	pub, seed, _, err := upgrade.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := upgrade.TrustedReleasePublicKeys
+	upgrade.TrustedReleasePublicKeys = []string{pub}
+	defer func() { upgrade.TrustedReleasePublicKeys = keys }()
+	root := t.TempDir()
+	dir := upgrade.ReleaseDirV2(root, "mynet-agent", "agent-test")
+	if err = os.MkdirAll(filepath.Join(dir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "bin", "mynetd"), []byte("test"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	spec := upgrade.PackageBuildSpecV2{Package: "mynet-agent", Version: "0.5.0-rc.24", BuildID: "agent-test", GitCommit: strings.Repeat("a", 40), Target: upgrade.HostTargetV2(), Sources: map[string]string{"mynet_gui": strings.Repeat("b", 40), "mynet_xfer": strings.Repeat("c", 40)}, Provides: map[string]upgrade.ProvidedInterfaceV2{"xfer": {Version: "0.2.0"}}, Install: upgrade.InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{}}}
+	_, raw, err := upgrade.GeneratePackageManifestV2(dir, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := upgrade.SignPackageManifestV2(seed, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, upgrade.PackageManifestFilenameV2)
+	if err = os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path+".sig", []byte(sig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rel := upgrade.ReleaseV2{BuildID: spec.BuildID, Version: spec.Version, ManifestSHA256: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	if got := bundledXferVersion(root, rel); got != "0.2.0" {
+		t.Fatalf("got %q", got)
+	}
+	if err = os.WriteFile(path+".sig", []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := bundledXferVersion(root, rel); got != "" {
+		t.Fatal("untrusted version", got)
 	}
 }

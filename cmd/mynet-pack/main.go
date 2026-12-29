@@ -206,6 +206,11 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 			}
 			spec.Sources = map[string]string{"mynet_gui": guiCommit}
 			if sha := os.Getenv("XFER_COMMIT"); sha != "" {
+				version := os.Getenv("XFER_VERSION")
+				if _, err := upgrade.ParseVersionV2(version, false); err != nil {
+					return fmt.Errorf("invalid XFER_VERSION: %w", err)
+				}
+				spec.Provides["xfer"] = upgrade.ProvidedInterfaceV2{Version: version}
 				spec.Sources["mynet_xfer"] = sha
 				spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0", Features: []string{"xfer"}}
 			}

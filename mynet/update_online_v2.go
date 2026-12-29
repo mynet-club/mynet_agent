@@ -59,7 +59,7 @@ func RunOnlinePlanV2(executor upgrade.ExecutorV2, req upgrade.ExecuteRequestV2) 
 			_ = progress.Save(executor.Root, "FAILED")
 		}
 	}()
-	plan, snapshot, err := PrepareUpgradePlanV2(upgrade.PlanRequestV2{Channel: req.Channel, Package: req.Package})
+	plan, snapshot, err := prepareUpgradePlanV2(upgrade.PlanRequestV2{Channel: req.Channel, Package: req.Package}, req.PlanID)
 	if err != nil {
 		return tx, err
 	}

@@ -124,6 +124,13 @@ func newIndexClient(rawURL string, hc HTTPDoer) (*indexClient, error) {
 	return &indexClient{hc: hc, base: base, timeout: indexTimeout}, nil
 }
 
+type indexHTTPError struct {
+	status  int
+	message string
+}
+
+func (e *indexHTTPError) Error() string { return e.message }
+
 func (c *indexClient) getBytes(path string) ([]byte, error) {
 	url := path
 	if !strings.HasPrefix(path, "http://") && !strings.HasPrefix(path, "https://") {
@@ -147,7 +154,7 @@ func (c *indexClient) getBytes(path string) ([]byte, error) {
 		return nil, fmt.Errorf("读 %s 响应: %w", url, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s 返回 %d: %s", url, resp.StatusCode, truncate(string(raw), 200))
+		return nil, &indexHTTPError{resp.StatusCode, fmt.Sprintf("GET %s 返回 %d: %s", url, resp.StatusCode, truncate(string(raw), 200))}
 	}
 	if len(raw) > maxIndexBytes {
 		return nil, fmt.Errorf("索引超过大小限制")

@@ -156,6 +156,56 @@ func projectedManifest(packageName string, c CandidateV2) PackageManifestV2 {
 	return PackageManifestV2{Package: packageName, Version: c.Version, BuildID: c.BuildID, Target: c.Target, Provides: c.Provides, Requires: c.Requires, Install: c.Install}
 }
 
+// PlanIndexScopesV2 keeps the managed core and explicit upgrade requests
+// mandatory. An unpublished optional index cannot hide an available core
+// update. Its installed manifest still participates in every compatibility check.
+func PlanIndexScopesV2(in PlanInputV2) (required, optional []IndexScopeV2) {
+	for _, name := range []string{"mynet-updater", "mynet-agent", "gnb", "utc-client", "mynet-gui", "mynet-desktop", "mynet-tray", "luci-app-mynet"} {
+		if _, installed := in.Installed[name]; !installed {
+			continue
+		}
+		scope := IndexScopeV2{Product: name, Channel: in.Request.Channel}
+		switch name {
+		case "mynet-updater", "mynet-agent", "gnb", in.Request.Package:
+			required = append(required, scope)
+		default:
+			optional = append(optional, scope)
+		}
+	}
+	for _, name := range addablePackagesV2(in) {
+		optional = append(optional, IndexScopeV2{Product: name, Channel: in.Request.Channel})
+	}
+	return required, optional
+}
+
+// addablePackagesV2 limits first installs to managed V2 generations. A legacy
+// updater must bootstrap independently before an all-components plan can grow.
+func addablePackagesV2(in PlanInputV2) []string {
+	if in.Generation == "" {
+		return nil
+	}
+	for _, name := range []string{"mynet-agent", "gnb", "mynet-updater"} {
+		if local := in.Installed[name]; local.Manifest == nil || local.Problem != "" {
+			return nil
+		}
+	}
+	if cmp, err := CompareVersionsV2(in.UpdaterVersion, "1.1.7"); err != nil || cmp < 0 {
+		return nil
+	}
+	var products []string
+	switch in.Target.OS {
+	case "linux", "windows", "darwin":
+		products = []string{"mynet-gui", "utc-client"}
+	case "openwrt":
+		// OpenWrt uses the native LuCI package, not the desktop GUI.
+		products = []string{"utc-client"}
+	}
+	return slices.DeleteFunc(products, func(name string) bool {
+		_, installed := in.Installed[name]
+		return installed || in.Request.Package != "" && in.Request.Package != name
+	})
+}
+
 // PlanUpgradeV2 performs no IO. It searches combinations of installed packages,
 // allowing a coordinated upgrade when unchanged peers reject a single change.
 func PlanUpgradeV2(in PlanInputV2) PlanV2 {
@@ -205,20 +255,27 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 		p.Warnings = append(p.Warnings, "可信索引不可用，只展示本机状态")
 		return finishPlan(p)
 	}
+	var additions []string
+	if p.Health == "healthy" {
+		additions = addablePackagesV2(in)
+	}
 	if in.Request.Package != "" {
-		if _, ok := in.Installed[in.Request.Package]; !ok {
+		if _, ok := in.Installed[in.Request.Package]; !ok && !slices.Contains(additions, in.Request.Package) {
 			p.Strategy = "blocked"
 			p.Problems = append(p.Problems, "指定组件未安装")
 			return finishPlan(p)
 		}
 	}
 	p.Availability = "current"
-	names := sortedKeys(in.Installed)
+	names := append(sortedKeys(in.Installed), additions...)
 	options := map[string][]CandidateV2{}
 	for _, name := range names {
 		local := in.Installed[name]
 		for _, c := range in.Candidates[name] {
 			if c.Paused || c.Revoked || retiredGNBArchive(name, c.SHA256) || in.Trust.Artifacts[c.SHA256] || !ChannelAllows(in.Request.Channel, c.Channel) || MatchPackageTargetV2(c.Target, in.Target) != nil {
+				continue
+			}
+			if name == "utc-client" && c.Target.PlatformIndependent || name == "mynet-gui" && in.Target.OS == "openwrt" {
 				continue
 			}
 			v, err := ParsePackageVersionV2(name, c.Version)
@@ -252,6 +309,12 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 			}
 			return strings.Compare(a.SHA256, b.SHA256)
 		})
+	}
+	if p.Availability == "current" && slices.Contains(additions, in.Request.Package) {
+		p.Availability = "unknown"
+		p.Strategy = "blocked"
+		p.Problems = append(p.Problems, "当前平台或渠道没有可增装的可信组件")
+		return finishPlan(p)
 	}
 	if p.Availability == "current" && p.Health != "corrupted" && p.Health != "incompatible" {
 		return finishPlan(p)
@@ -288,6 +351,13 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 					return
 				}
 				set[k] = v
+			}
+			// First installs have no previous manifest. Validate them as both
+			// providers and consumers, including previously absent optional edges.
+			for _, name := range additions {
+				if candidate, ok := selected[name]; ok {
+					set[name] = projectedManifest(name, candidate)
+				}
 			}
 			if ValidateSetV2(set) != nil {
 				return

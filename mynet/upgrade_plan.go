@@ -23,6 +23,10 @@ func BuildUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, error) {
 
 // PrepareUpgradePlanV2 also returns the live verified index snapshot for the executor.
 func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.IndexSnapshotV2, error) {
+	return prepareUpgradePlanV2(req, "")
+}
+
+func prepareUpgradePlanV2(req upgrade.PlanRequestV2, confirmedID string) (upgrade.PlanV2, upgrade.IndexSnapshotV2, error) {
 	var empty upgrade.IndexSnapshotV2
 	policy, _ := upgrade.LoadPolicy(utils.ConfDir())
 	if req.Channel == "" {
@@ -60,12 +64,6 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 		}
 	}
 	target := upgrade.HostTargetV2()
-	scopes := make([]upgrade.IndexScopeV2, 0, len(installed))
-	for _, name := range []string{"mynet-updater", "mynet-agent", "gnb", "utc-client", "mynet-gui", "mynet-desktop", "mynet-tray", "luci-app-mynet"} {
-		if _, ok := installed[name]; ok {
-			scopes = append(scopes, upgrade.IndexScopeV2{Product: name, Channel: req.Channel})
-		}
-	}
 	updater := installed["mynet-updater"].Version
 	if updater == "" {
 		updater = "0.0.0"
@@ -88,7 +86,8 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 		index = "https://ctl.mynet.club"
 	}
 	var indexErr error
-	snap, err := upgrade.FetchIndexSnapshotV2(index, state, scopes)
+	scopes, optional := upgrade.PlanIndexScopesV2(in)
+	snap, scopes, err := upgrade.FetchPlanIndexesV2(index, state, scopes, optional)
 	if err != nil {
 		indexErr = err
 	} else if decErr := upgrade.DecodePlanIndexesV2(snap, scopes, &in); decErr != nil {
@@ -105,6 +104,7 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 				indexErr = e
 			} else {
 				snap = combined
+				scopes = withBundle
 			}
 		}
 	}
@@ -132,6 +132,21 @@ func PrepareUpgradePlanV2(req upgrade.PlanRequestV2) (upgrade.PlanV2, upgrade.In
 			p.Warnings = append(p.Warnings, "索引拉取异常: "+summarizePlanIndexError(indexErr))
 		}
 		return p, empty, nil
+	}
+	// After a standalone updater upgrade the installed Agent may still be
+	// computing installed-only plans. Reproduce that exact projection from
+	// this same verified snapshot, never by trusting a client-supplied change.
+	if confirmedID != "" && p.ID != confirmedID && req.Package == "" && len(optional) != 0 {
+		previous := in
+		previousScopes := slices.DeleteFunc(slices.Clone(scopes), func(scope upgrade.IndexScopeV2) bool {
+			_, installedBefore := installed[scope.Product]
+			return !installedBefore && slices.Contains(optional, scope)
+		})
+		if err := upgrade.DecodePlanIndexesV2(snap, previousScopes, &previous); err == nil {
+			if old := upgrade.PlanUpgradeV2(previous); old.ID == confirmedID {
+				return old, snap, nil
+			}
+		}
 	}
 	return p, snap, nil
 }

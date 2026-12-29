@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -255,21 +256,37 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 	manifestAligned := align.Aligned
 	installMode := align.InstallMode
 	installedProdVer := align.ProductVersion
-	if !manifestLoaded && len(manifestComps) == 0 {
+	{
 		v2Root := m.v2Root
 		if v2Root == "" {
 			v2Root = upgrade.InstallRootV2()
 		}
 		v2Comps, v2ProductVer, v2InstallMode := buildV2ComponentStatuses(v2Root, helloCopy)
 		if len(v2Comps) > 0 {
-			manifestComps = v2Comps
+			// Keep installer diagnostics, but report versions from the active generation.
+			for _, row := range v2Comps {
+				found := false
+				for i := range manifestComps {
+					if manifestComps[i].Name == row.Name {
+						manifestComps[i].ActualVersion = row.ActualVersion
+						manifestComps[i].Delivery = row.Delivery
+						found = true
+						break
+					}
+				}
+				if !found {
+					manifestComps = append(manifestComps, row)
+				}
+			}
+			if !manifestLoaded {
+				manifestAligned = true
+			}
 			manifestLoaded = true
-			manifestAligned = true
 		}
-		if v2ProductVer != "" {
+		if v2ProductVer != "" && (len(v2Comps) > 0 || installedProdVer == "") {
 			installedProdVer = v2ProductVer
 		}
-		if v2InstallMode != "" {
+		if v2InstallMode != "" && (len(v2Comps) > 0 || installMode == "") {
 			installMode = v2InstallMode
 		}
 	}
@@ -362,6 +379,11 @@ func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello) ([]loca
 			Aligned:       true,
 			ActualVersion: ver,
 			Delivery:      "v2",
+		})
+	}
+	if ver := bundledXferVersion(v2Root, gen.Packages["mynet-agent"]); ver != "" {
+		rows = append(rows, localapi.UpgradeManifestComponentStatus{
+			Name: "xfer", Required: true, Aligned: true, ActualVersion: ver, Delivery: "bundled_in_agent",
 		})
 	}
 	productVer := strings.TrimPrefix(strings.TrimSpace(receipt.EffectiveVersion), "v")
@@ -532,4 +554,26 @@ func randomJitter(max time.Duration) time.Duration {
 		return max / 2
 	}
 	return time.Duration(binary.BigEndian.Uint64(b[:]) % uint64(max))
+}
+
+// Xfer is linked into mynetd. Only the selected Agent's signed package can
+// attest its version. Older packages did not record this information.
+func bundledXferVersion(root string, rel upgrade.ReleaseV2) string {
+	if rel.ManifestSHA256 == "" || !filepath.IsLocal(rel.BuildID) || filepath.Base(rel.BuildID) != rel.BuildID {
+		return ""
+	}
+	file := filepath.Join(upgrade.ReleaseDirV2(root, "mynet-agent", rel.BuildID), upgrade.PackageManifestFilenameV2)
+	raw, err := os.ReadFile(file)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != rel.ManifestSHA256 {
+		return ""
+	}
+	sig, err := os.ReadFile(file + ".sig")
+	if err != nil || upgrade.VerifyRawSignatureV2(upgrade.DomainPackageManifestV2, raw, string(sig), upgrade.TrustedReleasePublicKeys) != nil {
+		return ""
+	}
+	m, err := upgrade.ValidatePackageManifestV2Raw(raw)
+	if err != nil || m.Package != "mynet-agent" || m.BuildID != rel.BuildID || m.Version != rel.Version || m.Sources["mynet_xfer"] == "" {
+		return ""
+	}
+	return m.Provides["xfer"].Version
 }

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +123,13 @@ func (c *indexClient) indexBytes(path string) ([]byte, error) {
 	return raw, err
 }
 
+var errIndexNotPublished = errors.New("product index not published")
+
+func indexMissing(err error) bool {
+	var status *indexHTTPError
+	return errors.As(err, &status) && status.status == http.StatusNotFound
+}
+
 func (c *indexClient) signedIndex(scope IndexScopeV2, keys []string) (indexDocument, []byte, error) {
 	path, q, domain, err := scope.endpoint()
 	if err != nil {
@@ -143,6 +151,9 @@ func (c *indexClient) signedIndex(scope IndexScopeV2, keys []string) (indexDocum
 			sig, sigErr = c.indexBytes(path + ".sig" + q)
 		}()
 		wg.Wait()
+		if indexMissing(rawErr) && indexMissing(sigErr) {
+			return indexDocument{}, nil, fmt.Errorf("%w: %w", errIndexNotPublished, rawErr)
+		}
 		if rawErr != nil {
 			return indexDocument{}, nil, rawErr
 		}
@@ -182,7 +193,21 @@ func FetchIndexSnapshotV2(base, state string, scopes []IndexScopeV2) (IndexSnaps
 	return fetchSnapshot(base, state, scopes, TrustedReleasePublicKeys, time.Now)
 }
 
-func fetchSnapshot(base, state string, scopes []IndexScopeV2, keys []string, clock func() time.Time) (IndexSnapshotV2, error) {
+// FetchPlanIndexesV2 probes optional additions alongside the installed set.
+// Only an unpublished manifest/signature pair can be absent. Signature,
+// sequence, revocation and trust errors remain fatal.
+func FetchPlanIndexesV2(base, state string, required, optional []IndexScopeV2) (IndexSnapshotV2, []IndexScopeV2, error) {
+	snap, err := fetchSnapshot(base, state, required, TrustedReleasePublicKeys, time.Now, optional...)
+	included := slices.Clone(required)
+	for _, scope := range optional {
+		if _, ok := snap.raw[scope]; ok {
+			included = append(included, scope)
+		}
+	}
+	return snap, included, err
+}
+
+func fetchSnapshot(base, state string, scopes []IndexScopeV2, keys []string, clock func() time.Time, optional ...IndexScopeV2) (IndexSnapshotV2, error) {
 	var empty IndexSnapshotV2
 	if state == "" || len(scopes) == 0 {
 		return empty, errors.New("missing index scopes or state directory")
@@ -205,7 +230,7 @@ func fetchSnapshot(base, state string, scopes []IndexScopeV2, keys []string, clo
 	}
 	uniqueScopes := make([]IndexScopeV2, 0, len(scopes))
 	seenScopes := make(map[IndexScopeV2]bool, len(scopes))
-	for _, scope := range scopes {
+	for _, scope := range slices.Concat(scopes, optional) {
 		if !seenScopes[scope] {
 			seenScopes[scope] = true
 			uniqueScopes = append(uniqueScopes, scope)
@@ -234,6 +259,9 @@ func fetchSnapshot(base, state string, scopes []IndexScopeV2, keys []string, clo
 	for i, scope := range uniqueScopes {
 		res := results[i]
 		if res.err != nil {
+			if errors.Is(res.err, errIndexNotPublished) && !slices.Contains(scopes, scope) {
+				continue
+			}
 			return empty, res.err
 		}
 		path, q, _, _ := scope.endpoint()
