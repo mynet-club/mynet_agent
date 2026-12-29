@@ -222,6 +222,9 @@ func (e ExecutorV2) prepareShell(tx *TransactionV2, old, next GenerationV2, chan
 		return nil, err
 	}
 	s.running, err = shellProcess(s.live, s.product, false, &tx.ShellSession)
+	if err == nil && s.running {
+		err = preflightShellRestart(tx.ShellSession)
+	}
 	tx.ShellRunning = s.running
 	return &s, err
 }

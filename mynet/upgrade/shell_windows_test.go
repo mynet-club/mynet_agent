@@ -40,3 +40,9 @@ func TestShellSwapCreatesFreshWindowsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestShellRestartPreflightRejectsInvalidSession(t *testing.T) {
+	if err := preflightShellRestart(^uint32(0)); err == nil {
+		t.Fatal("accepted invalid Windows session")
+	}
+}

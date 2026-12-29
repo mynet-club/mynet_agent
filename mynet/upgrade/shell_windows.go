@@ -3,6 +3,7 @@ package upgrade
 import (
 	"debug/pe"
 	"errors"
+	"fmt"
 	"github.com/mynet-club/mynet_agent/internal/interactive"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -142,4 +143,14 @@ func launchShell(path, product string, expected *uint32) error {
 		return errors.New("application failed to restart")
 	}
 	return nil
+}
+
+// An elevated administrator can terminate the shell without being able to
+// relaunch it. Check the same session token before stopping any services.
+func preflightShellRestart(session uint32) error {
+	var token windows.Token
+	if err := windows.WTSQueryUserToken(session, &token); err != nil {
+		return fmt.Errorf("cannot restart the running application in session %d, close it before installing or use the local update center: %w", session, err)
+	}
+	return token.Close()
 }

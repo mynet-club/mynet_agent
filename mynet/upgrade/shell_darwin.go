@@ -106,3 +106,5 @@ func launchShell(path, product string, expected *uint32) error {
 	}
 	return errors.New("application failed to restart")
 }
+
+func preflightShellRestart(uint32) error { return nil }

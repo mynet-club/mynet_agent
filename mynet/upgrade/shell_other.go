@@ -10,3 +10,5 @@ func nativeShellPath(string) (string, error)                   { return "", errN
 func verifyNativeShell(string, string, string) error           { return errNoShell }
 func shellProcess(string, string, bool, *uint32) (bool, error) { return false, errNoShell }
 func launchShell(string, string, *uint32) error                { return errNoShell }
+
+func preflightShellRestart(uint32) error { return nil }
