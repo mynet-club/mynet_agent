@@ -222,7 +222,11 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 		}
 		sourceVersion := ""
 		if version.Major == 1 && version.Minor == 7 {
-			sourceVersion, _, _ = strings.Cut(version.Normalized, "-")
+			sourceVersion = version.Normalized
+			// The original managed beta embedded its upstream version without the suffix.
+			if sourceVersion == "1.7.0-beta" {
+				sourceVersion = "1.7.0"
+			}
 			spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.7.0", Features: []string{"p2_proxy"}}
 		}
 		if err := verifyGNBBuild(payload, sums, ext, programs, sourceVersion); err != nil {
@@ -343,7 +347,7 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 
 // Only the managed Beta is active until the upstream Release is integrated.
 func checkGNB17Channel(version, channel string) error {
-	if channel == "beta" && version == "1.7.0-beta" {
+	if channel == "beta" && (version == "1.7.0-beta" || version == "1.7.1-beta") {
 		return nil
 	}
 	return fmt.Errorf("unapproved GNB 1.7 version %q for channel %q", version, channel)
@@ -395,7 +399,11 @@ func verifyGNBBuild(payload, sums, ext string, programs []string, sourceVersion 
 			}
 			// A Dev snapshot and a managed revision can share the same upstream
 			// protocol. Require the binary's own revision before signing.
-			banner := "GNB version Dev " + sourceVersion + "  protocol version 1.7.0\x00"
+			label := "Dev " + sourceVersion
+			if sourceVersion == "1.7.1-beta" {
+				label = sourceVersion
+			}
+			banner := "GNB version " + label + "  protocol version 1.7.0\x00"
 			if !bytes.Contains(binary, []byte(banner)) {
 				return fmt.Errorf("GNB binary does not match expected version %s", sourceVersion)
 			}

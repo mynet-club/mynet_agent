@@ -216,13 +216,20 @@ func TestManagedGNBReleaseIdentity(t *testing.T) {
 	}{
 		{"historical binary inspection only", "1.7.0.1", "1.7.0.1", markers, true},
 		{"beta", "1.7.0", "1.7.0", markers, true},
+		{"integrated beta", "1.7.1-beta", "1.7.1-beta", markers, true},
+		{"legacy banner on new beta", "1.7.0", "1.7.1-beta", markers, false},
+		{"incorrect beta revision", "1.7.1", "1.7.1-beta", markers, false},
 		{"relabelled beta", "1.7.0", "1.7.0.1", markers, false},
 		{"stable without Probe", "1.7.0.1", "1.7.0.1", "Features: proxy", false},
 		{"beta without Probe", "1.7.0", "1.7.0", "Features: proxy", false},
 		{"standalone", "1.7.0.1", "1.7.0.1", strings.ReplaceAll(markers, "/probe.enabled", ""), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			data := []byte(tc.features + "GNB version Dev " + tc.binaryVersion + "  protocol version 1.7.0\x00")
+			label := "Dev " + tc.binaryVersion
+			if tc.binaryVersion == "1.7.1-beta" {
+				label = tc.binaryVersion
+			}
+			data := []byte(tc.features + "GNB version " + label + "  protocol version 1.7.0\x00")
 			if err := os.WriteFile(filepath.Join(dir, "bin", "gnb"), data, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +255,11 @@ func TestGNB17ApprovedChannels(t *testing.T) {
 		{"1.7.0-beta", "stable", false},
 		{"1.7.0.1", "beta", false},
 		{"1.7.0", "stable", false},
-		{"1.7.1-beta", "beta", false},
+		{"1.7.1-beta", "beta", true},
+		{"1.7.1-beta", "stable", false},
+		{"1.7.1-beta", "dev", false},
+		{"1.7.0.1-beta", "beta", false},
+		{"1.7.2-beta", "beta", false},
 		{"1.7.0", "beta", false},
 		{"1.7.0.2", "stable", false},
 	} {
