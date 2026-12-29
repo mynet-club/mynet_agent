@@ -145,7 +145,7 @@ a3_exempted() { # 0 = 可豁免（历史在库 + 文件内标注）
   fi
 }
 for f in $FILES; do
-  b=$(basename "$f")
+  b=$(basename -- "$f")
   case "$b" in
     .env|.env.*|*.pem|*.key|id_rsa*|id_ed25519*|*.private)
       case "$b" in
