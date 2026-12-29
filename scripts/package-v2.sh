@@ -134,6 +134,8 @@ case "$kind" in
             fi
         fi
         module=github.com/mynet-club/mynet_agent
+        . "$tool_root/scripts/package-policy.sh"
+        policy_flags=$(package_policy_flags "$kind" "${PACKAGE_CHANNEL:-beta}" "$os")
         for name in $programs; do
             extra_ldflags=
             cgo=0
@@ -190,7 +192,7 @@ case "$kind" in
                 fi
             fi
             GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=$cgo go build -buildvcs=true -tags "$build_tags" \
-                -ldflags "-s -w $extra_ldflags -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.GnbBaseline=${GNB_BASELINE:-dev} -X $module/shared/utils.GnbPatchStack=${GNB_PATCHES:-dev} -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
+                -ldflags "-s -w $extra_ldflags $policy_flags -X $module/shared/utils.AppVersion=$version -X $module/shared/utils.GnbBaseline=${GNB_BASELINE:-dev} -X $module/shared/utils.GnbPatchStack=${GNB_PATCHES:-dev} -X $module/shared/utils.BuildStamp=$build_id@$commit -X $module/mynet.Version=$version -X main.version=$version" \
                 -o "$payload/bin/$name$ext" "./cmd/$name"
             go version -m "$payload/bin/$name$ext" >/dev/null
             if [ "$os" = linux ] && [ "$cgo" = 1 ]; then
