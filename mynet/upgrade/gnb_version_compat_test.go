@@ -77,3 +77,22 @@ func TestParsePackageVersionV2RejectsInvalid(t *testing.T) {
 		t.Fatalf("expected mynet-agent to reject 4-part version")
 	}
 }
+
+func TestGNBBetaRCOrderAcrossProtocols(t *testing.T) {
+	versions := []string{"1.6.9.2", "1.7.0-beta", "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", "1.7.0-beta-rc.10", "1.7.0", "1.7.1-beta"}
+	for i, a := range versions {
+		for j, b := range versions {
+			want := 0
+			if i < j {
+				want = -1
+			} else if i > j {
+				want = 1
+			}
+			old := CompareVersions(a, b)
+			got, err := CompareVersionsV2(a, b)
+			if old != want || got != want || err != nil {
+				t.Fatalf("%s vs %s: legacy=%d v2=%d err=%v", a, b, old, got, err)
+			}
+		}
+	}
+}

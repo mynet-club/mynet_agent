@@ -107,7 +107,7 @@ func TestOnlineComponentsAfterUpdaterBootstrap(t *testing.T) {
 	initial, err := executor.Apply([]string{
 		build("mynet-updater", "1.1.6", "bin/mynet-updater", false),
 		build("mynet-agent", "0.5.0-rc.24", "bin/mynet", true),
-		build("gnb", "1.7.1-beta", "bin/gnb", true),
+		build("gnb", "1.7.0-beta-rc.1", "bin/gnb", true),
 	}, nil, nil, "seed")
 	check(err)
 	build("mynet-updater", "1.1.7", "bin/mynet-updater", true)
