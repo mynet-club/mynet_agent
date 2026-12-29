@@ -127,7 +127,12 @@ func launchShell(path, product string, expected *uint32) error {
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Desktop = ptr(`winsta0\default`)
 	var pi windows.ProcessInformation
-	if err := windows.CreateProcessAsUser(token, ptr(path), ptr(`"`+path+`"`), nil, nil, false, windows.CREATE_UNICODE_ENVIRONMENT, env, ptr(filepath.Dir(path)), &si, &pi); err != nil {
+	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT)
+	// Early online tray packages used the console subsystem.
+	if product == "mynet-tray" {
+		flags |= windows.CREATE_NO_WINDOW
+	}
+	if err := windows.CreateProcessAsUser(token, ptr(path), ptr(`"`+path+`"`), nil, nil, false, flags, env, ptr(filepath.Dir(path)), &si, &pi); err != nil {
 		return err
 	}
 	defer windows.CloseHandle(pi.Process)

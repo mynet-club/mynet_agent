@@ -82,6 +82,18 @@ func (s shellSwap) swap() error {
 	if err := os.Rename(s.live, s.backup); err != nil {
 		return err
 	}
+	// A Windows rename preserves the SYSTEM-only staging ACL. Write a fresh
+	// file beside the destination so standard users inherit Program Files RX.
+	if runtime.GOOS == "windows" {
+		b, err := os.ReadFile(s.stage)
+		if err != nil {
+			return err
+		}
+		if err = putAtomicV2(s.live, b, 0755); err != nil {
+			return err
+		}
+		return os.Remove(s.stage)
+	}
 	if err := os.Rename(s.stage, s.live); err != nil {
 		return err
 	}
