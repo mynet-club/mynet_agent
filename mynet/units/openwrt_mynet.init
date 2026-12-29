@@ -350,7 +350,7 @@ stop_gnb_instance() {
 		exe=${exe% (deleted)}
 		# During migration the old root can differ from the next startup root.
 		case "$exe" in
-			"$MYNET_HOME/driver/gnb/bin/gnb_es"|/usr/bin/gnb_es|/usr/lib/mynet/bin/gnb_es) ;;
+			/usr/lib/mynet/packages/gnb/releases/*/bin/gnb_es|"$MYNET_HOME/driver/gnb/bin/gnb_es"|/usr/bin/gnb_es|/usr/lib/mynet/bin/gnb_es) ;;
 			*) continue ;;
 		esac
 		ppid=$(awk '{print $4}' "/proc/${pid}/stat" 2>/dev/null) || continue

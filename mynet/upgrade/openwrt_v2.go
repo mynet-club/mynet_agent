@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -240,8 +241,7 @@ func controlOpenWrtProcdV2(ctx context.Context, action, unit string) error {
 	case "start":
 		return exec.CommandContext(ctx, script, "start").Run()
 	case "stop":
-		_ = exec.CommandContext(ctx, script, "stop").Run()
-		return nil
+		return stopProcdV2(ctx, script)
 	default:
 		return fmt.Errorf("unsupported procd action %q", action)
 	}
@@ -316,4 +316,32 @@ func finalizeOpenWrtV2(root string, target PackageTargetV2, keepIDs ...string) {
 		return
 	}
 	_, _ = PruneOpenWrtGenerationsV2(root, keepIDs...)
+}
+
+// procd may acknowledge a stop before the old process releases its TUN.
+func stopProcdV2(ctx context.Context, script string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stopErr := exec.CommandContext(ctx, script, "stop").Run()
+	for {
+		err := exec.CommandContext(ctx, script, "running").Run()
+		if ctx.Err() != nil {
+			return fmt.Errorf("stop %s: %w", script, ctx.Err())
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil // already inactive is safe during rollback
+		}
+		if err != nil {
+			return fmt.Errorf("check %s after stop: %w", script, err)
+		}
+		if stopErr != nil {
+			return fmt.Errorf("still running after stop: %w", stopErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
