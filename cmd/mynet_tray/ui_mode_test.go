@@ -25,6 +25,9 @@ func TestMenuLayoutDiffersBetweenLiteAndExpert(t *testing.T) {
 	if lite.PanelTitle == expert.PanelTitle || lite.ModeSwitchTitle == expert.ModeSwitchTitle {
 		t.Fatalf("expected distinct titles between lite and expert")
 	}
+	if lite.ModeSwitchTitle != "专业模式" || expert.ModeSwitchTitle != "极简模式" {
+		t.Fatalf("mode switches should name the destination: lite=%q expert=%q", lite.ModeSwitchTitle, expert.ModeSwitchTitle)
+	}
 	if normalizeTrayUIMode("pro") != uiModeExpert {
 		t.Fatalf("pro alias should normalize to expert")
 	}

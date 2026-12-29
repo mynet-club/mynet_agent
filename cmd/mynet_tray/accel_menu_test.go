@@ -80,11 +80,15 @@ func TestFormatExitProbeLine(t *testing.T) {
 }
 
 func TestAccelNodeMenuText(t *testing.T) {
+	if got := accelNodeMenuText(exitProbeBrief{Monitoring: true, Reachable: true, PCOrder: 2}); got != "第 2 顺位 · 可达" {
+		t.Fatal(got)
+	}
 	cases := []struct {
 		p    exitProbeBrief
 		want string
 	}{
 		{exitProbeBrief{}, "未监测"},
+		{exitProbeBrief{Monitoring: true, Reachable: true, RTTMs: 0.4}, "可达 <1ms"},
 		{exitProbeBrief{Monitoring: true, Reachable: true, RTTMs: 61.2, NodeID: "1001"}, "可达 61ms"},
 		{exitProbeBrief{Monitoring: true, Reachable: true}, "可达"},
 		{exitProbeBrief{Monitoring: true, Reachable: false, NodeID: "9"}, "不可达"},

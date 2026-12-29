@@ -295,6 +295,26 @@ func TestFormatTrayAccelDeviceLabel(t *testing.T) {
 	}
 }
 
+func TestTrayExitFailoverAndBlackout(t *testing.T) {
+	probe := `{"node_id":"502","monitoring":true,"reachable":true}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/acceleration/status" {
+			_, _ = io.WriteString(w, `{"success":true,"data":{"config":{"enabled":true},"runtime":{"active":true,"state":"running","exit_probe":`+probe+`}}}`)
+		}
+	}))
+	defer srv.Close()
+	a, _ := testApp(t, strings.TrimPrefix(srv.URL, "http://"), &fakeProber{})
+	a.syncAccelMenu()
+	if a.accelActiveExitID != "502" {
+		t.Fatal("backup was not selected")
+	}
+	probe = `{"node_id":"501","monitoring":true,"reachable":false}`
+	a.syncAccelMenu()
+	if a.accelActiveExitID != "" {
+		t.Fatal("unreachable primary was marked active")
+	}
+}
+
 func TestSyncAccelMenuAndQuickSwitchAuthoritativeDevices(t *testing.T) {
 	isolateUserConfig(t)
 	var switchedNodeID string

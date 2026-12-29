@@ -58,6 +58,7 @@ type Probe struct {
 	TunIface    string
 	PeersTotal  int
 	PeersRouted int
+	UTCPeers    int
 	DirectPeers int
 	RelayPeers  int
 	UptimeSec   int64
@@ -131,8 +132,9 @@ func (p *HTTPProber) Probe() (Probe, error) {
 			TxBytes     int64  `json:"tx_bytes"`
 			Detail      string `json:"detail"`
 			Peers       []struct {
-				IsSelf bool   `json:"is_self"`
-				Link   string `json:"link"`
+				IsSelf    bool   `json:"is_self"`
+				Link      string `json:"link"`
+				Transport string `json:"transport"`
 			} `json:"peers"`
 		} `json:"data"`
 	}
@@ -144,9 +146,13 @@ func (p *HTTPProber) Probe() (Probe, error) {
 	if !env.Success || env.Data == nil {
 		return Probe{Up: true}, nil
 	}
-	direct, relay := 0, 0
+	direct, relay, utc := 0, 0, 0
 	for _, peer := range env.Data.Peers {
 		if peer.IsSelf {
+			continue
+		}
+		if peer.Transport == "utc_tcp" {
+			utc++
 			continue
 		}
 		switch peer.Link {
@@ -167,6 +173,7 @@ func (p *HTTPProber) Probe() (Probe, error) {
 		TunIface:    env.Data.TunIface,
 		PeersTotal:  env.Data.PeersTotal,
 		PeersRouted: env.Data.PeersRouted,
+		UTCPeers:    utc,
 		DirectPeers: direct,
 		RelayPeers:  relay,
 		UptimeSec:   env.Data.UptimeSec,
@@ -229,7 +236,9 @@ func peersMenuLine(p Probe) string {
 	}
 	if p.PeersTotal > 0 {
 		s := fmt.Sprintf("对端 %d/%d", p.PeersRouted, p.PeersTotal)
-		if p.DirectPeers > 0 || p.RelayPeers > 0 {
+		if p.UTCPeers > 0 {
+			s += fmt.Sprintf("（UTC TCP %d / 直连 %d / 中继 %d）", p.UTCPeers, p.DirectPeers, p.RelayPeers)
+		} else if p.DirectPeers > 0 || p.RelayPeers > 0 {
 			s += fmt.Sprintf("（直连 %d / 中继 %d）", p.DirectPeers, p.RelayPeers)
 		}
 		parts = append(parts, s)

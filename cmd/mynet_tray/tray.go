@@ -16,13 +16,14 @@ package main
 // 不需要托盘以登录用户身份去碰 root 的系统级 home）。裁决与理由见
 // docs/TRAY_T0_BASELINE.md §6 D13。
 //
-// 轮询：每 2s 探一次本机 API，事件喂给 FSM；FSM 发出的 Action 再去打
+// SSE 通知触发本机探针，结果喂给 FSM；FSM 发出的 Action 再去打
 // mynetd 的 command 面（启停隧道）。「退出应用」会停隧道并退出 mynetd
 // （2026-10-28 用户裁定）。
 // UI 不自己判状态（判据只在 fsm.go）。
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
@@ -42,19 +42,16 @@ import (
 )
 
 const (
-	pollInterval = 2 * time.Second
-	startWait    = 20 * time.Second
-	stopWait     = 10 * time.Second
+	reconnectInterval = 2 * time.Second
+	startWait         = 20 * time.Second
+	stopWait          = 10 * time.Second
 	// cmdTimeout 必须**长于** daemon 侧的执行上限（localapi 给执行器 60s ctx）。
 	// 客户端先放弃而服务端还在跑，会让托盘状态与真实结果脱节；
 	// 且「客户端超时」不等于「服务端已取消」，不能据此重试。
 	cmdTimeout = 90 * time.Second
 	// maxCmdBody 成功分支同样有界读取（旧版只在错误分支限 200B）。
 	maxCmdBody = 1 << 20
-	// noticeTTL 一次性提示的存活时间 = 两个轮询周期。
-	// 短于一个周期会被下一次探针直接抹掉（等于没显示），
-	// 长于两个周期又会让过期提示赖在 tooltip 上冒充现状。
-	noticeTTL = 6 * time.Second
+	noticeTTL  = 6 * time.Second
 )
 
 // 本机 API 的写面。**信封不同**，不能共用一套解析：
@@ -88,7 +85,7 @@ var errInProgress = errors.New("已有操作正在进行，请稍后再试")
 
 // App 把 FSM + 探针 + 本机 API 客户端 + 菜单绑在一起。
 //
-// 并发模型：四个 goroutine 同时活着（bootSequence、2s 轮询 loop、clickLoop、
+// 并发模型：多个 goroutine 同时活着（bootSequence、SSE loop、clickLoop、
 // 以及每次启停派生的 worker），它们共写 fsm / deadline / lastOneLine。
 // 一把 mu 把这块状态收拢，配两条纪律：
 //
@@ -152,19 +149,19 @@ type App struct {
 	opSeq uint64
 	// noticeText / noticeUntil 一次性提示（自启切换结果、意图保存失败等）。
 	//
-	// **不直接 SetTooltip**：tooltip 每 2s 被探针重画，直接写会立刻被冲掉，
+	// **不直接 SetTooltip**：tooltip 会被新快照重画，直接写会立刻被冲掉，
 	// 用户点了却什么都看不到（P3:114「点击失败可见」）。存进状态、由渲染路径
 	// 带上、到点自动消失，才留得住。
-	noticeText             string
-	noticeUntil            time.Time
-	accelInterrupted       bool
-	accelSyncInFlight      atomic.Bool
-	uiModeSyncInFlight     atomic.Bool
-	uiMode                 string
-	cloudLoggedIn          bool
-	accelActiveExitID      string
-	accelCapabilityBlocked string
-	accelDevices           []trayAccelDevice
+	noticeText               string
+	noticeUntil              time.Time
+	accelInterrupted         bool
+	modeMu, accelMu, probeMu sync.Mutex
+	stopEvents               context.CancelFunc
+	uiMode                   string
+	cloudLoggedIn            bool
+	accelActiveExitID        string
+	accelCapabilityBlocked   string
+	accelDevices             []trayAccelDevice
 	// autoTitle 「登录时启动」菜单项的真实文案，由 syncAutoMenu 解析后写入。
 	// 存起来而不是渲染时现查：AutoStarter 会 shell out（launchctl / 注册表），
 	// 不能压在 mu 里。
@@ -283,7 +280,7 @@ func (a *App) onReady() {
 		slot.Hide()
 		a.mAccelDeviceSlots[i] = slot
 	}
-	a.mAccelNode = a.mAccel.AddSubMenuItem("加速设备：—", "加速设备探测（15s，驱动探活）")
+	a.mAccelNode = a.mAccel.AddSubMenuItem("加速设备：—", "当前可达顺位（驱动探活）")
 	a.mAccelNode.Disable()
 	a.mAccelDNS = a.mAccel.AddSubMenuItem("DNS：—", "当前 DNS 加速状态")
 	a.mAccelDNS.Disable()
@@ -302,7 +299,9 @@ func (a *App) onReady() {
 	// 启动序：先 mynetd（本机 API），再按上次意图决定是否起节点
 	go a.bootSequence()
 
-	go a.loop()
+	ctx, cancel := context.WithCancel(context.Background())
+	a.stopEvents = cancel
+	go a.loop(ctx)
 	go a.clickLoop()
 }
 
@@ -348,11 +347,6 @@ func (a *App) bootSequence() {
 	a.refreshOnce()
 	// 自启状态在冷启动时解析一次：菜单初值是「状态未知」，不该一直挂着。
 	a.syncAutoMenu()
-	// 加速菜单初值：仅本机服务在线才探（离线时 HTTP 必失败，还多打一发请求）。
-	if p.Up {
-		a.syncUIMode()
-		a.syncAccelMenu()
-	}
 }
 
 // startTunnel 连接隧道 —— 发 `service start`，与 stopTunnel 对称。
@@ -464,6 +458,9 @@ func apiFailure(message, stage string) error {
 }
 
 func (a *App) onExit() {
+	if a.stopEvents != nil {
+		a.stopEvents()
+	}
 	// 退出应用：停隧道 + 停 mynetd（幂等；菜单 Quit 也会走这里收尾）。
 	a.shutdownApp()
 }
@@ -725,16 +722,10 @@ func (a *App) runStop(seq uint64) {
 	a.render()
 }
 
-func (a *App) loop() {
-	t := time.NewTicker(pollInterval)
-	defer t.Stop()
-	for range t.C {
-		a.refreshOnce()
-	}
-}
-
 func (a *App) refreshOnce() {
-	// 探针在锁外：2s 超时的 HTTP 不能压在状态锁上，否则点击处理会被冻住。
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	// 探针在锁外：耗时的 HTTP 不能压在状态锁上，否则点击处理会被冻住。
 	p, err := a.prob.Probe()
 	if err != nil {
 		// 探针自身故障不该让托盘卡死；按「服务不可用」处理
@@ -762,20 +753,7 @@ func (a *App) refreshOnce() {
 
 	a.fsm.On(ev)
 	a.mu.Unlock()
-	// 稳态先推主菜单渲染，加速子菜单放后台单飞刷新，避免 2s 轮询被两次串行 HTTP 阻塞。
 	a.render()
-	if p.Up && a.mAccelOn != nil && a.accelSyncInFlight.CompareAndSwap(false, true) {
-		go func() {
-			defer a.accelSyncInFlight.Store(false)
-			a.syncAccelMenu()
-		}()
-	}
-	if p.Up && a.uiModeSyncInFlight.CompareAndSwap(false, true) {
-		go func() {
-			defer a.uiModeSyncInFlight.Store(false)
-			a.syncUIMode()
-		}()
-	}
 }
 
 // render 刷新界面。测试用 renderFn 换掉出口（见 App.renderFn 注释）。
@@ -844,7 +822,7 @@ func toggleFor(st State, canStart, canStop, busy bool) (title string, enabled bo
 //
 // 可达场景是真实的 —— render() = push(snapshot())，snapshot 与 push 用的是
 // 两把锁，所以 G1 拿到 seq=5 之后、还没推之前，G2 完全可以拿 seq=6 并推完；
-// 没有这道守卫，界面就会停在 seq=5 那份旧状态上（最长一个轮询周期）。
+// 没有这道守卫，界面就会停在 seq=5 那份旧状态上。
 //
 // 单独抽出来是为了**可测**：push 里的 systray 调用在 darwin 是无条件 cgo，
 // 没有事件循环就崩，所以顺序判定必须能脱离 cgo 被并发驱动。
@@ -860,7 +838,7 @@ func (a *App) acceptPush(seq uint64) bool {
 
 // acceptIcon 图标只在态变了才推。
 //
-// 跟着 2s 轮询每轮白推一次没有意义：Windows 那条腿每次 SetIcon 都要 md5 +
+// 重复推送同一图标没有意义：Windows 那条腿每次 SetIcon 都要 md5 +
 // stat + 一次 Shell_NotifyIcon（临时文件按内容哈希命名、缺失才写，不会堆积，
 // 但通知是实打实的系统调用）；darwin 那条腿是一次主线程派发。
 func (a *App) acceptIcon(k iconKind) bool {
@@ -1022,7 +1000,7 @@ func (a *App) push(v view) {
 
 // notice 一次性提示（自启切换结果、意图保存失败等），活 noticeTTL 后自动消失。
 //
-// 存进状态、由渲染路径带上，而不是直接 SetTooltip：tooltip 每 2s 被探针重画，
+// 存进状态、由渲染路径带上，而不是直接 SetTooltip：tooltip 会被新快照重画，
 // 直写会立刻被冲掉，用户点了却什么都看不到（P3:114「点击失败可见」）。
 // 文案固定不带 OS 原始 error —— 里面常是绝对路径，既不脱敏又会被 clamp 截断。
 func (a *App) notice(text string) {
@@ -1389,6 +1367,7 @@ type trayAccelDevice struct {
 	AccessSourceLabel string `json:"access_source_label"`
 	OwnerName         string `json:"owner_name"`
 	Online            bool   `json:"online"`
+	Bound             *bool  `json:"bound"`
 	Selectable        bool   `json:"selectable"`
 	UnavailableReason string `json:"unavailable_reason"`
 }
@@ -1467,6 +1446,13 @@ func (a *App) fetchAuthoritativeAccelDevices() ([]trayAccelDevice, string, bool)
 			blocked = "当前网络区未开启 AI 加速"
 		}
 	}
+	for i := range env.Data.Devices {
+		d := &env.Data.Devices[i]
+		if d.Bound != nil && !*d.Bound {
+			d.Selectable = false
+			d.UnavailableReason = "设备尚未绑定"
+		}
+	}
 	return env.Data.Devices, blocked, true
 }
 
@@ -1513,7 +1499,10 @@ func (a *App) switchAccelDevice(d trayAccelDevice) {
 // syncAccelMenu 拉 dns-hook status 与权威加速设备列表，更新子菜单文案与快速切换列表。
 // shell out / HTTP 在锁外；结果只写文案并 render。
 func (a *App) syncAccelMenu() {
+	a.accelMu.Lock()
+	defer a.accelMu.Unlock()
 	code, body, err := a.getJSON("/api/v1/acceleration/status")
+	nodeText := "加速设备：—"
 	title, action, dns := "加速：状态未知", "加速状态不可用", "DNS：状态未知"
 	loggedIn := false
 	active := false
@@ -1531,7 +1520,7 @@ func (a *App) syncAccelMenu() {
 					State   string `json:"state"`
 					Active  bool   `json:"active"`
 					Domains int    `json:"domains"`
-					// ExitProbe 加速设备 15s 探测（PC 单加速设备）。
+					// ExitProbe 运行顺位探测。
 					ExitProbe exitProbeBrief `json:"exit_probe"`
 				} `json:"runtime"`
 			} `json:"data"`
@@ -1541,13 +1530,16 @@ func (a *App) syncAccelMenu() {
 			activeExitID = strings.TrimSpace(env.Data.ActiveExitNodeID)
 			r := env.Data.Runtime
 			active = r.Active
-			if activeExitID == "" {
+			if !active || !env.Data.Config.Enabled || (r.ExitProbe.Monitoring && !r.ExitProbe.Reachable) {
+				activeExitID = ""
+			} else if activeExitID == "" && r.ExitProbe.Monitoring && r.ExitProbe.Reachable {
 				activeExitID = strings.TrimSpace(r.ExitProbe.NodeID)
 			}
 			title, action, dns = accelMenuTextStructured(env.Data.Config.Enabled, r.State, r.Active, r.Domains)
-			if a.mAccelNode != nil {
-				a.mAccelNode.SetTitle("加速设备：" + accelNodeMenuText(r.ExitProbe))
+			if active && env.Data.Config.Enabled && r.ExitProbe.Monitoring && !r.ExitProbe.Reachable {
+				title = "加速：暂无可达出口"
 			}
+			nodeText = "加速设备：" + accelNodeMenuText(r.ExitProbe)
 			interrupted := r.State == "dns_overridden"
 			a.mu.Lock()
 			notify := interrupted && !a.accelInterrupted
@@ -1559,6 +1551,9 @@ func (a *App) syncAccelMenu() {
 		}
 	}
 
+	if a.mAccelNode != nil {
+		a.mAccelNode.SetTitle(nodeText)
+	}
 	var devices []trayAccelDevice
 	blockedReason := ""
 	if loggedIn {
@@ -1667,6 +1662,7 @@ func accelMenuTextStructured(wanted bool, state string, active bool, domains int
 // exitProbeBrief 与 acceleration/status 的 runtime.exit_probe 对齐（驱动探活）。
 type exitProbeBrief struct {
 	Recovering bool    `json:"recovering"`
+	PCOrder    int     `json:"pc_order"`
 	Target     string  `json:"target"`
 	NodeID     string  `json:"node_id"`
 	Driver     string  `json:"driver"`
@@ -1708,10 +1704,17 @@ func accelNodeMenuText(p exitProbeBrief) string {
 		return "恢复确认中"
 	}
 	if p.Reachable {
-		if p.RTTMs > 0 {
-			return fmt.Sprintf("可达 %.0fms", p.RTTMs)
+		prefix := ""
+		if p.PCOrder >= 1 && p.PCOrder <= 3 {
+			prefix = fmt.Sprintf("第 %d 顺位 · ", p.PCOrder)
 		}
-		return "可达"
+		if p.RTTMs > 0 && p.RTTMs < 1 {
+			return prefix + "可达 <1ms"
+		}
+		if p.RTTMs > 0 {
+			return prefix + fmt.Sprintf("可达 %.0fms", p.RTTMs)
+		}
+		return prefix + "可达"
 	}
 	return "不可达"
 }

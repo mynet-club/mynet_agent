@@ -12,7 +12,7 @@ const (
 	uiModePath   = "/api/v1/ui/mode"
 )
 
-// uiMenuLayout 描述不同界面模式（极速模式 vs 专家模式）下托盘菜单的可见性与文案差异。
+// uiMenuLayout 描述不同界面模式（极简模式 vs 专业模式）下托盘菜单的可见性与文案差异。
 type uiMenuLayout struct {
 	Mode              string
 	PanelTitle        string
@@ -40,10 +40,10 @@ func menuLayoutForUIMode(mode string) uiMenuLayout {
 	if normalizeTrayUIMode(mode) == uiModeExpert {
 		return uiMenuLayout{
 			Mode:              uiModeExpert,
-			PanelTitle:        "打开专家面板",
-			PanelTooltip:      "打开本机专家控制台（完整配置、路由与节点管理）",
-			ModeSwitchTitle:   "模式：专家模式（切换极速）",
-			ModeSwitchTooltip: "切换到极速模式，并与 GUI 同步",
+			PanelTitle:        "打开专业面板",
+			PanelTooltip:      "打开本机专业控制台（完整配置、路由与节点管理）",
+			ModeSwitchTitle:   "极简模式",
+			ModeSwitchTooltip: "精简托盘菜单，并同步切换本机界面",
 			ShowPeers:         true,
 			ShowTraffic:       true,
 			ShowRefreshRoutes: true,
@@ -54,10 +54,10 @@ func menuLayoutForUIMode(mode string) uiMenuLayout {
 	}
 	return uiMenuLayout{
 		Mode:              uiModeLite,
-		PanelTitle:        "打开极速面板",
-		PanelTooltip:      "打开本机极速模式面板（轻量双栏视图）",
-		ModeSwitchTitle:   "模式：极速模式（切换专家）",
-		ModeSwitchTooltip: "切换到专家模式，显示路由/诊断/高级加速菜单并与 GUI 同步",
+		PanelTitle:        "打开极简面板",
+		PanelTooltip:      "打开本机极简模式面板（轻量双栏视图）",
+		ModeSwitchTitle:   "专业模式",
+		ModeSwitchTooltip: "显示完整设置，并同步切换本机界面",
 		ShowPeers:         false,
 		ShowTraffic:       false,
 		ShowRefreshRoutes: false,
@@ -92,6 +92,8 @@ func (a *App) setUIModeLocal(mode string) bool {
 
 // syncUIMode 从本机 localapi 拉取当前 GUI/托盘共享模式，变更时触发重绘。
 func (a *App) syncUIMode() {
+	a.modeMu.Lock()
+	defer a.modeMu.Unlock()
 	code, body, err := a.getJSON(uiModePath)
 	if err != nil || code != http.StatusOK {
 		return
@@ -102,7 +104,7 @@ func (a *App) syncUIMode() {
 			Mode string `json:"mode"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(body, &env) != nil || !env.Success {
+	if json.Unmarshal(body, &env) != nil || !env.Success || (env.Data.Mode != uiModeLite && env.Data.Mode != uiModeExpert) {
 		return
 	}
 	if a.setUIModeLocal(env.Data.Mode) {
@@ -110,8 +112,10 @@ func (a *App) syncUIMode() {
 	}
 }
 
-// toggleUIMode 在极速模式与专家模式间切换，并同步写回 localapi。
+// toggleUIMode 在极简模式与专业模式间切换，并同步写回 localapi。
 func (a *App) toggleUIMode() {
+	a.modeMu.Lock()
+	defer a.modeMu.Unlock()
 	next := uiModeExpert
 	if a.currentUIMode() == uiModeExpert {
 		next = uiModeLite
@@ -124,10 +128,20 @@ func (a *App) toggleUIMode() {
 		a.notice("切换模式失败：" + safeText(apiErr(code, body, err).Error(), 80))
 		return
 	}
+	var result struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Mode string `json:"mode"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &result) != nil || !result.Success || result.Data.Mode != next {
+		a.notice("切换模式失败：本机服务未确认")
+		return
+	}
 	a.setUIModeLocal(next)
 	if next == uiModeExpert {
-		a.notice("已切换到专家模式")
+		a.notice("已切换到专业模式")
 	} else {
-		a.notice("已切换到极速模式")
+		a.notice("已切换到极简模式")
 	}
 }
