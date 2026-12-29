@@ -252,11 +252,23 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 			}
 		}
 	}
+	shell, err := e.prepareShell(&tx, old, next, changed)
+	if err != nil {
+		return tx, err
+	}
 	if err = e.record(&tx, "PREPARED"); err != nil {
 		return tx, err
 	}
 	if err = e.Runtime.Stop(tx.Services); err != nil {
 		return tx, err
+	}
+	if shell != nil {
+		if _, err = shellProcess(shell.live, shell.product, true); err != nil {
+			return tx, err
+		}
+		if err = shell.swap(); err != nil {
+			return tx, err
+		}
 	}
 	if err = e.activateGeneration(next); err != nil {
 		return tx, err
@@ -269,6 +281,11 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 	}
 	if err = e.Runtime.StartAndCheck(next, restart); err != nil {
 		return tx, err
+	}
+	if shell != nil && shell.running {
+		if err = launchShell(shell.live, shell.product); err != nil {
+			return tx, err
+		}
 	}
 	if owner == OpenWrtOwnerStandaloneTgz {
 		if err = SaveInstallReceiptV2(e.Root, InstallReceiptV2{Edition: inferEditionFromPackages(next.Packages), InstallMode: "openwrt", Owner: owner, Target: e.Target, Generation: next.ID}); err != nil {
@@ -388,6 +405,9 @@ func (e ExecutorV2) restore(tx *TransactionV2) error {
 		if err = e.Runtime.StartAndCheck(old, tx.Services); err != nil {
 			return err
 		}
+	}
+	if err := e.restoreShell(*tx); err != nil {
+		return err
 	}
 	return e.record(tx, "ROLLED_BACK")
 }

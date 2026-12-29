@@ -374,7 +374,7 @@ func cmdUpdate(args []string) int {
 			}
 			if !opts.silent {
 				if opts.component == "mynet" && reason == "已是最新" {
-					fmt.Printf("up to date: %s\n", curVer)
+					fmt.Printf("Agent up to date: %s\n", curVer)
 				} else {
 					fmt.Printf("%s: %s（当前 %s）\n", comp, reason, curVer)
 				}

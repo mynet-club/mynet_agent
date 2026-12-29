@@ -110,7 +110,7 @@ func TestOnlineBootstrapPrecedesFirstInstall(t *testing.T) {
 	in.UpdaterVersion = "1.1.6"
 	in.Installed["mynet-updater"] = InstalledPackageV2{Version: in.UpdaterVersion, Manifest: &PackageManifestV2{Package: "mynet-updater", Version: in.UpdaterVersion}}
 	in.Candidates["mynet-updater"] = []CandidateV2{{Version: UpdaterVersionV2, Channel: "beta", BuildID: "upd", Target: in.Target, Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0"}}}
-	if p := PlanUpgradeV2(in); len(p.Changes) != 1 || p.Changes[0].Package != "mynet-updater" || p.Changes[0].To != "1.1.7" {
+	if p := PlanUpgradeV2(in); len(p.Changes) != 1 || p.Changes[0].Package != "mynet-updater" || p.Changes[0].To != UpdaterVersionV2 {
 		t.Fatalf("bootstrap %+v", p)
 	}
 }

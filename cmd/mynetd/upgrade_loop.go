@@ -370,6 +370,9 @@ func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello) ([]loca
 			continue
 		}
 		ver := strings.TrimPrefix(strings.TrimSpace(rel.Version), "v")
+		if item.key == "desktop_shell" || item.key == "tray" {
+			ver = strings.TrimSuffix(ver, "+online.1")
+		}
 		if ver == "" {
 			continue
 		}

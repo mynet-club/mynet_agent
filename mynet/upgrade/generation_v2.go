@@ -12,7 +12,7 @@ import (
 )
 
 // UpdaterVersionV2 is the current mynet-updater protocol and binary version.
-const UpdaterVersionV2 = "1.1.7"
+const UpdaterVersionV2 = "1.1.8"
 
 type ReleaseV2 struct {
 	BuildID        string `json:"build_id"`
@@ -139,15 +139,17 @@ func saveJSONV2(path string, v any) error {
 }
 
 type TransactionV2 struct {
-	ID       string    `json:"transaction_id"`
-	Key      string    `json:"idempotency_key"`
-	Plan     string    `json:"plan_id"`
-	Phase    string    `json:"phase"`
-	Old      string    `json:"previous"`
-	Next     string    `json:"generation"`
-	Services []string  `json:"services"`
-	Reason   string    `json:"reason,omitempty"`
-	Updated  time.Time `json:"updated_at"`
+	Shell        string    `json:"shell,omitempty"`
+	ShellRunning bool      `json:"shell_running,omitempty"`
+	ID           string    `json:"transaction_id"`
+	Key          string    `json:"idempotency_key"`
+	Plan         string    `json:"plan_id"`
+	Phase        string    `json:"phase"`
+	Old          string    `json:"previous"`
+	Next         string    `json:"generation"`
+	Services     []string  `json:"services"`
+	Reason       string    `json:"reason,omitempty"`
+	Updated      time.Time `json:"updated_at"`
 }
 
 func StatusV2(root string) (TransactionV2, error) {

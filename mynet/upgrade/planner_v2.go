@@ -295,7 +295,7 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 				p.Availability = "updates_available"
 			}
 			m := projectedManifest(name, c)
-			if ValidateInstallRequirementsV2(&m, in.UpdaterVersion, nil) != nil || c.Install.RebootRequired || name == "mynet-desktop" || name == "mynet-tray" || name == "luci-app-mynet" {
+			if ValidateInstallRequirementsV2(&m, in.UpdaterVersion, nil) != nil || c.Install.RebootRequired || name == "luci-app-mynet" || (isShell(name) && !onlineShellCandidate(in, c)) {
 				continue
 			}
 			options[name] = append(options[name], c)

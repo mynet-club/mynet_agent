@@ -28,7 +28,8 @@ func run(args []string, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var spec upgrade.PackageBuildSpecV2
 	var payload, out, channel, keyFile, sums, guiCommit, shellSource string
-	var rescueOnly bool
+	var rescueOnly, online bool
+	fs.BoolVar(&online, "online-shell", false, "include signed native shell payload for updater >=1.1.8")
 	fs.StringVar(&spec.Package, "package", "", "logical product ID")
 	fs.StringVar(&spec.Version, "version", "", "package version")
 	fs.StringVar(&spec.BuildID, "build-id", "", "unique build attempt identifier")
@@ -52,6 +53,12 @@ func run(args []string, stderr io.Writer) int {
 	if fs.NArg() != 0 || (payload == "" && shellSource == "") || out == "" || keyFile == "" {
 		fs.Usage()
 		return 2
+	}
+	if online {
+		if (spec.Package != "mynet-desktop" && spec.Package != "mynet-tray") || shellSource == "" || channel != "beta" {
+			return 2
+		}
+		spec.Install.MinUpdaterVersion = "1.1.8"
 	}
 	if err := pack(spec, payload, out, channel, keyFile, sums, guiCommit, shellSource, rescueOnly); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -108,8 +115,15 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 		defer os.RemoveAll(genPayload)
 		payload = genPayload
 	}
+	online := spec.Install.MinUpdaterVersion == "1.1.8"
 	if err := setContract(&spec, payload, sums, guiCommit, shellSource, rescueOnly); err != nil {
 		return err
+	}
+	if online {
+		spec.Install.MinUpdaterVersion = "1.1.8"
+		if err := copyShellPayload(spec, payload, shellSource); err != nil {
+			return err
+		}
 	}
 	key, err := upgrade.LoadKeyFile(keyFile)
 	if err != nil {
@@ -214,6 +228,11 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 				spec.Sources["mynet_xfer"] = sha
 				spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0", Features: []string{"xfer"}}
 			}
+		}
+		if spec.Target.OS == "darwin" || spec.Target.OS == "windows" {
+			api := spec.Provides["localapi"]
+			api.Features = append(api.Features, "shell_update")
+			spec.Provides["localapi"] = api
 		}
 	case "mynet-updater":
 		programs = []string{"mynet-updater"}
@@ -441,7 +460,7 @@ func prepareNativeIdentity(spec upgrade.PackageBuildSpecV2, payload, shellSource
 				return fmt.Errorf("read app Info.plist: %w", err)
 			}
 			plistVersion = extractPlistString(string(plistBytes), "CFBundleShortVersionString")
-			if plistVersion != spec.Version {
+			if plistVersion != strings.TrimSuffix(spec.Version, "+online.1") {
 				return fmt.Errorf("Info.plist CFBundleShortVersionString %q != package version %q", plistVersion, spec.Version)
 			}
 			binaryPath = filepath.Join(shellSource, "Contents", "MacOS", "mynet-desktop")
@@ -449,6 +468,17 @@ func prepareNativeIdentity(spec upgrade.PackageBuildSpecV2, payload, shellSource
 	case "mynet-tray":
 		if spec.Target.OS != "darwin" && spec.Target.OS != "windows" {
 			return fmt.Errorf("mynet-tray only supports darwin/windows, got %s", spec.Target.OS)
+		}
+		if spec.Target.OS == "darwin" && info.IsDir() {
+			plist, err := os.ReadFile(filepath.Join(shellSource, "Contents", "Info.plist"))
+			if err != nil {
+				return err
+			}
+			plistVersion = extractPlistString(string(plist), "CFBundleShortVersionString")
+			if plistVersion != strings.TrimSuffix(spec.Version, "+online.1") {
+				return fmt.Errorf("tray version mismatch")
+			}
+			binaryPath = filepath.Join(shellSource, "Contents", "MacOS", "MyNet")
 		}
 	case "luci-app-mynet":
 		if spec.Target.OS != "openwrt" {
@@ -550,4 +580,41 @@ func extractPlistString(plist, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(rest[:end])
+}
+
+// Keep executable bytes non-executable in the signed store. Only the native
+// activation path can materialize them at a fixed, edition-specific location.
+func copyShellPayload(s upgrade.PackageBuildSpecV2, root, src string) error {
+	dir := filepath.Join(root, "shell")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		return err
+	}
+	files := map[string]string{"binary": src}
+	if s.Target.OS == "darwin" {
+		exe := "mynet-desktop"
+		if s.Package == "mynet-tray" {
+			exe = "MyNet"
+		}
+		for name, path := range map[string]string{"binary": "MacOS/" + exe, "info": "Info.plist", "icon": "Resources/AppIcon.icns", "seal": "_CodeSignature/CodeResources"} {
+			files[name] = filepath.Join(src, "Contents", path)
+		}
+	}
+	for name, p := range files {
+		if err := requireRegular(p); err != nil {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(dir, name), b, 0644); err != nil {
+			return err
+		}
+	}
+	meta := filepath.Join(root, "meta", "shell-identity.json")
+	b, err := os.ReadFile(meta)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(meta, []byte(strings.Replace(string(b), `"native_installer"`, `"online_shell"`, 1)), 0644)
 }
