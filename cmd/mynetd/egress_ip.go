@@ -41,8 +41,25 @@ func (c *egressIPCache) Update(newIP string) (bool, string) {
 	return true, old
 }
 
+// isIgnoredLocalInterface 判断接口是否属于隧道、容器或虚拟化桥接网卡。
+// 这些虚拟接口的创建/销毁/闪断不代表宿主机物理出口变更，不应触发 gnb 服务重载。
+func isIgnoredLocalInterface(iface net.Interface) bool {
+	name := strings.ToLower(strings.TrimSpace(iface.Name))
+	for _, prefix := range []string{
+		"utun", "tun", "tap", "gnb", "wg",
+		"docker", "br-", "veth", "virbr", "cni", "flannel", "podman",
+		"bridge", "vmenet", "vmnet", "vboxnet",
+		"awdl", "llw", "anpi",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return isPlatformTunnel(iface)
+}
+
 // collectLocalNonLoopbackIPs 供 deviceinfo 与出口变更监测共用。
-// 隧道自身的创建与销毁不能再次触发服务重载。
+// 隧道及虚拟化/容器桥接接口的创建与销毁不能再次触发服务重载。
 func collectLocalNonLoopbackIPs() []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -54,11 +71,7 @@ func collectLocalNonLoopbackIPs() []string {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		name := strings.ToLower(iface.Name)
-		if strings.HasPrefix(name, "utun") || strings.HasPrefix(name, "tun") ||
-			strings.HasPrefix(name, "gnb") || strings.HasPrefix(name, "wg") ||
-			strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") ||
-			isPlatformTunnel(iface) {
+		if isIgnoredLocalInterface(iface) {
 			continue
 		}
 		addrs, err := iface.Addrs()
