@@ -48,6 +48,9 @@ func controlV2(action, unit string) error {
 
 	service, err := manager.OpenService(unit)
 	if err != nil {
+		if unit == "mynet_gnb" && errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return controlDetachedGNB(action)
+		}
 		if action == "is-active" || action == "stop" {
 			return ErrUnitInactiveV2
 		}
