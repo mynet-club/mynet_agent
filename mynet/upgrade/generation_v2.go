@@ -140,6 +140,7 @@ func saveJSONV2(path string, v any) error {
 
 type TransactionV2 struct {
 	Shell        string    `json:"shell,omitempty"`
+	ShellSession uint32    `json:"shell_session,omitempty"`
 	ShellRunning bool      `json:"shell_running,omitempty"`
 	ID           string    `json:"transaction_id"`
 	Key          string    `json:"idempotency_key"`

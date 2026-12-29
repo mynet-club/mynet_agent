@@ -209,7 +209,7 @@ func (e ExecutorV2) prepareShell(tx *TransactionV2, old, next GenerationV2, chan
 	if err = verifyNativeShell(s.stage, tx.Shell, strings.TrimSuffix(r.Version, "+online.1")); err != nil {
 		return nil, err
 	}
-	s.running, err = shellProcess(s.live, s.product, false)
+	s.running, err = shellProcess(s.live, s.product, false, &tx.ShellSession)
 	tx.ShellRunning = s.running
 	return &s, err
 }
@@ -223,7 +223,7 @@ func (e ExecutorV2) restoreShell(tx TransactionV2) error {
 		return err
 	}
 	if _, err = os.Lstat(s.backup); err == nil {
-		if _, err = shellProcess(s.live, s.product, true); err != nil {
+		if _, err = shellProcess(s.live, s.product, true, &tx.ShellSession); err != nil {
 			return err
 		}
 		if err = s.undo(); err != nil {
@@ -233,7 +233,7 @@ func (e ExecutorV2) restoreShell(tx TransactionV2) error {
 		return err
 	}
 	if s.running {
-		return launchShell(s.live, s.product)
+		return launchShell(s.live, s.product, &tx.ShellSession)
 	}
 	return nil
 }

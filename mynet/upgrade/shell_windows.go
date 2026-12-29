@@ -3,6 +3,7 @@ package upgrade
 import (
 	"debug/pe"
 	"errors"
+	"github.com/mynet-club/mynet_agent/internal/interactive"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"os"
@@ -40,7 +41,18 @@ func verifyNativeShell(path, product, version string) error {
 	}
 	return nil
 }
-func shellProcess(path, product string, stop bool) (bool, error) {
+
+func checkSession(id uint32) error {
+	active, err := interactive.Active()
+	if err != nil {
+		return err
+	}
+	if active != id {
+		return errors.New("shell session changed")
+	}
+	return nil
+}
+func shellProcess(path, product string, stop bool, expected *uint32) (bool, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return false, err
@@ -71,9 +83,13 @@ func shellProcess(path, product string, stop bool) (bool, error) {
 			continue
 		}
 		var session uint32
-		if e = windows.ProcessIdToSessionId(p.ProcessID, &session); e != nil || session != windows.WTSGetActiveConsoleSessionId() {
+		if e = windows.ProcessIdToSessionId(p.ProcessID, &session); e != nil || (*expected != 0 && session != *expected) || (stop && *expected == 0) {
 			return false, errors.New("shell in another session")
 		}
+		if e = checkSession(session); e != nil {
+			return false, e
+		}
+		*expected = session
 		found = true
 		if stop {
 			if e = windows.TerminateProcess(h, 0); e != nil {
@@ -89,12 +105,15 @@ func shellProcess(path, product string, stop bool) (bool, error) {
 	}
 	return found, nil
 }
-func launchShell(path, product string) error {
-	if up, err := shellProcess(path, product, false); err != nil || up {
+func launchShell(path, product string, expected *uint32) error {
+	if up, err := shellProcess(path, product, false, expected); err != nil || up {
+		return err
+	}
+	if err := checkSession(*expected); err != nil {
 		return err
 	}
 	var token windows.Token
-	if err := windows.WTSQueryUserToken(windows.WTSGetActiveConsoleSessionId(), &token); err != nil {
+	if err := windows.WTSQueryUserToken(*expected, &token); err != nil {
 		return err
 	}
 	defer token.Close()
@@ -114,7 +133,7 @@ func launchShell(path, product string) error {
 	defer windows.CloseHandle(pi.Process)
 	defer windows.CloseHandle(pi.Thread)
 	time.Sleep(2 * time.Second)
-	if up, _ := shellProcess(path, product, false); !up {
+	if up, _ := shellProcess(path, product, false, expected); !up {
 		return errors.New("application failed to restart")
 	}
 	return nil

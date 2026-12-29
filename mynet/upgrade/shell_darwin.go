@@ -44,7 +44,7 @@ func consoleUID() (string, error) {
 	}
 	return strconv.Itoa(int(uid)), nil
 }
-func shellProcess(path, product string, stop bool) (bool, error) {
+func shellProcess(path, product string, stop bool, expected *uint32) (bool, error) {
 	exe := shellFile(path, shellFiles("darwin", product)["binary"])
 	out, err := exec.Command("/bin/ps", "-axww", "-o", "uid=,pid=,comm=").Output()
 	if err != nil {
@@ -84,8 +84,8 @@ func shellProcess(path, product string, stop bool) (bool, error) {
 	}
 	return found, nil
 }
-func launchShell(path, product string) error {
-	if up, err := shellProcess(path, product, false); err != nil || up {
+func launchShell(path, product string, expected *uint32) error {
+	if up, err := shellProcess(path, product, false, expected); err != nil || up {
 		return err
 	}
 	uid, err := consoleUID()
@@ -97,9 +97,9 @@ func launchShell(path, product string) error {
 	}
 	for i := 0; i < 40; i++ {
 		time.Sleep(250 * time.Millisecond)
-		if up, _ := shellProcess(path, product, false); up {
+		if up, _ := shellProcess(path, product, false, expected); up {
 			time.Sleep(time.Second)
-			if ok, _ := shellProcess(path, product, false); ok {
+			if ok, _ := shellProcess(path, product, false, expected); ok {
 				return nil
 			}
 		}

@@ -263,7 +263,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 		return tx, err
 	}
 	if shell != nil {
-		if _, err = shellProcess(shell.live, shell.product, true); err != nil {
+		if _, err = shellProcess(shell.live, shell.product, true, &tx.ShellSession); err != nil {
 			return tx, err
 		}
 		if err = shell.swap(); err != nil {
@@ -283,7 +283,7 @@ func (e ExecutorV2) execute(files []string, p *PlanV2, s *IndexSnapshotV2, key, 
 		return tx, err
 	}
 	if shell != nil && shell.running {
-		if err = launchShell(shell.live, shell.product); err != nil {
+		if err = launchShell(shell.live, shell.product, &tx.ShellSession); err != nil {
 			return tx, err
 		}
 	}
