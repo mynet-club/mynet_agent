@@ -253,6 +253,16 @@ func TestUpgradeManager_StatusPopulatesV2PackagesAndBundleVersion(t *testing.T) 
 	if len(rows) != len(want) || rows[0].Name != "desktop_shell" || rows[0].ActualVersion != "0.5.0-rc.14" {
 		t.Fatalf("after daemon restart: %+v", rows)
 	}
+	for _, edition := range []string{"mynet", "mynet-lite"} {
+		if err := upgrade.SaveInstallReceiptV2(v2Root, upgrade.InstallReceiptV2{
+			Edition: edition, InstallMode: "native-v2", Owner: "native-installer", Generation: "gen-rc16",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := mgr.Status().AgentProduct; got != edition {
+			t.Fatalf("native product %q, want %q", got, edition)
+		}
+	}
 	for _, edition := range []string{"mynet-lite", "mynet-cli"} {
 		if err := upgrade.SaveInstallReceiptV2(v2Root, upgrade.InstallReceiptV2{
 			Edition: edition, NativeVersion: "v0.5.0-rc.16", InstallMode: "native-v2", Owner: "native-installer",

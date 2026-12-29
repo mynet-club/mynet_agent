@@ -261,7 +261,13 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 		if v2Root == "" {
 			v2Root = upgrade.InstallRootV2()
 		}
-		v2Comps, v2ProductVer, v2InstallMode := buildV2ComponentStatuses(v2Root, helloCopy)
+		receipt, _ := upgrade.LoadInstallReceiptV2(v2Root)
+		v2Comps, v2ProductVer, v2InstallMode := buildV2ComponentStatuses(v2Root, helloCopy, receipt)
+		// Desktop and Lite share the same embedded daemon. Its build tags
+		// cannot distinguish the installed product reported to the WebUI.
+		if len(v2Comps) > 0 && receipt.InstallMode == "native-v2" && (receipt.Edition == "mynet" || receipt.Edition == "mynet-lite") {
+			agentProd = receipt.Edition
+		}
 		if len(v2Comps) > 0 {
 			// Keep installer diagnostics, but report versions from the active generation.
 			for _, row := range v2Comps {
@@ -326,11 +332,10 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 // buildV2ComponentStatuses projects active v2 generation packages and install
 // receipt metadata into read-only component rows so GUI/Desktop dialogs display
 // every installed small package alongside the bundle baseline version.
-func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello) ([]localapi.UpgradeManifestComponentStatus, string, string) {
+func buildV2ComponentStatuses(v2Root string, hello *upgrade.ClientHello, receipt upgrade.InstallReceiptV2) ([]localapi.UpgradeManifestComponentStatus, string, string) {
 	if strings.TrimSpace(v2Root) == "" {
 		return nil, "", ""
 	}
-	receipt, _ := upgrade.LoadInstallReceiptV2(v2Root)
 	nativeVer := strings.TrimPrefix(strings.TrimSpace(receipt.NativeVersion), "v")
 	installMode := strings.TrimSpace(receipt.InstallMode)
 	gen, err := upgrade.LoadGenerationV2(v2Root)
