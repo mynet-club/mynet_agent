@@ -173,6 +173,10 @@ func TestLegacyModeFileMigratesIntoConf(t *testing.T) {
 
 func TestReadActiveSourceDoesNotMigrate(t *testing.T) {
 	s := newTestStore(t)
+	intent := domain.NewLocalIntent(domain.DriverTypeGNB, "n1", "10.0.0.1/32")
+	if err := s.SaveLocalIntent(&intent); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.UseLocal(); err != nil {
 		t.Fatal(err)
 	}
