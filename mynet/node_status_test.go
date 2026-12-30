@@ -3,6 +3,7 @@ package mynet
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -335,7 +336,7 @@ func TestNodeStatusPeerRowUnrouted(t *testing.T) {
 	}
 }
 
-// 链路态来自 gnb_ctl，不是瞎猜。gnb_ctl 不可用时必须留 unknown。
+// 链路态来自 gnb.map，无法读取时必须留 unknown。
 func TestNodeStatusPeerLinkFromGnbCtl(t *testing.T) {
 	f := newFixture(t)
 	f.write("conf/mynet.conf", "NODE_ID=1001\n")
@@ -390,7 +391,7 @@ func TestNodeStatusPeerLinkUnknownWhenNoCtl(t *testing.T) {
 	p.gnbPeerLinks = func(string) map[int64]PeerLinkInfo { return nil }
 	st := computeNodeStatus(p)
 	if st.Peers[1].Link != "unknown" {
-		t.Fatalf("gnb_ctl 不可用时必须 unknown，不能编，got %q", st.Peers[1].Link)
+		t.Fatalf("gnb.map 不可用时必须 unknown，got %q", st.Peers[1].Link)
 	}
 }
 
@@ -511,4 +512,20 @@ func TestNodeStatusExcludesSubnetRoutesFromPeerCountsButStillChecksThem(t *testi
 	if len(st2.MissingRoutes) != 1 || st2.MissingRoutes[0] != "10.60.2.128/25" {
 		t.Fatalf("missing_routes=%v want [10.60.2.128/25]", st2.MissingRoutes)
 	}
+}
+
+// Historical text fixture for comparison with native interface counters.
+func parseNetstatIfaceBytes(out, iface string) (rx, tx int64, mtu int, ok bool) {
+	for _, ln := range strings.Split(out, "\n") {
+		f := strings.Fields(ln)
+		if len(f) < 9 || f[0] != iface || !strings.HasPrefix(f[2], "<Link") {
+			continue
+		}
+		mtu, _ = strconv.Atoi(f[1])
+		// <Link> 行无 Address：Ipkts Ierrs Ibytes Opkts Oerrs Obytes = f[3..8]
+		rx, _ = strconv.ParseInt(f[5], 10, 64)
+		tx, _ = strconv.ParseInt(f[8], 10, 64)
+		return rx, tx, mtu, true
+	}
+	return 0, 0, 0, false
 }

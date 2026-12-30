@@ -4,21 +4,17 @@ import (
 	"math"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // collectSystemMetrics 系统指标。实现按平台分支。
-//
-// ⚠️ 这些采集**只在 mynet（执行器）里**，不进 mynetd —— AGENTS.md §1.2：
-// mynetd 是纯通信层，探测/解析一律归执行器。
 func collectSystemMetrics(m *Metrics) {
 	m.Hostname, _ = os.Hostname()
 	// InterfaceUp 跨平台，用标准库数，不必去解析 ip / ifconfig 的文本输出
 	m.System.InterfaceUp = countUpInterfaces()
-	// 磁盘同理跨平台（df 在 linux/darwin 都有，且 -P 的输出格式一致）
+
 	m.System.DiskUsedPercent = diskUsedPercent("/")
 	collectPlatformSystemMetrics(m)
 }
@@ -45,12 +41,15 @@ func countUpInterfaces() int {
 // 单次读没有意义 —— 那里的 jiffies 是**自开机累计值**，必须两次采样才能得到
 // 「这段时间的占用率」。间隔 200ms：再短噪声大，再长拖慢命令。
 func linuxCPUPercent() float64 {
-	a, ok := readCPUJiffies()
+	return sampleCPU(readCPUJiffies)
+}
+func sampleCPU(read func() (cpuJiffies, bool)) float64 {
+	a, ok := read()
 	if !ok {
 		return 0
 	}
 	time.Sleep(200 * time.Millisecond)
-	b, ok := readCPUJiffies()
+	b, ok := read()
 	if !ok {
 		return 0
 	}
@@ -95,130 +94,6 @@ func readCPUJiffies() (cpuJiffies, bool) {
 	return cpuJiffies{}, false
 }
 
-// collectDarwinSystemMetrics 用 sysctl / vm_stat / top 真读。
-//
-// 早先这里是空壳：读一个**根本不存在的** `/var/run/system_info`，然后 `_ = b`
-// 把内容丢掉，只留一句「darwin metrics 为精简实现」的 note。于是 macOS 上
-// `mynet metrics` 的系统段恒为全 0 —— 而开发机恰好就是 macOS，
-// 所以这个「全 0」一直摆在眼前却没人当回事。
-
-// darwinMemUsedMB = (active + wired + 压缩器占用) × page size，数据来自 vm_stat。
-// 口径对齐「活动监视器」的已用内存：不含 free / inactive / speculative。
-// 注意用 `Pages occupied by compressor`（实际占的物理页），
-// 不是 `Pages stored in compressor`（被压缩的逻辑页数，会大好几倍）。
-func darwinMemUsedMB() uint64 {
-	out, err := exec.Command("vm_stat").Output()
-	if err != nil {
-		return 0
-	}
-	text := string(out)
-	pageSize := uint64(0)
-	if i := strings.Index(text, "page size of "); i >= 0 {
-		pageSize = leadingUint(text[i+len("page size of "):])
-	}
-	if pageSize == 0 {
-		return 0 // 拿不到页大小就不要瞎算，宁可报 0
-	}
-	var active, wired, compressed uint64
-	for _, line := range splitLines(text) {
-		v := uintAfterColon(line)
-		switch {
-		case strings.HasPrefix(line, "Pages active:"):
-			active = v
-		case strings.HasPrefix(line, "Pages wired down:"):
-			wired = v
-		case strings.HasPrefix(line, "Pages occupied by compressor:"):
-			compressed = v
-		}
-	}
-	return (active + wired + compressed) * pageSize / 1024 / 1024
-}
-
-// darwinLoad1 解析 `sysctl -n vm.loadavg` → "{ 3.73 4.74 5.24 }"，取第一个。
-func darwinLoad1() float64 {
-	out, err := exec.Command("sysctl", "-n", "vm.loadavg").Output()
-	if err != nil {
-		return 0
-	}
-	f := strings.Fields(strings.Trim(string(out), "{} \n"))
-	if len(f) == 0 {
-		return 0
-	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return v
-}
-
-// darwinUptimeSec = now - kern.boottime 的 sec 字段。
-// 输出形如 "{ sec = 1790079305, usec = 142118 } Tue Sep 22 20:15:05 2026"。
-func darwinUptimeSec() int64 {
-	out, err := exec.Command("sysctl", "-n", "kern.boottime").Output()
-	if err != nil {
-		return 0
-	}
-	s := string(out)
-	i := strings.Index(s, "sec = ")
-	if i < 0 {
-		return 0
-	}
-	rest := s[i+len("sec = "):]
-	if j := strings.IndexAny(rest, ",} "); j >= 0 {
-		rest = rest[:j]
-	}
-	sec, err := strconv.ParseInt(rest, 10, 64)
-	if err != nil {
-		return 0
-	}
-	if up := time.Now().Unix() - sec; up > 0 {
-		return up
-	}
-	return 0
-}
-
-// darwinCPUPercent 用 `top -l 2 -n 0 -s 0` 取**第二次**采样。
-//
-// 为什么是第二次：top 第一行 CPU usage 是自开机以来的平均，不是当前值 ——
-// 取第一次会得到一个几乎不动的数。
-// 为什么不用 `ps -A -o %cpu` 求和：macOS 的 ps %cpu 是**进程生命周期内的平均**，
-// 长期运行的进程会把值拉平，测不出当前负载。
-// 代价：这条命令约 1 秒（`-s 0` 已是能拿到的最快间隔，实测 1.03s）。
-// 心跳间隔通常 30s 以上，占比可接受；将来若要更快，得改用 Mach 的
-// host_statistics（需引入 golang.org/x/sys），本次没有为了省这一秒加依赖。
-func darwinCPUPercent() float64 {
-	out, err := exec.Command("top", "-l", "2", "-n", "0", "-s", "0").Output()
-	if err != nil {
-		return 0
-	}
-	var last string
-	for _, line := range splitLines(string(out)) {
-		if strings.HasPrefix(line, "CPU usage:") {
-			last = line // 取最后一次
-		}
-	}
-	if last == "" {
-		return 0
-	}
-	var user, sys float64
-	for _, part := range strings.Split(strings.TrimPrefix(last, "CPU usage:"), ",") {
-		f := strings.Fields(part)
-		if len(f) < 2 {
-			continue
-		}
-		v, err := strconv.ParseFloat(strings.TrimSuffix(f[0], "%"), 64)
-		if err != nil {
-			continue
-		}
-		switch f[1] {
-		case "user":
-			user = v
-		case "sys":
-			sys = v
-		}
-	}
-	return round2(user + sys)
-}
-
-// round2 保留两位小数。不 round 的话浮点加法会留下
-// `27.840000000000003` 这种尾巴，而它会原样进 JSON、进心跳、进后端的 Redis。
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
 
 // uintAfterColon 取冒号后的第一段数字（"Pages active:   257583." → 257583）。
@@ -243,37 +118,6 @@ func leadingUint(s string) uint64 {
 	return v
 }
 
-// diskUsedPercent 用 `df -P -k <path>` 取已用百分比。
-//
-// 为什么用 `-P`：POSIX 格式**保证一行一个挂载点**。不加它时，设备名过长会被
-// 折行（macOS 上很常见），按行解析就会读到半截。
-// 为什么不用 syscall.Statfs：字段类型在 linux（int64）与 darwin（uint32）之间
-// 不一致，要么上 build tag 要么上 x/sys；一条 df 换掉这些复杂度是划算的。
-// Windows 没有 df，走 CIM（Win32_LogicalDisk）—— 见 windowsDiskUsedPercent。
-func diskUsedPercent(path string) float64 {
-	if p := diskUsedPercentOS(path); p >= 0 {
-		return p
-	}
-	out, err := exec.Command("df", "-P", "-k", path).Output()
-	if err != nil {
-		return 0
-	}
-	lines := splitLines(string(out))
-	if len(lines) < 2 {
-		return 0
-	}
-	// 表头: Filesystem 1024-blocks Used Available Capacity Mounted on
-	f := strings.Fields(lines[1])
-	if len(f) < 5 {
-		return 0
-	}
-	v, err := strconv.ParseFloat(strings.TrimSuffix(f[4], "%"), 64)
-	if err != nil {
-		return 0
-	}
-	return round2(v)
-}
-
 func splitLines(s string) []string {
 	var out []string
 	start := 0
@@ -289,8 +133,7 @@ func splitLines(s string) []string {
 	return out
 }
 
-// collectVPNMetrics 从各驱动只读接口收集（wg show / gnb_ctl -s）。
-// 解析也只在 mynet，不进 mynetd。
+// collectVPNMetrics reads native WireGuard and GNB snapshots.
 func collectVPNMetrics(m *Metrics) {
 	if ms := probeWireGuard(); len(ms) > 0 {
 		m.VPN = append(m.VPN, ms...)

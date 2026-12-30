@@ -1,0 +1,10 @@
+// Compile with the target toolchain and -I <release-source>/src.
+// Inspect the layout array in the object file when cross-compiling.
+#include <stddef.h>
+#include "gnb_node_type.h"
+#define O(x) offsetof(gnb_node_t, x)
+const unsigned layout[] = {
+ sizeof(gnb_node_t), O(uuid64), O(in_bytes), O(out_bytes), O(tun_addr4), O(tun_ipv6_addr),
+ O(ping_ts_sec), O(udp_addr_status), O(addr4_ping_latency_usec), O(addr4_update_ts_sec),
+ O(addr6_update_ts_sec), O(last_relay_nodeid), O(last_relay_node_ts_sec), O(relay_receive_ts_sec)
+};

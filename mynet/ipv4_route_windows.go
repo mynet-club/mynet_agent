@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -31,9 +32,10 @@ func readIPv4ForwardTable() []byte {
 	return nil
 }
 
-func statusRouteProbes() (func(string) bool, func(string) bool) {
-	exists := ipv4RouteProbe(readIPv4ForwardTable)
-	return exists, exists
+func statusRouteProbes() (func(string) bool, func(string) bool, func() string) {
+	read := sync.OnceValue(readIPv4ForwardTable)
+	exists := ipv4RouteProbe(read)
+	return exists, exists, func() string { return windowsRouteText(read()) }
 }
 
 func osRouteExists(dest string) bool {
@@ -45,8 +47,7 @@ func localRouteExists(host string) bool {
 }
 
 // Windows does not support the BSD netstat/route switches. Read MIB_IPFORWARDROW directly.
-func dumpSystemRoutes() string {
-	b := readIPv4ForwardTable()
+func windowsRouteText(b []byte) string {
 	if len(b) < 4 {
 		return ""
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynet/driver/gnbmap"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 	"github.com/mynet-club/mynet_agent/shared/utils"
@@ -82,48 +83,8 @@ func defaultGnbConfDir(nodeID int64) string {
 
 func (d *GNBDriver) GetDriverType() domain.VPNDriverType { return domain.DriverTypeGNB }
 
-// gnbCtlStatusArgs 返回读取状态所需的完整参数。
-//
-// ⚠️ 三个 flag 缺一不可，而且**不能只看退出码**：
-//   - 缺 `-b <conf>/gnb.map`：gnb_ctl 只打印 usage 就 **exit 0**（实测），
-//     于是「可用」恒为真，而 GetAllPeers 会把那段 usage 文本当状态解析出 0 个 peer
-//   - 缺 `-c`：只输出头部（conf_dir / node_num / wan*_port），**没有任何 node 段**
-//   - map 是 0600 root:root（gnb 以 root 跑）：非 root 读到
-//     `open ctl block error`，而 gnb_ctl **仍然 exit 0**
-//
-// 所以这里用「输出里必须有 node_num[ 这一行」作为真的读到了状态的判据 ——
-// 它是 gnb_ctl_dump_status 的头部字段（gnb_ctl_dump.c），usage 与错误信息里都没有。
-func (d *GNBDriver) gnbCtlStatusArgs() []string {
-	return []string{"-b", d.ConfDir + "/gnb.map", "-c", "-s"}
-}
-
-func (d *GNBDriver) ctlStatus() (string, error) {
-	out, err := d.Exec(d.gnbCtlBinary(), d.gnbCtlStatusArgs()...)
-	if err != nil {
-		return "", fmt.Errorf("gnb_ctl %v: %w", d.gnbCtlStatusArgs(), err)
-	}
-	s := string(out)
-	if !strings.Contains(s, "node_num[") {
-		return "", fmt.Errorf("gnb_ctl 没有返回状态（退出码 0 但输出不含 node_num[）：%s",
-			firstLine(strings.TrimSpace(s)))
-	}
-
-	return s, nil
-}
-
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i] + "…"
-	}
-	if len(s) > 80 {
-		return s[:80] + "…"
-	}
-
-	return s
-}
-
 func (d *GNBDriver) IsAvailable() bool {
-	_, err := d.ctlStatus()
+	_, err := d.GetAllPeers()
 
 	return err == nil
 }
@@ -160,18 +121,57 @@ func (d *GNBDriver) Capabilities() domain.DriverCaps {
 }
 
 func (d *GNBDriver) Refresh() error {
-	_, err := d.ctlStatus()
+	_, err := d.GetAllPeers()
 
 	return err
 }
 
 func (d *GNBDriver) GetAllPeers() ([]*domain.VPNPeer, error) {
-	out, err := d.ctlStatus()
+	snap, err := gnbmap.Read(filepath.Join(d.ConfDir, "gnb.map"))
 	if err != nil {
 		return nil, err
 	}
+	return snapshotPeers(snap), nil
+}
 
-	return parseGNBStatus(out), nil
+func snapshotPeers(snap gnbmap.Snapshot) []*domain.VPNPeer {
+	now := time.Now().Unix()
+	peers := make([]*domain.VPNPeer, 0, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		peers = append(peers, mapPeer(n, snap.LocalID, now))
+	}
+	return peers
+}
+
+func mapPeer(n gnbmap.Node, local uint64, now int64) *domain.VPNPeer {
+	const (
+		pong4         = 1 << 2
+		pong6         = 1 << 3
+		ingressKnown  = 1 << 8
+		ingressClosed = 1 << 9
+		recovering    = 1 << 10
+		missed        = 3 << 13
+	)
+	p := &domain.VPNPeer{NodeID: int64(n.ID), PeerID: int64(n.ID), IsLocal: n.ID == local,
+		ConnectionStatus: "offline", VirtualIP: n.IPv4.String(), VirtualIP6: n.IPv6.String(),
+		RxBytes: n.In, TxBytes: n.Out, LatencyMs: float64(max(n.LatencyUS, 0)) / 1000,
+		Addr4UpdateTsSec: n.Received4, Addr6UpdateTsSec: n.Received6,
+		ProxyStale: n.Flags&missed == missed, ProxyRecovering: n.Flags&recovering != 0}
+	if n.Flags&ingressKnown != 0 {
+		open := n.Flags&ingressClosed == 0
+		p.ProxyIngressOpen = &open
+	}
+	if !p.IsLocal {
+		if n.Flags&pong4 != 0 {
+			markDirect(p, "direct_ipv4")
+		}
+		if n.Flags&pong6 != 0 {
+			markDirect(p, "direct_ipv6")
+		}
+		// An outgoing ping alone is never evidence of reachability.
+		resolveGNBLink(p, now, n.RelayReceived, true, 0)
+	}
+	return p
 }
 
 func (d *GNBDriver) GetOnlinePeers() ([]*domain.VPNPeer, error) {
@@ -206,15 +206,21 @@ func (d *GNBDriver) GetLocalPeer() (*domain.VPNPeer, error) {
 }
 
 func (d *GNBDriver) GetNetworkSummary() (*domain.VPNNetworkSummary, error) {
-	peers, err := d.GetAllPeers()
+	snap, err := gnbmap.Read(filepath.Join(d.ConfDir, "gnb.map"))
 	if err != nil {
 		return nil, err
 	}
-	on, _ := d.GetOnlinePeers()
+	peers := snapshotPeers(snap)
+	online := 0
+	for _, peer := range peers {
+		if peer.IsOnline() {
+			online++
+		}
+	}
 	return &domain.VPNNetworkSummary{
 		TotalPeers:     len(peers),
-		OnlinePeers:    len(on),
-		IsProcessAlive: d.IsProcessAlive(),
+		OnlinePeers:    online,
+		IsProcessAlive: snapshotAlive(snap),
 		LastUpdate:     time.Now(),
 	}, nil
 }
@@ -527,43 +533,6 @@ func resolveGNBBinary() string {
 	return name // 交给 Spawn 去失败（错误信息里带名字）
 }
 
-// gnbCtlBinary 解析 gnb_ctl 可执行文件。空则 resolveGNBCtlBinary。
-func (d *GNBDriver) gnbCtlBinary() string {
-	if utils.OpenWrtGNBSuiteDir() != "" {
-		return filepath.Join(filepath.Dir(d.gnbBinary()), utils.ExeName("gnb_ctl"))
-	}
-	return resolveGNBCtlBinary()
-}
-
-// resolveGNBCtlBinary 与 resolveGNBBinary 同一优先级：<prefix>/bin 先于 PATH。
-//
-// ⚠️ 不要一上来就 LookPath —— 系统 PATH 里可能是旧 gnb_ctl。旧 ctl 读不懂
-// 新 gnb 的 gnb.map（node_num 恒 0、peer 表空），出口探测与节点链路会把
-// 一切判成不可达，而数据面其实通着（2026-11-18 实机：PATH 命中旧构建，
-// ping 10.182.236.180 正常，GUI 加速页却报「节点不可达」）。
-func resolveGNBCtlBinary() string {
-	name := utils.ExeName("gnb_ctl")
-	if dir := utils.OpenWrtGNBSuiteDir(); dir != "" {
-		return filepath.Join(dir, name)
-	}
-	home := utils.GetMyNetHome()
-	cands := []string{
-		filepath.Join(utils.PrefixBinDir(), name),
-		filepath.Join(home, "driver", "gnb", "bin", name),
-		"/opt/mynet/bin/" + name,
-		"/usr/local/opt/mynet/bin/" + name,
-	}
-	for _, p := range cands {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
-	}
-	if p, err := exec.LookPath(name); err == nil {
-		return p
-	}
-	return name // 交给 Exec 去失败（错误信息里带名字）
-}
-
 // waitAlive 确认进程真的起来了。
 //
 // ⚠️ 「Spawn/systemctl 返回 0」都不代表起来了：
@@ -836,49 +805,24 @@ func parseSameConfdirPidsMulti(out string, confDirs []string, exeNames ...string
 	return pids
 }
 
+// Read-only reports use the driver's 15s keepalive window. Lifecycle
+// operations retain the service manager check to avoid duplicate starts.
+func snapshotAlive(snap gnbmap.Snapshot) bool {
+	now := uint64(time.Now().Unix())
+	return snap.KeepAlive <= now && now-snap.KeepAlive < 15
+}
+
 func (d *GNBDriver) Status() (*domain.DriverStatus, error) {
+	snap, err := gnbmap.Read(filepath.Join(d.ConfDir, "gnb.map"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 	return &domain.DriverStatus{
-		Running: d.IsProcessAlive(),
+		Running: snapshotAlive(snap),
 		NodeID:  strconv.FormatInt(d.NodeID, 10),
 	}, nil
 }
 
-// parseGNBStatus 解析 `gnb_ctl -s` 的输出。
-//
-// 格式取自上游源码 `mynet_gnb/src/src/ctl/gnb_ctl_dump.c:38-180`
-// （`gnb_ctl_dump_status`）—— 不是猜的：
-//
-//	conf->conf_dir[/etc/gnb/conf]
-//	node_num[2]
-//	wan6_port[7676]
-//	wan4_port[7676]
-//
-//	====================
-//	node 1000000000000001
-//	addr4_ping_latency_usec 1234
-//	tun_ipv6 2001:db8::1
-//	tun_ipv4 10.1.0.1
-//	in  4096 (4.000K bytes)
-//	out 2048 (2.000K bytes)
-//	public_key <hex>
-//	ipv6 Direct Point to Point
-//	ipv4 InDirect
-//	ping_ts_sec:1699999999(2026-09-24 10:00:00)
-//	detect_count 5
-//	available_address6:
-//	address ...
-//
-// **peer 的边界是 `node <uuid>` 行**；`====` 只是分隔符，而头部的
-// conf_dir / node_num / wan*_port 不属于任何 peer。
-//
-// 直连判据用 `Direct Point to Point`（源码 gnb_ctl_dump.c:121-135：仅当对应地址族 PONG 位置位才输出）；
-// `InDirect` 仅表示该地址族尚未置位 PONG（未确认直连），不等于已确认中继，单独出现时记为 offline；
-// `Local node` 是本机自己。
-//
-// ⚠️ 早先的实现把**每一行**都当成一个 peer（只按含不含 "PONG" 判状态），于是
-// 两个节点的输出会报出五十多个 peer —— 头部行、分隔行、每个字段行全被算进去。
-// 而它的测试夹具是 `"peer 1 PONG\npeer 2 down\n"`，那**不是 gnb_ctl 的输出格式**。
-// 解析器和测试一起错，所以一直没暴露。夹具现已换成按上游源码逐行推导的真实形状。
 // GNBLinkFreshnessWindowSec 来自 mynet_gnb/src/gnb_node_worker.c：
 // GNB_NODE_PING_INTERVAL_SEC = 37，GNB_NODE_UPDATE_INTERVAL_SEC = 37*2+1 = 75。
 // 超过该窗口未收到对端回包/中继帧时，历史 PONG/延迟均视为过期，不得继续判定已连接。
@@ -887,112 +831,35 @@ const (
 	GNBClockSkewToleranceSec  = 5
 )
 
-func parseGNBStatus(out string) []*domain.VPNPeer {
-	var peers []*domain.VPNPeer
-	var cur *domain.VPNPeer
-	now := time.Now().Unix()
+func resolveGNBLink(cur *domain.VPNPeer, now, relay int64, rxFields bool, sent int64) {
 	fresh := func(ts int64) bool {
 		return ts > 0 && ts <= now+GNBClockSkewToleranceSec && now-ts <= GNBLinkFreshnessWindowSec
 	}
-	var rxFields bool
-	var relay, sent int64
-
-	flush := func() {
-		if cur != nil {
-			if !cur.IsLocal {
-				direct := cur.ConnectionType
-				cur.ConnectionStatus, cur.ConnectionType = "offline", ""
-				if rxFields {
-					if (direct == "direct_ipv4" || direct == "dual_stack") && fresh(cur.Addr4UpdateTsSec) {
-						markDirect(cur, "direct_ipv4")
-						cur.LastSeen = time.Unix(cur.Addr4UpdateTsSec, 0)
-					}
-					if (direct == "direct_ipv6" || direct == "dual_stack") && fresh(cur.Addr6UpdateTsSec) {
-						markDirect(cur, "direct_ipv6")
-						cur.LastSeen = time.Unix(max(cur.LastSeen.Unix(), cur.Addr6UpdateTsSec), 0)
-					}
-				} else if direct != "" && (sent == 0 || fresh(sent)) {
-					// Legacy ctl has PONG bits but no receive timestamps.
-					cur.ConnectionStatus, cur.ConnectionType = "online", direct
-				}
-				if fresh(relay) && relay > cur.LastSeen.Unix() {
-					cur.ConnectionStatus, cur.ConnectionType = "online", "relay"
-					cur.LastSeen = time.Unix(relay, 0)
-				}
-				if !cur.IsOnline() {
-					cur.ConnectionType = "offline"
-				}
-				if cur.ConnectionType != "direct_ipv4" && cur.ConnectionType != "dual_stack" {
-					cur.LatencyMs = 0
-				}
-			}
-			rxFields, relay, sent = false, 0, 0
-			peers = append(peers, cur)
-			cur = nil
-		}
-	}
-
-	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "====") {
-			continue
-		}
-
-		if strings.HasPrefix(line, "node ") {
-			flush()
-			cur = &domain.VPNPeer{ConnectionStatus: "offline"}
-			if n, err := strconv.ParseInt(strings.TrimSpace(line[len("node "):]), 10, 64); err == nil {
-				cur.PeerID = n
-				cur.NodeID = n
-			}
-			continue
-		}
-		if cur == nil {
-			continue // 头部行（conf_dir / node_num / wan*_port）不属于任何 peer
-		}
-
-		switch {
-		case strings.HasPrefix(line, "tun_ipv4 "):
-			cur.VirtualIP = afterKey(line)
-		case strings.HasPrefix(line, "tun_ipv6 "):
-			cur.VirtualIP6 = afterKey(line)
-		case strings.HasPrefix(line, "ipv6 Local node"), strings.HasPrefix(line, "ipv4 Local node"):
-			cur.IsLocal = true
-		case strings.HasPrefix(line, "ipv6 Direct Point to Point"):
-			markDirect(cur, "direct_ipv6")
-		case strings.HasPrefix(line, "ipv4 Direct Point to Point"):
+	direct := cur.ConnectionType
+	cur.ConnectionStatus, cur.ConnectionType = "offline", ""
+	if rxFields {
+		if (direct == "direct_ipv4" || direct == "dual_stack") && fresh(cur.Addr4UpdateTsSec) {
 			markDirect(cur, "direct_ipv4")
-		case strings.HasPrefix(line, "in "), strings.HasPrefix(line, "in  "):
-			cur.RxBytes = firstUint(afterKey(line))
-		case strings.HasPrefix(line, "out "):
-			cur.TxBytes = firstUint(afterKey(line))
-		case strings.HasPrefix(line, "addr4_ping_latency_usec"):
-			// 源码里这行出现两次（:92 空格分隔、:140 冒号分隔），值相同，取第一个
-			if cur.LatencyMs == 0 {
-				cur.LatencyMs = float64(firstUint(afterKey(line))) / 1000
-			}
-		case line == "proxy_stale:1":
-			cur.ProxyStale = true
-		case line == "proxy_recovering:1":
-			cur.ProxyRecovering = true
-		case line == "proxy_ingress:open" || line == "proxy_ingress:closed":
-			open := line == "proxy_ingress:open"
-			cur.ProxyIngressOpen = &open
-		case strings.HasPrefix(line, "ping_ts_sec:"):
-			sent = int64(firstUint(afterKey(line)))
-		case strings.HasPrefix(line, "addr4_update_ts_sec:"):
-			rxFields = true
-			cur.Addr4UpdateTsSec = int64(firstUint(afterKey(line)))
-		case strings.HasPrefix(line, "addr6_update_ts_sec:"):
-			rxFields = true
-			cur.Addr6UpdateTsSec = int64(firstUint(afterKey(line)))
-		case strings.HasPrefix(line, "relay_rx_ts_sec:"):
-			rxFields = true
-			relay = int64(firstUint(afterKey(line)))
+			cur.LastSeen = time.Unix(cur.Addr4UpdateTsSec, 0)
 		}
+		if (direct == "direct_ipv6" || direct == "dual_stack") && fresh(cur.Addr6UpdateTsSec) {
+			markDirect(cur, "direct_ipv6")
+			cur.LastSeen = time.Unix(max(cur.LastSeen.Unix(), cur.Addr6UpdateTsSec), 0)
+		}
+	} else if direct != "" && (sent == 0 || fresh(sent)) {
+		// Legacy ctl has PONG bits but no receive timestamps.
+		cur.ConnectionStatus, cur.ConnectionType = "online", direct
 	}
-	flush()
-	return peers
+	if fresh(relay) && relay > cur.LastSeen.Unix() {
+		cur.ConnectionStatus, cur.ConnectionType = "online", "relay"
+		cur.LastSeen = time.Unix(relay, 0)
+	}
+	if !cur.IsOnline() {
+		cur.ConnectionType = "offline"
+	}
+	if cur.ConnectionType != "direct_ipv4" && cur.ConnectionType != "dual_stack" {
+		cur.LatencyMs = 0
+	}
 }
 
 // markDirect 置为直连在线；v4/v6 都直连时类型是 dual_stack。
@@ -1005,38 +872,6 @@ func markDirect(p *domain.VPNPeer, typ string) {
 		p.ConnectionType = "dual_stack"
 	}
 }
-
-// afterKey 剥掉「key」部分，返回其后的内容。同时吃得下源码里的两种分隔：
-// "tun_ipv4 10.1.0.1"（空格）与 "addr4_ping_latency_usec:1500"（冒号）。
-//
-// ⚠️ 必须先剥 key 再找数字 —— `addr4_ping_latency_usec` 这个**键名里就带 4**，
-// 直接对整行找第一段数字会拿到 4 而不是 1500（这个 bug 是测试抓出来的）。
-func afterKey(line string) string {
-	if i := strings.IndexAny(line, " \t:"); i >= 0 {
-		return strings.TrimSpace(line[i+1:])
-	}
-	return ""
-}
-
-// firstUint 取字符串里第一段连续数字。
-// 配合 afterKey 吃得下 "4096 (4.000K bytes)" 和 "1699999999(2026-...)" 这两种形状。
-func firstUint(s string) uint64 {
-	i := 0
-	for i < len(s) && !isDigit(s[i]) {
-		i++
-	}
-	j := i
-	for j < len(s) && isDigit(s[j]) {
-		j++
-	}
-	if i == j {
-		return 0
-	}
-	n, _ := strconv.ParseUint(s[i:j], 10, 64)
-	return n
-}
-
-func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // RenderGNBNodeConf GnbIntent → node.conf。
 //
@@ -1532,54 +1367,32 @@ func RenderGNBNodeConfFromBundle(b *domain.VPNBundle) string {
 	return sb.String()
 }
 
-// PeerLink 对端链路态（gnb_ctl -s）。
+// PeerLink 是从 gnb.map 提取的对端链路态。
 // Link 为兼容字段：direct / relay / local / offline / unknown；
 // ConnectionStatus 为统一双状态模型标准枚举：direct / relay / disconnected / connecting / unknown / local。
 type PeerLink struct {
 	ProxyStale       bool
 	ProxyRecovering  bool
 	ProxyIngressOpen *bool
-	// PeerIn/Out are from the remote node's perspective in gnb_ctl.
+	// PeerIn/Out retain the remote node's perspective.
 	PeerIn, PeerOut  uint64
 	NodeID           int64
 	Overlay          string
 	Link             string
 	ConnectionStatus string
 	LatencyMs        float64
-	// LastPing 最近的收包证据。旧版 gnb_ctl 不提供接收时间，保留零值。
+	// LastPing 最近的收包证据。缺少接收时间时保留零值。
 	LastPing time.Time
-	// LastConfirmedAt 最近一次有效链路收包确认的 Unix 秒时间戳（旧版 gnb_ctl 缺省为 nil）。
+	// LastConfirmedAt 最近一次有效链路收包确认的 Unix 秒时间戳，缺省为 nil。
 	LastConfirmedAt *int64
 }
 
-// GnbPeerLinks 读 gnb_ctl 的对端链路表。key = nodeID。
-//
-// 供 localapi 的 node-status 用 —— UI 的「链路」列不能瞎猜，
-// gnb_ctl 不可用时如实空表，前端显示 unknown。
-//
-// 判据复用 parseGNBStatus（格式对齐 gnb_ctl_dump.c）：
-//   - `Local node`   → local
-//   - `Direct`       → direct
-//   - 明确 relay 证据 → relay
-//   - `InDirect`     → offline / disconnected（该地址族未置位 PONG，连接未确认）
-//   - 其它/无状态    → offline / disconnected
+// GnbPeerLinks returns no links for missing, unreadable or incompatible maps.
 func GnbPeerLinks(confDir string) map[int64]PeerLink {
 	d := NewGNBDriver(0)
 	d.ConfDir = confDir
-	// ctl 块是 gnb.map（不是 ctl），缺 -b 会打印 usage 却 exit 0
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, d.gnbCtlBinary(), "-b", confDir+"/gnb.map", "-c", "-s")
-	cmd.WaitDelay = time.Second
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil
-	}
-	if !strings.Contains(string(out), "node_num[") {
-		return nil
-	}
-	peers := parseGNBStatus(string(out))
-	if len(peers) == 0 {
+	peers, err := d.GetAllPeers()
+	if err != nil || len(peers) == 0 {
 		return nil
 	}
 	m := make(map[int64]PeerLink, len(peers))

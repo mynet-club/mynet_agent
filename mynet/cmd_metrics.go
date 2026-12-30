@@ -10,7 +10,7 @@ import (
 )
 
 // Metrics 是心跳数据源：系统指标 + VPN/peer 状态。
-// mynetd 取 `mynet metrics --json` 的 stdout 组装心跳，自身不做 gopsutil。
+// CLI 和 mynetd 共用原生采集入口。
 type Metrics struct {
 	CollectedAt time.Time          `json:"collected_at"`
 	Hostname    string             `json:"hostname,omitempty"`
@@ -51,6 +51,18 @@ type VPNDriverMetrics struct {
 	TxBytes uint64 `json:"tx_bytes,omitempty"`
 }
 
+func collectMetrics() *Metrics {
+	m := &Metrics{CollectedAt: time.Now().UTC()}
+	collectSystemMetrics(m)
+	collectVPNMetrics(m)
+	collectProxyMetrics(m)
+
+	return m
+}
+
+// MetricsJSON samples system and VPN status without invoking the CLI.
+func MetricsJSON() ([]byte, error) { return json.MarshalIndent(collectMetrics(), "", "  ") }
+
 // cmdMetrics — S2-1。用法: mynet metrics [--json]
 func cmdMetrics(args []string) int {
 	asJSON := false
@@ -60,11 +72,7 @@ func cmdMetrics(args []string) int {
 		}
 	}
 
-	m := &Metrics{CollectedAt: time.Now().UTC()}
-	collectSystemMetrics(m)
-	collectVPNMetrics(m)
-	collectProxyMetrics(m)
-
+	m := collectMetrics()
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")

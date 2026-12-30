@@ -109,3 +109,16 @@ func TestPublishUTCPeerBlockingCompensationKeepsPeers(t *testing.T) {
 		t.Fatal("compensation must advance the configuration generation")
 	}
 }
+
+func utcTestDriver(t *testing.T) *GNBDriver {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("MYNET_HOME", root)
+	conf := filepath.Join(root, "conf", "local", "7")
+	if err := os.MkdirAll(conf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return &GNBDriver{ConfDir: conf, Binary: "test-gnb", Exec: func(string, ...string) ([]byte, error) {
+		return []byte("GNB\nFeatures: proxy utc-conf utc-conf-v1\n"), nil
+	}}
+}

@@ -34,6 +34,14 @@ func TestDarwinSystemMetricsMatchSysctl(t *testing.T) {
 	if m.System.UptimeSec <= 0 {
 		t.Errorf("UptimeSec = %d，期望 > 0", m.System.UptimeSec)
 	}
+	if m.System.Load1 == 0 {
+		if raw, e := exec.Command("sysctl", "-n", "vm.loadavg").Output(); e == nil {
+			fields := strings.Fields(string(raw))
+			if len(fields) > 1 && fields[1] != "0.00" {
+				t.Errorf("lost load average: %s", raw)
+			}
+		}
+	}
 	if m.System.Load1 < 0 {
 		t.Errorf("Load1 = %v 为负", m.System.Load1)
 	}
