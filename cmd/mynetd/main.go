@@ -889,6 +889,7 @@ type heartbeatLoop struct {
 	reporter           func(ctx context.Context, sendBody, signBody []byte) error
 	deviceInfoReporter func(ctx context.Context, payload map[string]any) error
 	deviceInfoSent     bool
+	pendingDeviceInfo  map[string]any // retry the same startup snapshot within this node session
 
 	// metricsCached / metricsReady：启动采集结果。ready 后 beat 不再碰 ops。
 	metricsCached string
@@ -929,10 +930,11 @@ func (h *heartbeatLoop) beat(ctx context.Context) {
 	// 首采失败则本拍放弃、下一拍重试 —— 「启动时拿到必要信息」为止，之后冻结。
 	h.mu.Lock()
 	ready, cached := h.metricsReady, h.metricsCached
-	devReporter, devSent := h.deviceInfoReporter, h.deviceInfoSent
+	devReporter, devSent, payload := h.deviceInfoReporter, h.deviceInfoSent, h.pendingDeviceInfo
 	h.mu.Unlock()
 
-	var stdout string
+	var snap *shared.SystemSnapshot
+	stdout := cached
 	if !ready {
 		out, stderr, err := h.ops([]string{"metrics", "--json"})
 		if err != nil {
@@ -943,7 +945,8 @@ func (h *heartbeatLoop) beat(ctx context.Context) {
 		// 本机态也保证 system.json 可用 —— 缺了就地跑 detector，
 		// 否则 apply --auto 读不到 system.json、路由装不全（启动漏 apply 的根因之一）。
 		// 同样只在启动时做，后续拍不碰 mynet。
-		snap, snapErr := shared.ReadSnapshot(shared.DefaultSnapshotPath())
+		var snapErr error
+		snap, snapErr = shared.ReadSnapshot(shared.DefaultSnapshotPath())
 		if snapErr != nil {
 			if _, _, dErr := h.ops([]string{"detector"}); dErr != nil {
 				logger.Warn("system.json 缺失且 detector 失败", "err", dErr)
@@ -956,31 +959,31 @@ func (h *heartbeatLoop) beat(ctx context.Context) {
 		h.metricsCached = stdout
 		h.metricsReady = true
 		h.mu.Unlock()
-		// 设备信息仅开机上报一次：走节点面 PATCH /api/v1/node/deviceinfo（DH+HMAC，不依赖用户 JWT）。
-		if !devSent && devReporter != nil {
-			payload := buildStartupDeviceInfo(snap)
-			if err := devReporter(ctx, payload); err != nil {
-				logger.Warn("开机节点面 deviceinfo 上报失败（不影响心跳）", "err", err)
-			} else {
-				h.mu.Lock()
-				h.deviceInfoSent = true
-				h.mu.Unlock()
-				logger.Info("开机设备信息已通过节点面安全通道上报")
-			}
-		}
 		logger.Info("heartbeat 首次采集完成，后续拍只发存活心跳（不再调 mynet）")
-	} else {
-		stdout = cached
-		// 若启动首拍时节点面身份尚未就绪，待绑定后补报一次开机设备信息（仅一次）。
-		if !devSent && devReporter != nil {
-			snap, _ := shared.ReadSnapshot(shared.DefaultSnapshotPath())
-			payload := buildStartupDeviceInfo(snap)
-			if err := devReporter(ctx, payload); err == nil {
-				h.mu.Lock()
-				h.deviceInfoSent = true
-				h.mu.Unlock()
-				logger.Info("开机设备信息已补报完成")
+	}
+
+	// Generate device information once per node session, even when the first
+	// upload fails or the reporter becomes available after the first heartbeat.
+	if !devSent && devReporter != nil {
+		if payload == nil {
+			if ready {
+				snap, _ = shared.ReadSnapshot(shared.DefaultSnapshotPath())
 			}
+			payload = buildStartupDeviceInfo(snap)
+		}
+		err := devReporter(ctx, payload)
+		h.mu.Lock()
+		if err == nil {
+			h.deviceInfoSent = true
+			h.pendingDeviceInfo = nil
+		} else if !h.deviceInfoSent {
+			h.pendingDeviceInfo = payload
+		}
+		h.mu.Unlock()
+		if err != nil {
+			logger.Warn("开机节点面 deviceinfo 上报失败（不影响心跳）", "err", err)
+		} else {
+			logger.Info("开机设备信息已通过节点面安全通道上报")
 		}
 	}
 

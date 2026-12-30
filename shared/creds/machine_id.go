@@ -26,7 +26,7 @@ func MachineIDPath() string {
 // Only mynetd opts in. Short-lived CLI commands keep resolving the current installation.
 var daemonIdentity struct {
 	sync.RWMutex
-	path, id string
+	path, id, fingerprint string
 }
 
 // CacheMachineID resolves the installation once before starting daemon workers.
@@ -36,6 +36,7 @@ func CacheMachineID() {
 	path := MachineIDPath()
 	if daemonIdentity.path != path {
 		daemonIdentity.id = resolveMachineID(path)
+		daemonIdentity.fingerprint = fingerprintForMachine(daemonIdentity.id)
 		daemonIdentity.path = path
 	}
 }
@@ -176,6 +177,7 @@ func PrepareSeparateMachine() (string, func() error, error) {
 		}
 		if daemonIdentity.path == statePath {
 			daemonIdentity.id = id
+			daemonIdentity.fingerprint = fingerprintForMachine(id)
 		}
 		return nil
 	}, nil

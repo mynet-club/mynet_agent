@@ -103,7 +103,17 @@ func LoadCredential() *Credential {
 // DeviceFingerprint 稳定设备指纹（Token Binding）。同机稳定、异机不同。
 // 复用统一跨平台稳定机器码 MachineID()，不再维护两套指纹来源。
 func DeviceFingerprint() string {
-	mid := MachineID()
+	path := MachineIDPath()
+	daemonIdentity.RLock()
+	cached, fp := daemonIdentity.path == path, daemonIdentity.fingerprint
+	daemonIdentity.RUnlock()
+	if cached {
+		return fp
+	}
+	return fingerprintForMachine(resolveMachineID(path))
+}
+
+func fingerprintForMachine(mid string) string {
 	unique := runtime.GOOS + "|" + runtime.GOARCH + "|" + mid
 	var ns [16]byte
 	copy(ns[:], []byte{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8})

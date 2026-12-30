@@ -441,3 +441,32 @@ func TestHeartbeatReportsMapPeerEvidenceOnlyInMonitor(t *testing.T) {
 		t.Fatal("invalid peer projection")
 	}
 }
+
+func TestHeartbeatReusesStartupInfoOnRetry(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	h := &heartbeatLoop{metricsReady: true, metricsCached: metricsFixture}
+	calls := 0
+	h.setDeviceInfoReporter(func(_ context.Context, payload map[string]any) error {
+		calls++
+		if calls == 1 {
+			if payload["collected_at"] == nil {
+				t.Fatal("missing startup timestamp")
+			}
+			return fmt.Errorf("temporary failure")
+		}
+		if payload["collected_at"] != "first sample" {
+			t.Fatal("device info recollected during retry")
+		}
+		return nil
+	})
+	h.beat(context.Background())
+	if h.pendingDeviceInfo == nil {
+		t.Fatal("lost startup snapshot")
+	}
+	h.pendingDeviceInfo["collected_at"] = "first sample"
+	h.beat(context.Background())
+	h.beat(context.Background())
+	if calls != 2 || h.pendingDeviceInfo != nil || !h.deviceInfoSent {
+		t.Fatal("startup upload did not complete exactly once")
+	}
+}

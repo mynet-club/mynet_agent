@@ -11,7 +11,7 @@ func TestDaemonIdentityCommit(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
 	defer func() {
 		daemonIdentity.Lock()
-		daemonIdentity.path, daemonIdentity.id = "", ""
+		daemonIdentity.path, daemonIdentity.id, daemonIdentity.fingerprint = "", "", ""
 		daemonIdentity.Unlock()
 	}()
 	path := MachineIDPath() + ".independent"
@@ -24,6 +24,9 @@ func TestDaemonIdentityCommit(t *testing.T) {
 	}
 	CacheMachineID()
 	fingerprint := DeviceFingerprint()
+	if fingerprint != fingerprintForMachine(original) {
+		t.Fatal("different fingerprint at startup")
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +54,7 @@ func TestDaemonIdentityCommit(t *testing.T) {
 	if err := commit(); err != nil {
 		t.Fatal(err)
 	}
-	if MachineID() != next || DeviceFingerprint() == fingerprint || resolveMachineID(MachineIDPath()) != next {
+	if MachineID() != next || DeviceFingerprint() == fingerprint || DeviceFingerprint() != fingerprintForMachine(next) || resolveMachineID(MachineIDPath()) != next {
 		t.Fatal("committed identity not visible to all readers")
 	}
 }
