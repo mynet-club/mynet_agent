@@ -4,12 +4,7 @@ package mynet
 //   - PC 按三个顺位探测，网关按层级与权重探测。
 //   - 加速启用期间，每 2s 探测一次加速节点（出口）状况。
 //
-// **探测方式用驱动自身探活，不 TCP 拨 VIP:53**（2026-10-28 用户纠正）：
-//   - gnb：`gnb_ctl -b <conf>/gnb.map -c -s`（经 driver.GnbPeerLinks）取出口 peer 的
-//     **lastping**（`ping_ts_sec`）与 `addr4_ping_latency_usec` 时延。
-//   - wg：`wg show dump` 的 **latest-handshake**。
-//
-// 探测归属执行器（AGENTS.md §1.2）。结果落盘，供 dns-hook status / 加速 API / 托盘读取。
+// 读取本地 gnb.map 和 WireGuard 握手记录。仅后台探测循环写入结果。
 
 import (
 	"encoding/json"
@@ -22,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/driver"
+	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
@@ -83,12 +79,22 @@ func dnsHookExitProbeFile() string {
 	return filepath.Join(varDir(), "proxy", "dns-hook-exit-probe.json")
 }
 
+// ProxyExitsJSON shares the CLI snapshot with mynetd without running the
+// background probe loop, changing settings or writing a probe result.
+func ProxyExitsJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"pc":      pcRuntimeForOS(runtime.GOOS),
+		"summary": ProbeMultiExits(currentProbeExits(), time.Now()),
+	})
+}
+
 func currentProbeExits() []domain.ProxyExit {
 	pc := pcRuntimeForOS(runtime.GOOS)
 	if p := EffectiveProxyPolicy(); p != nil && len(p.Exits) > 0 {
 		return domain.RuntimeExits(p.Exits, pc)
 	}
-	if base, _, err := activePluginBase(); err == nil {
+	if src, _, err := (&config.Store{}).ReadActiveSource(); err == nil {
+		base := utils.PluginsConfDir(src)
 		if cfg, err := loadPluginAt(base, domain.PluginNameProxy); err == nil {
 			if pp, err := domain.DecodePluginProxy(cfg); err == nil {
 				return domain.RuntimeExits(pp.EffectiveExits(), pc)

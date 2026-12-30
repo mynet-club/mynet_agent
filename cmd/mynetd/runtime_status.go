@@ -17,6 +17,8 @@ func nativeStatus(argv []string) (map[string]any, error, bool) {
 	var data []byte
 	var err error
 	switch {
+	case slices.Equal(argv, []string{"proxy", "exits", "--json"}):
+		data, err = mynet.ProxyExitsJSON()
 	case slices.Equal(argv, []string{"metrics", "--json"}):
 		data, err = mynet.MetricsJSON()
 	case slices.Equal(argv, []string{"node-status", "--json"}), slices.Equal(argv, []string{"node-status", "--json", "--activity"}):

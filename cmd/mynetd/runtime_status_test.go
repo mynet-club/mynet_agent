@@ -35,13 +35,13 @@ func TestNativeStatusDispatch(t *testing.T) {
 	t.Setenv("MYNET_CONFIG_HOME", "")
 	t.Setenv("MYNET_BIN", home+"/missing")
 	t.Setenv("PATH", home)
-	for _, args := range [][]string{{"metrics", "--json"}, {"node-status", "--json"}, {"node-status", "--json", "--activity"}, {"proxy", "dns-hook", "status"}} {
+	for _, args := range [][]string{{"proxy", "exits", "--json"}, {"metrics", "--json"}, {"node-status", "--json"}, {"node-status", "--json", "--activity"}, {"proxy", "dns-hook", "status"}} {
 		stdout, _, err := execMynetStd(args)
-		if err != nil || stdout == "" || args[0] != "proxy" && !json.Valid([]byte(stdout)) {
+		if err != nil || stdout == "" || args[1] != "dns-hook" && !json.Valid([]byte(stdout)) {
 			t.Fatalf("%q: %v", args, err)
 		}
 	}
-	for _, args := range [][]string{{"metrics", "--json", "other"}, {"proxy", "dns-hook", "start"}, {"node-status --json"}, {"apply"}} {
+	for _, args := range [][]string{{"proxy", "exits", "--json", "other"}, {"metrics", "--json", "other"}, {"proxy", "dns-hook", "start"}, {"node-status --json"}, {"apply"}} {
 		if _, _, ok := nativeStatus(args); ok {
 			t.Fatalf("unexpected native command: %q", args)
 		}

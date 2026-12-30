@@ -3,21 +3,22 @@
 package creds
 
 import (
-	"os/exec"
 	"strings"
+
+	"golang.org/x/sys/windows/registry"
 )
 
-// readHardwareID 读取 Windows 注册表 HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid。
+// Read the same MachineGuid as reg query without starting a console process.
+// Preserve the original casing because it is part of the persisted ID input.
 func readHardwareID() string {
-	out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Cryptography`, "/v", "MachineGuid").Output()
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Cryptography`, registry.QUERY_VALUE|registry.WOW64_64KEY)
 	if err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 3 && strings.EqualFold(fields[0], "MachineGuid") {
-			return strings.TrimSpace(fields[len(fields)-1])
-		}
+	defer k.Close()
+	id, _, err := k.GetStringValue("MachineGuid")
+	if err != nil {
+		return ""
 	}
-	return ""
+	return strings.TrimSpace(id)
 }

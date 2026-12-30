@@ -11,12 +11,10 @@ package mynet
 // 没有这个子命令时整条链 exit 2（macOS 实测）。
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -46,9 +44,11 @@ func cmdProxy(args []string) int {
 		}
 		return 0
 	case "exits":
-		pc := pcRuntimeForOS(runtime.GOOS)
-		summary := ProbeMultiExits(currentProbeExits(), time.Now())
-		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"pc": pc, "summary": summary}); err != nil {
+		data, err := ProxyExitsJSON()
+		if err == nil {
+			_, err = os.Stdout.Write(append(data, '\n'))
+		}
+		if err != nil {
 			return 1
 		}
 		return 0

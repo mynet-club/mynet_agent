@@ -88,7 +88,11 @@ func MigrateLegacyModeFile(home string) {
 // LoadMode 读 mode.json。不存在返回 (nil, nil)。
 func (s *Store) LoadMode() (*domain.ModeFile, error) {
 	MigrateLegacyModeFile(s.root())
-	raw, err := os.ReadFile(s.modePath())
+	return readModeFile(s.modePath())
+}
+
+func readModeFile(path string) (*domain.ModeFile, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -178,6 +182,23 @@ func (s *Store) ActiveSource() (string, *domain.ModeFile, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	return s.sourceForMode(m)
+}
+
+// ReadActiveSource is safe for daemon snapshots. A legacy mode must remain
+// untouched until the normal startup migration runs.
+func (s *Store) ReadActiveSource() (string, *domain.ModeFile, error) {
+	m, err := readModeFile(s.modePath())
+	if err == nil && m == nil {
+		m, err = readModeFile(s.legacyModePath())
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	return s.sourceForMode(m)
+}
+
+func (s *Store) sourceForMode(m *domain.ModeFile) (string, *domain.ModeFile, error) {
 	if m == nil {
 		// 未初始化：约定落在 local（setup --local 会写全）
 		return filepath.Join(s.root(), "conf", "local"), nil, nil

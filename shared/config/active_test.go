@@ -170,3 +170,29 @@ func TestLegacyModeFileMigratesIntoConf(t *testing.T) {
 		t.Fatalf("重复读应仍成功: %v", err)
 	}
 }
+
+func TestReadActiveSourceDoesNotMigrate(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.UseLocal(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(s.modePath(), s.legacyModePath()); err != nil {
+		t.Fatal(err)
+	}
+	src, m, err := s.ReadActiveSource()
+	if err != nil || m == nil || m.Mode != domain.ModeLocal || src != filepath.Join(s.Root, "conf", "local") {
+		t.Fatalf("read legacy mode: %q %v %v", src, m, err)
+	}
+	if _, err := os.Stat(s.modePath()); !os.IsNotExist(err) {
+		t.Fatalf("status migrated mode: %v", err)
+	}
+	if _, err := os.Stat(s.legacyModePath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.modePath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReadActiveSource(); err == nil {
+		t.Fatal("invalid current mode was hidden by legacy mode")
+	}
+}
