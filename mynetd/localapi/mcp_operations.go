@@ -26,6 +26,7 @@ type upgradeProof struct {
 	Plan         string `json:"plan"`
 }
 type networkOperation struct {
+	failureCode                                  string
 	managed                                      *managedUpdate
 	id, owner, target, kind, state, rollbackPlan string
 	component, channel                           string
@@ -341,6 +342,11 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 		}
 		return result, false
 	}
+	if name == "verify_operation" {
+		if result := s.pendingDesktopReadback(args); result != nil {
+			return result, false
+		}
+	}
 	op, release := s.network.acquire(args)
 	if op == nil {
 		return netError("操作已过期、正在执行或调用方不匹配，请勿重复提交")
@@ -396,12 +402,23 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 			return netError("目标不符或已提交，请查询原操作")
 		}
 		op.state = "unknown"
+		if op.router != nil {
+			op.failureCode = "plan_invalid"
+		}
 		op.expires = time.Now().Add(1 * time.Hour)
 		p, err := op.guard("apply", op.before.Plan)
+		if err != nil && op.router != nil && op.failureCode != "dispatch_unconfirmed" {
+			op.state = "not_submitted"
+			return op.notSubmitted(), true
+		}
 		if err == nil && op.matches(p) && p.Target == op.before.Target && p.Plan == op.before.Plan {
 			op.state = "queued"
+			op.failureCode = ""
 		}
-		return netArgs{"operation_id": op.id, "state": op.state, "completed": false, "next_tool": "verify_operation", "message": "等待重连核验，请勿重复提交。"}, false
+		return netArgs{"operation_id": op.id, "state": op.state, "code": op.failureCode, "completed": false, "next_tool": "verify_operation", "message": "等待重连核验，请勿重复提交。"}, false
+	}
+	if op.state == "not_submitted" {
+		return op.notSubmitted(), name != "verify_operation"
 	}
 	p, err := op.guard("inspect", "")
 	if err != nil {
@@ -432,6 +449,9 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 			state = "unhealthy"
 		}
 		msg := fmt.Sprintf("节点 %s · 当前 %s · 原身份一致", p.Node, p.Version)
+		if state == "not_upgraded" {
+			msg += " · 设备仍为原版本，未发现排队任务，请核对后重新预览。"
+		}
 		if state == "auto_restored" {
 			msg += " · 升级未通过，已自动恢复旧程序"
 		}
@@ -457,4 +477,9 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 		state = "unknown"
 	}
 	return netArgs{"state": state, "operation_id": op.id, "next_tool": "verify_operation"}, false
+}
+
+func (op *networkOperation) notSubmitted() netArgs {
+	reason := map[string]string{"index_unavailable": "签名索引复核失败", "index_changed": "签名索引已变更", "download_interrupted": "官方安装包下载中断", "package_validation_failed": "安装包准备或校验失败", "plan_invalid": "升级计划不匹配"}[op.failureCode]
+	return netArgs{"operation_id": op.id, "state": "not_submitted", "code": op.failureCode, "message": reason + "，未向设备提交升级，请重新预览。"}
 }

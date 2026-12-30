@@ -416,10 +416,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pctx := mcpPreviewContext{
-		owner:     r.Header.Get("Origin") + "|" + r.UserAgent(),
-		actorID:   strings.TrimSpace(r.Header.Get("X-Mynet-Actor-ID")),
-		sessionID: strings.TrimSpace(r.Header.Get("X-Mynet-Session-ID")),
-		source:    "mcp",
+		owner:         r.Header.Get("Origin") + "|" + r.UserAgent(),
+		actorID:       strings.TrimSpace(r.Header.Get("X-Mynet-Actor-ID")),
+		sessionID:     strings.TrimSpace(r.Header.Get("X-Mynet-Session-ID")),
+		source:        "mcp",
+		externalLocal: nativeMCPPeer(r),
 	}
 	resp := s.dispatchMCP(req, id, pctx)
 	writeJSON(w, http.StatusOK, resp)

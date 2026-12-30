@@ -107,9 +107,13 @@ type AssistantOperation struct {
 	result                any
 	resultIsError         bool
 	resultRecorded        bool
+
+	desktopPending, desktopClaimed bool
 }
 
 type assistantOperationManager struct {
+	desktopWake     chan struct{}
+	desktopSeen     time.Time
 	mu              sync.Mutex
 	ops             map[string]*AssistantOperation
 	idempotency     map[string]string // actorID|idempotencyKey -> operationID
@@ -123,6 +127,7 @@ type assistantOperationManager struct {
 
 func newAssistantOperationManager() *assistantOperationManager {
 	return &assistantOperationManager{
+		desktopWake:     make(chan struct{}, 1),
 		ops:             make(map[string]*AssistantOperation),
 		idempotency:     make(map[string]string),
 		usedUserEvents:  make(map[string]string),
@@ -173,10 +178,11 @@ func (m *assistantOperationManager) prune(now time.Time) {
 }
 
 type mcpPreviewContext struct {
-	owner     string
-	actorID   string
-	sessionID string
-	source    string
+	externalLocal bool
+	owner         string
+	actorID       string
+	sessionID     string
+	source        string
 }
 
 type trustedPreviewRequest struct {
@@ -1694,8 +1700,20 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 	mgr := s.opManager()
 	mgr.mu.Lock()
 	mgr.prune(now)
-	mgr.ops[op.OperationID] = op
 	defer mgr.mu.Unlock()
+	if pctx.externalLocal && pctx.source == "mcp" && op.ActionID == "remote.upgrade.run" && op.State == OpStateAwaitingConfirmation && previewData["component"] == "agent" && taskRef != "" && strArg(resolved.Args, "operation_id") == "" && resolved.Args["confirm"] != true {
+		for _, other := range mgr.ops {
+			if other.desktopPending && other.TargetIdentity == op.TargetIdentity && (other.State == OpStateAwaitingConfirmation || other.State == OpStateRunning || other.State == OpStateVerifying) {
+				return netArgs{"error": "此设备已有待确认或执行中的升级，请查看原操作", "code": "upgrade_in_progress"}, true
+			}
+		}
+		op.desktopPending = true
+		select {
+		case mgr.desktopWake <- struct{}{}:
+		default:
+		}
+	}
+	mgr.ops[op.OperationID] = op
 
 	// 组装仅预览响应：绝不返回 confirmation_nonce 或本机授权凭据。
 	out := cloneAnyMap(previewData)
@@ -1703,6 +1721,13 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 	out["preview_only"] = true
 	out["confirmation_required"] = true
 	out["trusted_confirmation_required"] = true
+	if op.desktopPending {
+		out["desktop_confirmation_requested"] = true
+		out["desktop_listening"] = now.Sub(mgr.desktopSeen) < 30*time.Second
+		if out["desktop_listening"] == false {
+			out["desktop_hint"] = "请打开正式版 MyNet Desktop。若未弹窗，请在托盘授权本次会话接收 MCP 升级确认。"
+		}
+	}
 	out["operation_id"] = op.OperationID
 	out["revision"] = op.Revision
 	out["state"] = string(op.State)
@@ -2185,6 +2210,7 @@ func (s *Server) registerAssistantOperationRoutes() {
 	s.mux.HandleFunc("/api/v1/assistant/operations/confirm", s.handleAssistantOperationConfirm)
 	s.mux.HandleFunc("/api/v1/assistant/operations/execute", s.handleAssistantOperationExecute)
 	s.mux.HandleFunc("/api/v1/assistant/operations/cancel", s.handleAssistantOperationCancel)
+	s.mux.HandleFunc("/api/v1/assistant/operations/claim-upgrade", s.claimDesktopUpgrade)
 	s.mux.HandleFunc("/api/v1/assistant/operations/status", getOnly(s.handleAssistantOperationStatus))
 	s.mux.HandleFunc("/api/v1/assistant/operations/history", getOnly(s.handleAssistantOperationHistory))
 }
@@ -2668,6 +2694,11 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 	mgr.mu.Lock()
 	op.State = finalState
 	op.Verified = verified
+	if op.ActionID == "remote.upgrade.run" {
+		if result, ok := execOut.(netArgs); ok {
+			op.FailureCode = strArg(result, "code")
+		}
+	}
 	op.result = sanitizedResult
 	op.resultIsError = execErr
 	op.resultRecorded = true

@@ -117,11 +117,22 @@ func (o *networkOperation) routerGuard(action, plan string) (upgradeProof, error
 		if action == "apply" {
 			if r.release != nil {
 				fresh, e := releaseRouter(r.release.target.SDKSeries, r.release.scope.Channel)
-				if e != nil || fresh.version != r.version || fresh.release.candidate.SHA256 != r.release.candidate.SHA256 {
+				if e != nil {
+					o.failureCode = "index_unavailable"
+					return p, errors.New("签名索引复核失败")
+				}
+				if fresh.version != r.version || fresh.release.candidate.SHA256 != r.release.candidate.SHA256 {
+					o.failureCode = "index_changed"
 					return p, errors.New("签名索引已变更或不可用，请重新预览")
 				}
 				fresh.cli, fresh.daemon = r.cli, r.daemon
 				body, err = fresh.bundle()
+				if err != nil {
+					o.failureCode = "package_validation_failed"
+					if errors.Is(err, errRouterTransport) {
+						o.failureCode = "download_interrupted"
+					}
+				}
 			} else {
 				body, err = r.bundle()
 			}
@@ -151,6 +162,9 @@ exec sh -c "$worker" sh "$@"`
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	var raw string
+	if action == "apply" {
+		o.failureCode = "dispatch_unconfirmed"
+	}
 	if mcpRemoteExecOverride != nil {
 		raw, err = mcpRemoteExecOverride(ctx, "ssh", o.target, o.port, "", body, script)
 	} else {

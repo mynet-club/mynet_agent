@@ -67,7 +67,10 @@ func TestRouterPairedUpgrade(t *testing.T) {
 	}
 	a := netArgs{"operation_id": preview["operation_id"], "confirm": true}
 	write("mynet", "changed")
-	workflow(t, s, "remote_upgrade", a)
+	result, bad := networkExecutorForTest(s, "remote_upgrade", a)
+	if !bad || result.(netArgs)["state"] != "not_submitted" || workflow(t, s, "verify_operation", a)["state"] != "not_submitted" {
+		t.Fatal(result)
+	}
 	if writes != 0 {
 		t.Fatal("untrusted upload")
 	}

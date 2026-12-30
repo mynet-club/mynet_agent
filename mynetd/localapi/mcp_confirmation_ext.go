@@ -181,6 +181,7 @@ func computeDomainDiff(action string, existing []string, batch domainBatchResult
 
 // OperationHistoryEntry stores a redacted, compact record of completed assistant actions (AS16).
 type OperationHistoryEntry struct {
+	FailureCode       string         `json:"failure_code,omitempty"`
 	SessionID         string         `json:"session_id,omitempty"`
 	OperationID       string         `json:"operation_id"`
 	ActionID          string         `json:"action_id"`
@@ -344,6 +345,7 @@ func (m *assistantOperationManager) recordHistoryLocked(op *AssistantOperation) 
 	m.loadHistoryLocked()
 	recoverable, rbAction, rbArgs := buildRollbackSpecForHistory(op)
 	entry := OperationHistoryEntry{
+		FailureCode:       op.FailureCode,
 		SessionID:         op.SessionID,
 		OperationID:       op.OperationID,
 		ActionID:          op.ActionID,

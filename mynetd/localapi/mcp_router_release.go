@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/upgrade" // GUARD-OK 验签后仅沿用现有受保护的双程序更新
@@ -52,25 +53,67 @@ type routerRelease struct {
 	snapshot  upgrade.IndexSnapshotV2
 }
 
+// Retry only idempotent reads, never a remote apply, digest mismatch or signature failure.
 func fetchRouterFile(path string, limit int64) ([]byte, error) {
 	client := http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return fetchRouterFileWith(&client, path, limit)
+}
+
+func fetchRouterFileWith(client *http.Client, path string, limit int64) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, err := readRouterFile(client, path, limit)
+		if attempt != 0 || !errors.Is(err, errRouterTransport) {
+			return data, err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+var errRouterTransport = errors.New("官方 Agent 下载中断")
+
+func readRouterFile(client *http.Client, path string, limit int64) ([]byte, error) {
 	res, err := client.Get(defaultMCPCTLBaseURL + path)
 	if err != nil {
-		return nil, err
+		return nil, errRouterTransport
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 500 || res.StatusCode == 408 {
+		return nil, errRouterTransport
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, errors.New("官方 Agent 文件不可用")
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || int64(len(data)) > limit {
+	if err != nil {
+		return nil, errRouterTransport
+	}
+	if int64(len(data)) > limit {
 		return nil, errors.New("官方 Agent 文件读取失败或超限")
 	}
 	return data, nil
 }
 
+// Keep at most one signed archive (bounded by releaseRouter). Preview and
+// submit still validate independently against their own fresh trust snapshot.
+type routerArchive struct {
+	digest, signature string
+	data              []byte
+	until             time.Time
+}
+
+var lastRouterArchive struct {
+	sync.Mutex
+	routerArchive
+}
+
 func (r *routerRelease) stage() (*upgrade.StagedPackageV2, error) {
 	c := r.candidate
+	lastRouterArchive.Lock()
+	a := lastRouterArchive.routerArchive
+	lastRouterArchive.Unlock()
+	if a.digest == c.SHA256 && time.Now().Before(a.until) {
+		return r.verify(a.data, a.signature)
+	}
 	sig, err := fetchRouterFile(c.SignatureRef, 4096)
 	if err != nil {
 		return nil, err
@@ -79,8 +122,24 @@ func (r *routerRelease) stage() (*upgrade.StagedPackageV2, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.verify(data, strings.TrimSpace(string(sig)))
+	signature := strings.TrimSpace(string(sig))
+	staged, err := r.verify(data, signature)
+	if err != nil {
+		return nil, err
+	}
+	lastRouterArchive.Lock()
+	lastRouterArchive.routerArchive = routerArchive{digest: c.SHA256, signature: signature, data: data, until: time.Now().Add(defaultPreviewTTL)}
+	lastRouterArchive.Unlock()
+	time.AfterFunc(defaultPreviewTTL, func() {
+		lastRouterArchive.Lock()
+		defer lastRouterArchive.Unlock()
+		if !time.Now().Before(lastRouterArchive.until) {
+			lastRouterArchive.routerArchive = routerArchive{}
+		}
+	})
+	return staged, nil
 }
+
 func (r *routerRelease) verify(data []byte, sig string) (*upgrade.StagedPackageV2, error) {
 	c := r.candidate
 	if int64(len(data)) != c.Size || routerDigest(data) != c.SHA256 || upgrade.VerifyFileBytesSignature(sig, data, upgrade.TrustedReleasePublicKeys) != nil {
