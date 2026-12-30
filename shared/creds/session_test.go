@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSessionManagerSingleFlightAndRotation(t *testing.T) {
@@ -139,6 +140,33 @@ func TestRotationRejectsLogoutOrReplacement(t *testing.T) {
 		disk := LoadCredential()
 		if logout && disk != nil || !logout && (disk == nil || disk.UserID != "second") {
 			t.Fatal("rotation overwrote login state")
+		}
+	}
+}
+
+func TestRejectedRefreshCooldown(t *testing.T) {
+	for _, code := range []int{401, 429} {
+		var m SessionManager
+		c := Credential{Token: "access", RefreshToken: "old"}
+		calls := 0
+		opts := RefreshOptions{Load: func() (*Credential, error) { return &c, nil }, Exchange: func(context.Context, *Credential) ([]byte, int, error) { calls++; return nil, code, nil }}
+		refresh := func() {
+			if _, err := m.Refresh(context.Background(), opts); !errors.Is(err, ErrSessionExpired) {
+				t.Fatalf("unexpected error %v", err)
+			}
+		}
+		for i := 0; i < 100; i++ {
+			refresh()
+		}
+		if calls != 1 {
+			t.Fatalf("HTTP %d: got %d refresh requests", code, calls)
+		}
+		m.retryAt = m.retryAt.Add(-time.Minute)
+		refresh()
+		c.RefreshToken = "new"
+		refresh()
+		if calls != 3 {
+			t.Fatalf("expected independent attempts after deadline and rotation, got %d", calls)
 		}
 	}
 }

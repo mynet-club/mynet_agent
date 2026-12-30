@@ -2,12 +2,14 @@ package creds
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -116,6 +118,11 @@ type RefreshExchangeFunc func(ctx context.Context, cur *Credential) (raw []byte,
 // SessionManager 统一协调账号会话并发刷新、令牌轮转与强制持久化。
 type SessionManager struct {
 	mu sync.Mutex
+	// A rejected rotation otherwise serializes every waiting request into another
+	// cloud call. Only cache a digest, never the credential or response body.
+	rejected       [sha256.Size]byte
+	retryAt        time.Time
+	rejectedStatus int
 }
 
 var defaultSessionManager SessionManager
@@ -194,12 +201,22 @@ func (m *SessionManager) Refresh(ctx context.Context, opts RefreshOptions) (*Cre
 		return nil, fmt.Errorf("%w: 缺少 refresh_token", ErrSessionExpired)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := sha256.Sum256([]byte(cur.RefreshToken))
+	if key == m.rejected && time.Now().Before(m.retryAt) {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrSessionExpired, m.rejectedStatus)
+	}
 	previous := *cur
 	raw, code, err := opts.Exchange(ctx, cur)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSessionExpired, err)
 	}
 	if code < 200 || code >= 300 {
+		if code == 401 || code == 429 {
+			m.rejected, m.retryAt, m.rejectedStatus = key, time.Now().Add(time.Minute), code
+		}
 		return nil, fmt.Errorf("%w: HTTP %d", ErrSessionExpired, code)
 	}
 	updated, err := DecodeRefreshResponse(raw, cur, machine, fp)
