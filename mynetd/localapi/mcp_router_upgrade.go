@@ -7,7 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	_ "embed"
-	"encoding/base64"
+
 	"errors"
 	"fmt"
 	"os"
@@ -25,6 +25,7 @@ var openWrtBuild string // injected at link time: version:cliSHA256:daemonSHA256
 var routerWorker string
 
 type routerPlan struct {
+	release                                 *routerRelease
 	version, cli, daemon, oldCLI, oldDaemon string
 }
 
@@ -46,13 +47,27 @@ func (r *routerPlan) bundle() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	dir := filepath.Join(filepath.Dir(exe), "openwrt-amd64")
+	if r.release != nil {
+		staged, e := r.release.stage()
+		if e != nil {
+			return "", e
+		}
+		defer staged.Cleanup()
+		dir = filepath.Join(staged.PayloadDir, "bin")
+		cli, daemon := staged.Manifest.Files["bin/mynet"], staged.Manifest.Files["bin/mynetd"]
+		if !proofPattern.MatchString(cli) || !proofPattern.MatchString(daemon) || (r.cli != "" && (r.cli != cli || r.daemon != daemon)) {
+			return "", errors.New("官方程序摘要不匹配")
+		}
+		r.cli, r.daemon = cli, daemon
+	}
 	var b bytes.Buffer
 	gz := gzip.NewWriter(&b)
 	tw := tar.NewWriter(gz)
 	for _, f := range []struct{ name, hash string }{{"mynet", r.cli}, {"mynetd", r.daemon}, {"worker.sh", ""}} {
 		data := []byte(routerWorker)
 		if f.hash != "" {
-			path := filepath.Join(filepath.Dir(exe), "openwrt-amd64", f.name)
+			path := filepath.Join(dir, f.name)
 			info, e := os.Lstat(path)
 			if e != nil || !info.Mode().IsRegular() || info.Size() > 32<<20 {
 				return "", errors.New("缺少 OpenWrt 配套程序或类型异常")
@@ -85,7 +100,9 @@ func (o *networkOperation) routerGuard(action, plan string) (upgradeProof, error
 	r := o.router
 	switch action {
 	case "preview":
-		r, err = pairedRouter()
+		if r == nil {
+			r, err = pairedRouter()
+		}
 		if err != nil {
 			return p, err
 		}
@@ -98,7 +115,16 @@ func (o *networkOperation) routerGuard(action, plan string) (upgradeProof, error
 		}
 		identity = strings.Join([]string{o.before.Node, o.before.Public, o.before.Storage}, ":")
 		if action == "apply" {
-			body, err = r.bundle()
+			if r.release != nil {
+				fresh, e := releaseRouter(r.release.target.SDKSeries, r.release.scope.Channel)
+				if e != nil || fresh.version != r.version || fresh.release.candidate.SHA256 != r.release.candidate.SHA256 {
+					return p, errors.New("签名索引已变更或不可用，请重新预览")
+				}
+				fresh.cli, fresh.daemon = r.cli, r.daemon
+				body, err = fresh.bundle()
+			} else {
+				body, err = r.bundle()
+			}
 			if err != nil {
 				return p, err
 			}
@@ -114,9 +140,14 @@ func (o *networkOperation) routerGuard(action, plan string) (upgradeProof, error
 	// Dropbear limits the command length. Send the fixed worker on the first
 	// stdin line, then leave the binary tar stream untouched for ash.
 	script := "set -- " + strings.Join(args, " ") + "\n" + `IFS= read -r code || exit 1
-worker=$(printf %s "$code" | base64 -d) || exit 1
+worker=$(printf '%b' "$code") || exit 1
 exec sh -c "$worker" sh "$@"`
-	body = base64.StdEncoding.EncodeToString([]byte(routerWorker)) + "\n" + body
+	// BusyBox ash has printf but many OpenWrt images omit base64.
+	var encoded strings.Builder
+	for _, b := range []byte(routerWorker) {
+		fmt.Fprintf(&encoded, `\0%03o`, b)
+	}
+	body = encoded.String() + "\n" + body
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	var raw string
@@ -149,12 +180,15 @@ exec sh -c "$worker" sh "$@"`
 		}
 	}
 	p = upgradeProof{Node: f[0], Public: f[1], Storage: f[2], Version: f[3], Platform: "openwrt/amd64", Channel: "local-dev", Healthy: f[6] == "1", Pending: f[7] == "1", Target: r.version}
+	if r.release != nil {
+		p.Channel = r.release.scope.Channel
+	}
 	if action == "preview" {
 		if p.Version == r.version && (f[4] != r.cli || f[5] != r.daemon) {
 			return p, errors.New("同版本程序指纹不同，请核对构建")
 		}
 		r.oldCLI, r.oldDaemon = f[4], f[5]
-		p.Plan = routerDigest([]byte(strings.Join([]string{o.target, fmt.Sprint(o.port), raw, openWrtBuild}, "|")))
+		p.Plan = routerDigest([]byte(strings.Join([]string{o.target, fmt.Sprint(o.port), raw, openWrtBuild, p.Channel, r.version, r.cli, r.daemon}, "|")))
 		o.router = r
 		return p, nil
 	}

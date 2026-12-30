@@ -102,6 +102,7 @@ type AssistantOperation struct {
 	userEventID           string
 	userEventType         string
 	owner                 string
+	installerDigest       string
 	storedArgs            map[string]any
 	result                any
 	resultIsError         bool
@@ -1687,6 +1688,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 		UpdatedAt:              now,
 		owner:                  owner,
 		storedArgs:             storedArgs,
+		installerDigest:        strArg(previewData, "installer_sha256"),
 	}
 
 	mgr := s.opManager()
@@ -2636,7 +2638,11 @@ func (s *Server) executeAssistantOperation(req trustedExecuteRequest, authTokenH
 	mgr.mu.Unlock()
 
 	// 执行受控写入（唯一生产写路径）。
-	execOut, execErr := s.executeAuthorizedMCPWriteTool(resolved, op.storedArgs)
+	writeArgs := cloneAnyMap(op.storedArgs)
+	if resolved.ActionID == "remote.deploy.node" || resolved.ActionID == "remote.deploy.openwrt" {
+		writeArgs["_installer_digest"] = op.installerDigest
+	}
+	execOut, execErr := s.executeAuthorizedMCPWriteTool(resolved, writeArgs)
 
 	// 进入 verifying 态并执行回读验证。
 	verifyStart := s.now().UTC()
@@ -2842,7 +2848,7 @@ func (s *Server) remoteAssistantProbe(r ActionResolution, args netArgs) (netArgs
 }
 func remoteAssistantVersion(target string, m netArgs) string {
 	snapshot := netArgs{"target": target}
-	for _, key := range []string{"preflight", "node_id", "node_name", "gateway_ip", "dns_ip", "channel", "pkg_mgr"} {
+	for _, key := range []string{"preflight", "node_id", "node_name", "gateway_ip", "dns_ip", "channel", "pkg_mgr", "installer_sha256"} {
 		snapshot[key] = m[key]
 	}
 	return hashCanonicalJSON(snapshot)

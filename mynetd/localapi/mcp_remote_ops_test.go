@@ -105,13 +105,10 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("linux install plan failed: %s", body)
 	}
-	if !strings.Contains(body, "mynet-cli_linux_amd64_v0.5.0.tar.gz") || strings.Contains(body, "v0.6.0") || strings.Contains(body, "v0.5.1-rc.1") {
-		t.Fatalf("unexpected stable selection: %s", body)
+	// The mock deliberately serves only obsolete unsigned V1 split packages.
+	if strings.Contains(body, ".tar.gz") || !strings.Contains(body, "linux.sh?channel=stable") || !strings.Contains(body, "artifacts_resolved") {
+		t.Fatal(body)
 	}
-	if !strings.Contains(body, "node_issue_claim_token") {
-		t.Fatalf("missing claim token guidance: %s", body)
-	}
-
 	s.UpgradeStatus = func() UpgradeStatusResponse { return UpgradeStatusResponse{Channel: "beta"} }
 	plan, failed := s.mcpGetRemoteInstallPlan(map[string]any{"target_os": "linux", "arch": "amd64"})
 	if failed || plan.(map[string]any)["channel"] != "beta" {
@@ -127,7 +124,7 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 			"arguments": map[string]any{"target_os": "linux", "arch": "amd64", "channel": "beta", "action": "upgrade"},
 		},
 	})
-	if !strings.Contains(betaRec.Body.String(), "mynet-cli_linux_amd64_v0.5.1-rc.1.tar.gz") || !strings.Contains(betaRec.Body.String(), "mynet update") {
+	if strings.Contains(betaRec.Body.String(), ".tar.gz") || !strings.Contains(betaRec.Body.String(), "mynet update") {
 		t.Fatalf("unexpected beta upgrade plan: %s", betaRec.Body.String())
 	}
 
@@ -142,13 +139,12 @@ func TestMCPRemoteInstallPlanLinuxAndOpenWrt(t *testing.T) {
 	})
 	owBody := owRec.Body.String()
 	if strings.Contains(owBody, ".ipk") || strings.Contains(owBody, ".tgz") ||
-		!strings.Contains(owBody, "apk add") || !strings.Contains(owBody, "/overlay") {
+		!strings.Contains(owBody, "openwrt.sh?channel=stable") || !strings.Contains(owBody, "SDK") {
 		t.Fatalf("unexpected apk plan: %s", owBody)
 	}
 	opkg, failed := s.mcpGetRemoteInstallPlan(map[string]any{"target_os": "openwrt", "arch": "arm64", "openwrt_pkg_mgr": "opkg"})
 	bodyBytes, _ := json.Marshal(opkg)
-	if failed || !strings.Contains(string(bodyBytes), "mynet-cli_openwrt_arm64_v0.5.0.ipk") ||
-		!strings.Contains(string(bodyBytes), "luci-app-mynet_0.5.0_all.ipk") || strings.Contains(string(bodyBytes), ".tgz") ||
+	if failed || strings.Contains(string(bodyBytes), ".ipk") || strings.Contains(string(bodyBytes), ".tgz") ||
 		opkg.(map[string]any)["artifacts_resolved"] != false {
 		t.Fatalf("unexpected opkg plan: %s", bodyBytes)
 	}

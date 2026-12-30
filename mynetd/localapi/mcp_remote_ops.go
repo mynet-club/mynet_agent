@@ -90,6 +90,7 @@ func mcpRemoteOpsToolDefinitions() []mcpToolDef {
 						"enum":        []string{"stable", "beta", "dev"},
 						"description": "安装包渠道（省略时跟随本机升级渠道）",
 					},
+					"sdk_series": map[string]any{"type": "string", "enum": []string{"23.05", "24.10", "25.12"}, "description": "OpenWrt 查询必填，按固件系列匹配签名原生包"},
 					"openwrt_pkg_mgr": map[string]any{
 						"type":        "string",
 						"enum":        []string{"auto", "opkg", "apk"},
@@ -159,41 +160,19 @@ func (s *Server) mcpGetRemoteInstallPlan(args map[string]any) (any, bool) {
 		return map[string]any{"error": "openwrt_pkg_mgr 仅支持 auto、opkg 或 apk"}, true
 	}
 
-	ctlBase := resolveMCPCTLBaseURL()
-	gw := firstGateway()
-	products := []string{"mynet-cli", "gnb", "utc"}
-	if targetOS == "openwrt" {
-		products = []string{"mynet-cli", "gnb", "luci"}
+	series := strings.TrimSpace(anyToString(args["sdk_series"]))
+	if targetOS == "linux" {
+		series = ""
+		pkgMgr = ""
 	}
-
-	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, products, targetOS, arch, channel, pkgMgr)
-
-	resp := map[string]any{
-		"target_os":          targetOS,
-		"arch":               arch,
-		"action":             action,
-		"channel":            channel,
-		"gateway":            gw,
-		"ctl_base_url":       ctlBase,
-		"artifacts_resolved": len(artifacts) > 0,
-		"artifacts":          artifacts,
-		"preflight_checks":   buildRemotePreflight(targetOS, pkgMgr),
-		"steps":              buildRemoteSteps(targetOS, action, pkgMgr, gw, channel),
-		"auth_rule":          "严禁拷贝本机 credential.json（已绑定设备指纹）；新装节点在启动 mynetd 后用 node_issue_claim_token 签一次性 token 认领，运行期心跳与配置同步走节点私钥签名，无需登录账号。",
-	}
-	if action == "upgrade" {
-		resp["auth_rule"] = "仅升级已有节点，不重新部署或认领。不得读取、复制、替换原私钥。保留节点 ID 并比对公钥指纹与存储连续性。"
-		resp["plan_only"] = true
-	}
-	if targetOS == "openwrt" {
-		resp["openwrt_pkg_mgr"] = pkgMgr
-		resp["artifacts_resolved"] = len(artifacts) == len(products) && pkgMgr != "auto"
-		if pkgMgr == "auto" {
-			warnings = append(warnings, "请先探测包管理器，确认 opkg 或 apk 后再选包")
-		}
-	}
-	if len(warnings) > 0 {
-		resp["warnings"] = warnings
+	resp := signedInstallerPlan(targetOS, arch, series, pkgMgr, channel)
+	resp["action"] = action
+	resp["preflight_checks"] = buildRemotePreflight(targetOS, pkgMgr)
+	resp["steps"] = buildRemoteSteps(targetOS, action, pkgMgr, "", channel)
+	if action == "install" {
+		resp["installer_url"] = defaultMCPCTLBaseURL + "/d/install/" + targetOS + ".sh?channel=" + channel
+	} else {
+		resp["auth_rule"] = "保留节点身份和原密钥存储，禁止重装和重新认领"
 	}
 	return resp, false
 }
@@ -396,7 +375,7 @@ func buildRemotePreflight(targetOS, pkgMgr string) []string {
 	if targetOS == "openwrt" {
 		checks := []string{
 			"uname -m && cat /etc/openwrt_release",
-			"df -h /overlay /tmp",
+			"df -h / /tmp",
 		}
 		if pkgMgr == "auto" {
 			checks = append(checks, "command -v apk >/dev/null && echo apk || echo opkg")
@@ -410,61 +389,12 @@ func buildRemotePreflight(targetOS, pkgMgr string) []string {
 }
 
 func buildRemoteSteps(targetOS, action, pkgMgr, gw, channel string) []string {
-	gwHint := gw
-	if gwHint == "" {
-		gwHint = "<GATEWAY_URL>"
-	}
-	if targetOS == "openwrt" {
-		switch action {
-		case "upgrade":
-			return []string{
-				"1. 此处仅为包信息参考，不能替代身份保留与可恢复性预检。先检查 /overlay 剩余空间与当前状态（df -h /overlay && mynet check），避免 Flash 写满导致断网。",
-				"2. 23.05/24.10 用 opkg、25.12 用 apk 安装本次返回的最新包，或执行 mynet update --check --channel " + channel + " / mynet update --channel " + channel + "。",
-				"3. 重启服务（/etc/init.d/mynetd restart）并执行 mynet check 验证隧道与心跳。",
-			}
-		case "maintain":
-			return []string{
-				"1. 只读诊断：mynet check && mynet config parity --json && mynet metrics --json",
-				"2. 查看 procd 服务与日志：/etc/init.d/mynetd status && logread -e mynet | tail -n 50",
-				"3. 变更配置或重启前先向用户确认，避免中断路由器网络。",
-			}
-		default:
-			mgrStep := "2. 校验 SHA256 后按包管理器（opkg install / apk add --allow-untrusted）安装 mynet-cli / gnb / luci（25.12 走 apk，23.05/24.10 走 opkg，坚持 ucode 零 Lua）。"
-			if pkgMgr == "opkg" {
-				mgrStep = "2. 校验 SHA256 后通过 opkg install 安装 mynet-cli / gnb / luci（确认 /overlay 空间充足）。"
-			} else if pkgMgr == "apk" {
-				mgrStep = "2. 校验 SHA256 后通过 apk add 安装 mynet-cli / gnb / luci（OpenWrt 25.12+）。"
-			}
-			return []string{
-				"1. 通过 SSH 跑前置检查（架构、OpenWrt 版本、/overlay 剩余空间）。",
-				mgrStep,
-				"3. 配置网关（" + gwHint + "）并启动 mynetd（/etc/init.d/mynetd enable && /etc/init.d/mynetd start）。",
-				"4. 调本机 MCP 的 node_list / node_create 确定 node_id，再调 node_issue_claim_token 签发 10 分钟一次性 token。",
-				"5. 在 OpenWrt 执行 MYNET_HOME=/etc/mynet mynet node claim --token <CLAIM_TOKEN>，随后重启 mynetd 并跑 mynet check 验收。",
-			}
-		}
-	}
-
 	switch action {
 	case "upgrade":
-		return []string{
-			"1. 通过远端原位升级工具在目标机进行 mynet update --guarded preview --channel " + channel + "，只读核实健康、身份和签名，渠道不符立即停止。",
-			"2. 目标不支持保护性预检或无法确认恢复能力时停止。用户核实目标和版本并确认后，按预览操作号执行一次（mynet update --guarded apply <计划摘要> --channel " + channel + "）。",
-			"3. 已排队不代表成功。重连后用原操作号核对版本、节点 ID、公钥指纹、原存储和服务健康。",
-		}
+		return []string{"用远端原位升级工具核实身份、安装归属和健康状态。托管设备使用 mynet update --plan --component agent --channel " + channel + "。", "在可信客户端确认后，由远端 mynet update 按计划摘要、当前代及 --channel " + channel + " 提交一次。旧版需通过兼容性预检。", "重连后核验节点身份、版本、事务和服务健康。"}
 	case "maintain":
-		return []string{
-			"1. 只读诊断：mynet check && mynet config parity --json && mynet metrics --json",
-			"2. 查看服务与日志：systemctl status mynetd --no-pager && journalctl -u mynetd -n 50 --no-pager",
-			"3. 修复优先用 mynet apply --active --auto 或 mynet config sync，重启服务前向用户确认。",
-		}
+		return []string{"只读检查 mynet check 和 mynet node-status --json，核实服务状态和可用空间。"}
 	default:
-		return []string{
-			"1. 通过 SSH 跑前置检查（uname -sm、/opt 与 /tmp 空间、systemd 状态）。",
-			"2. 下载 artifacts 中对应包并核对 sha256sum，安装 mynet / mynetd / gnb 到 /opt/mynet。",
-			"3. 注册并启动 mynetd 服务：sudo mynet install --gateways " + gwHint + "（确保 mynetd 先跑起来以提供中继）。",
-			"4. 调本机 MCP 的 node_list / node_create 确定 node_id，再调 node_issue_claim_token 签发 10 分钟一次性 token。",
-			"5. 在目标机执行 sudo MYNET_HOME=/opt/mynet mynet node claim --token <CLAIM_TOKEN>，随后重启 mynetd 并执行 mynet check 验收。",
-		}
+		return []string{"只在空白设备上使用官方 " + targetOS + " 一键安装脚本。核对签名索引、平台和渠道。", "可信客户端确认后安装，使用一次性认领凭据绑定节点，再核验节点 ID 和运行状态。"}
 	}
 }

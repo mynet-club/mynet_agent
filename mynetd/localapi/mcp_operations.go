@@ -11,6 +11,7 @@ import (
 )
 
 type upgradeProof struct {
+	routerFacts  string
 	routerResult string
 	Node         string `json:"node_id"`
 	Public       string `json:"public_fingerprint"`
@@ -25,6 +26,7 @@ type upgradeProof struct {
 	Plan         string `json:"plan"`
 }
 type networkOperation struct {
+	managed                                      *managedUpdate
 	id, owner, target, kind, state, rollbackPlan string
 	component, channel                           string
 	port                                         int
@@ -38,9 +40,30 @@ type networkOperation struct {
 var proofPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
 // Older OpenWrt installations have no guarded updater. Never invoke update on them.
-const guardPlatformCheck = "if [ -f /etc/openwrt_release ]; then echo MYNET_OPENWRT; exit 0; fi; "
+const guardPlatformCheck = `if [ -f /etc/openwrt_release ]; then root=/usr/lib/mynet; else root=/opt/mynet; fi
+if [ -e "$root/active" ] || [ -e "$root/receipt.json" ]; then
+ echo "MYNET_MANAGED $root"; exit 0
+fi
+if [ -f /etc/openwrt_release ]; then
+mgr=unknown; command -v opkg >/dev/null && mgr=opkg; command -v apk >/dev/null && mgr=apk
+session=no; command -v setsid >/dev/null && session=yes
+owned=unknown
+case "$mgr" in
+opkg) if installed=$(opkg list-installed) && [ -n "$installed" ]; then
+ owned=no
+ printf '%s\n' "$installed" | grep -Eq '^(luci-app-mynet|mynet-agent|mynet) ' && owned=yes
+ fi;;
+apk) apk info -e luci-app-mynet >/dev/null 2>&1 && owned=yes;;
+esac
+[ ! -e /usr/lib/mynet/receipt.json ] && [ ! -e /usr/lib/mynet/active ] || owned=yes
+legacy=no; [ ! -e /etc/mynet/driver/gnb/bin/gnb ] || legacy=yes
+printf 'MYNET_FACTS %s %s %s %s %s %s %s %s\n' "$(uname -m)" "$(sed -n "s/^DISTRIB_RELEASE=//p" /etc/openwrt_release | tr -d "'")" "$mgr" "$(df -Pk /usr/sbin | awk 'END{print $4}')" "$session" "$owned" "$legacy" "$(/usr/sbin/mynet version 2>/dev/null | head -n1 | awk '{print $1}')"
+echo MYNET_OPENWRT; exit 0; fi; `
 
 func (o *networkOperation) guard(action, plan string) (upgradeProof, error) {
+	if o.managed != nil {
+		return o.managedGuard(action, plan)
+	}
 	if o.router != nil {
 		return o.routerGuard(action, plan)
 	}
@@ -51,6 +74,9 @@ func (o *networkOperation) guard(action, plan string) (upgradeProof, error) {
 			return proof, errors.New("无有效计划")
 		}
 		script += " " + plan
+	}
+	if o.channel != "" {
+		script += " --channel " + shellSingleQuote(o.channel)
 	}
 	timeout := 20 * time.Second
 	if action == "apply" {
@@ -65,9 +91,23 @@ func (o *networkOperation) guard(action, plan string) (upgradeProof, error) {
 	} else {
 		raw, err = runRemoteShellOutput(ctx, "ssh", o.target, o.port, "", "", script, false)
 	}
+	if err == nil && strings.HasPrefix(strings.TrimSpace(raw), "MYNET_MANAGED ") {
+		if action != "preview" {
+			return proof, errors.New("目标安装方式已变更")
+		}
+		o.managed = &managedUpdate{Root: strings.TrimPrefix(strings.TrimSpace(raw), "MYNET_MANAGED ")}
+		return o.managedGuard(action, plan)
+	}
 	if err == nil && strings.HasSuffix("\n"+strings.TrimSpace(raw), "\nMYNET_OPENWRT") {
 		if action != "preview" {
 			return proof, errors.New("目标平台已变更")
+		}
+		if openWrtBuild == "" {
+			lines := strings.Split(strings.TrimSpace(raw), "\n")
+			if len(lines) >= 2 && strings.HasPrefix(lines[len(lines)-2], "MYNET_FACTS ") {
+				proof.routerFacts = strings.TrimPrefix(lines[len(lines)-2], "MYNET_FACTS ")
+				return proof, nil
+			}
 		}
 		return o.routerGuard(action, plan)
 	}
@@ -241,10 +281,33 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 				"message":      fmt.Sprintf("将通过远端 mynet update 验签安装/拉齐 %s（含备份与冷探针失败自动回滚，不修改节点身份与密钥）。10 分钟内确认。", comp),
 			}, false
 		}
-		op := &networkOperation{target: target, port: port, owner: strArg(args, "_owner"), kind: "upgrade"}
+		op := &networkOperation{target: target, port: port, owner: strArg(args, "_owner"), kind: "upgrade", channel: ch, component: "agent"}
 		p, err := op.guard("preview", "")
 		if err != nil {
 			return netError(err.Error())
+		}
+		var native netArgs
+		if p.routerFacts != "" {
+			preview := s.routerPreview(p.routerFacts, ch)
+			preview["target"] = target
+			if preview["state"] != "ready_for_preflight" {
+				return preview, preview["error"] != nil
+			}
+			native = netArgs{"artifacts": preview["artifacts"], "migration_required": preview["migration_required"], "legacy_gnb": preview["legacy_gnb"], "plan_only": true, "sdk_series": preview["sdk_series"]}
+			op.router, err = releaseRouter(preview["sdk_series"].(string), preview["channel"].(string))
+			if err != nil {
+				return netError(err.Error())
+			}
+			if op.router.version != preview["recommended_agent"] {
+				return netError("索引版本已变化，请重新预览")
+			}
+			p, err = op.routerGuard("preview", "")
+			if err != nil {
+				return netError(err.Error())
+			}
+			if p.Version != preview["current_agent"] {
+				return netError("设备版本已变化，请重新预览")
+			}
 		}
 		if !p.Healthy || p.Pending || p.Target == "" {
 			return netError("服务状态或升级条件未满足，未执行变更")
@@ -257,10 +320,26 @@ func (s *Server) operationCall(name string, args netArgs) (any, bool) {
 			return netError("未能建立有效的升级计划")
 		}
 		message := "仅替换已验签的 Agent 程序，保留原密钥存储与节点身份。服务短暂重启，失败由设备端快照恢复。10 分钟内确认。"
-		if op.router != nil {
+		if op.router != nil && op.router.release != nil {
+			message = "仅更新官方签名的 mynet 和 mynetd，保留身份，失败自动恢复。LuCI 与原生包记录保持不变。10 分钟内确认。"
+		} else if op.router != nil {
 			message = "OpenWrt 本机配套开发版（非正式发布），仅替换 mynet 和 mynetd，保留原身份，不修改 LuCI、opkg 记录或密钥。管理服务短暂重启，失败自动恢复。旧程序备份 /usr/sbin/.mynet-upgrade-" + op.id + "/old。10 分钟内确认。"
 		}
-		return netArgs{"dry_run": true, "operation_id": op.id, "target": target, "port": port, "node_id": p.Node, "platform": p.Platform, "channel": p.Channel, "version": p.Version, "target_version": p.Target, "fingerprint": p.Public[:16], "message": message}, false
+		result := netArgs{"component": "agent", "dry_run": true, "operation_id": op.id, "target": target, "port": port, "node_id": p.Node, "platform": p.Platform, "channel": p.Channel, "version": p.Version, "target_version": p.Target, "fingerprint": p.Public[:16], "message": message}
+		if op.managed != nil {
+			result["strategy"] = "managed_update"
+			result["generation"] = op.managed.Plan.Generation
+			result["plan_id"] = op.managed.Plan.ID
+			result["restart"] = op.managed.Plan.Changes[0].Restart
+		}
+		if native != nil {
+			result["component"] = "agent"
+			result["native_package"] = native
+			if native["legacy_gnb"] == true {
+				result["message"] = message + " 设备存在旧版 GNB 驱动，安装 LuCI 整包前必须单独迁移。"
+			}
+		}
+		return result, false
 	}
 	op, release := s.network.acquire(args)
 	if op == nil {

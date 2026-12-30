@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"path"
 	"strings"
 	"time"
 )
@@ -57,7 +56,7 @@ func mcpRemoteExtraToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "remote_deploy_openwrt",
-			Description: "为远端 OpenWrt 路由器（23.05/24.10 opkg 或 25.12 apk）执行远程安装、认领与上线验收。信息不足返回交互式表单（含已有节点选择）；未传 confirm=true 先执行只读机器检查（架构、版本、/overlay 空间、包管理器）并返回确认预览。",
+			Description: "仅在空白 OpenWrt 路由器上使用官方一键脚本。预检固件、架构、空间、包管理器及 V2 签名索引，经可信客户端确认后安装、认领并核验。已有节点请使用远端原位升级。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -139,7 +138,7 @@ echo "DEFAULT_GW=$(ip -4 route show default 2>/dev/null | head -n 1 || echo none
 echo "GW_REACHABLE=$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' https://gw.mynet.club/ 2>/dev/null | grep -qv '^000$' && echo ok || echo unreachable)"
 echo "GWMN_REACHABLE=$(curl -sS --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' https://gwmn.dsplat.com/ 2>/dev/null | grep -qv '^000$' && echo ok || echo unreachable)"
 echo "EXISTING_MYNET=$([ -x /opt/mynet/bin/mynet ] && /opt/mynet/bin/mynet version 2>/dev/null | head -n 1 || echo none)"
-`
+` + freshHostProbe
 	ctx, cancel := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
 	defer cancel()
 	out, err := execFn(ctx, transport, target, port, localUser, "", script)
@@ -584,12 +583,13 @@ func (s *Server) mcpRemoteDeployOpenWrt(args map[string]any) (any, bool) {
 		probeScript := `set -eu
 echo "ARCH=$(uname -m)"
 if [ -f /etc/openwrt_release ]; then . /etc/openwrt_release; echo "RELEASE=${DISTRIB_DESCRIPTION:-unknown}"; fi
+echo "SERIES=$(echo "${DISTRIB_RELEASE:-}" | cut -d. -f1,2)"
 echo "OVERLAY_FREE=$(df -h /overlay 2>/dev/null | awk 'NR==2{print $4}' || echo unknown)"
 echo "TMP_FREE=$(df -h /tmp 2>/dev/null | awk 'NR==2{print $4}' || echo unknown)"
 echo "PKG_MGR=$(` + openWrtManagerProbe + `)"
 echo "GNB=$(` + openWrtGNBProbe + `)"
 echo "EXISTING_MYNET=$([ -x /usr/sbin/mynet ] && /usr/sbin/mynet version 2>/dev/null | head -n 1 || echo none)"
-`
+` + freshHostProbe
 		ctx, cancel := context.WithTimeout(context.Background(), remoteDeployProbeTimeout)
 		pfOut, perr := execFn(ctx, "ssh", target, port, localUser, "", probeScript)
 		cancel()
@@ -618,14 +618,13 @@ echo "EXISTING_MYNET=$([ -x /usr/sbin/mynet ] && /usr/sbin/mynet version 2>/dev/
 			resp["message"] = "OpenWrt 只读检查已完成，请核对设备信息后点击「确认执行」开始安装与认领。"
 			pf := parseKeyValueLines(pfOut)
 			resp["preflight"] = pf
-			arts, warnings, packageErr := openWrtPackages(normalizeRemoteArch(pf["arch"]), pkgMgr, pf["pkg_mgr"], channel, pf["gnb"] == "installed")
 			resp["pkg_mgr"] = pf["pkg_mgr"]
-			resp["artifacts"] = arts
-			if packageErr != nil {
+			if (pf["pkg_mgr"] != "opkg" && pf["pkg_mgr"] != "apk") || (pkgMgr != "auto" && pkgMgr != pf["pkg_mgr"]) || pf["gnb"] == "installed" {
 				resp["preflight_ok"] = false
-				resp["warnings"] = warnings
-				resp["preflight_warning"] = packageErr.Error()
-				resp["message"] = packageErr.Error()
+				resp["preflight_warning"] = "包管理器不匹配或已有 GNB，禁止覆盖"
+				resp["message"] = resp["preflight_warning"]
+			} else {
+				installPreflight(resp, pf, "openwrt", channel)
 			}
 		}
 		return resp, false
@@ -643,50 +642,14 @@ echo "EXISTING_MYNET=$([ -x /usr/sbin/mynet ] && /usr/sbin/mynet version 2>/dev/
 		return map[string]any{"error": "无法解析 OpenWrt 架构与包管理器"}, true
 	}
 	arch := normalizeRemoteArch(lines[0])
-	arts, warnings, packageErr := openWrtPackages(arch, pkgMgr, lines[1], channel, len(lines) > 2 && lines[2] == "installed")
-	if packageErr != nil {
-		return map[string]any{"error": packageErr.Error(), "warnings": warnings}, true
+	if len(lines) != 3 || (lines[1] != "apk" && lines[1] != "opkg") || (pkgMgr != "auto" && pkgMgr != lines[1]) || lines[2] == "installed" {
+		return netError("包管理器或 GNB 状态异常")
 	}
 	pkgMgr = lines[1]
-
-	pushFn := pushRemoteFile
-	if mcpRemotePushOverride != nil {
-		pushFn = mcpRemotePushOverride
-	}
-
-	var b strings.Builder
-	b.WriteString("set -eu\nmkdir -p /tmp/mynet-owrt-install\ncd /tmp/mynet-owrt-install\n")
-	for _, a := range arts {
-		dlCtx, cancelDL := context.WithTimeout(context.Background(), remoteDeployDownloadTimeout)
-		pkgBytes, dlErr := downloadAndVerifyArtifact(dlCtx, a)
-		cancelDL()
-		if dlErr != nil {
-			return map[string]any{"error": fmt.Sprintf("本机下载或校验 OpenWrt 产物 %s 失败: %v", a.File, dlErr)}, true
-		}
-		baseFile := path.Base(a.File)
-		remotePath := path.Join("/tmp/mynet-owrt-install", baseFile)
-		pushCtx, cancelPush := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-		pushOut, pushErr := pushFn(pushCtx, "ssh", target, port, localUser, pkgBytes, remotePath)
-		cancelPush()
-		if pushErr != nil {
-			return map[string]any{"error": fmt.Sprintf("推送 OpenWrt 产物 %s 到路由器失败: %v", baseFile, pushErr), "output": truncateOutput(pushOut, 1024)}, true
-		}
-		fmt.Fprintf(&b, "echo '%s  %s' | sha256sum -c -\n", a.SHA256, baseFile)
-		if pkgMgr == "apk" {
-			fmt.Fprintf(&b, "apk add --allow-untrusted %s\n", shellSingleQuote(baseFile))
-		} else {
-			fmt.Fprintf(&b, "opkg install %s\n", shellSingleQuote(baseFile))
-		}
-	}
-	b.WriteString("/etc/init.d/mynetd enable && /etc/init.d/mynetd start\n")
-
-	instCtx, cancelInst := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-	instOut, err := execFn(instCtx, "ssh", target, port, localUser, "", b.String())
-	cancelInst()
+	installedVersion, err := runOfficialInstaller(execFn, "ssh", target, port, localUser, "openwrt", channel, "", strArg(args, "_installer_digest"))
 	if err != nil {
-		return map[string]any{"error": "OpenWrt 安装包安装失败: " + err.Error(), "output": truncateOutput(instOut, 2000)}, true
+		return netError(err.Error())
 	}
-
 	if nodeID == "" {
 		created, isErr := s.mcpNodeCreate(map[string]any{
 			"node_name":   nodeName,
@@ -738,7 +701,7 @@ MYNET_HOME=/etc/mynet mynet check || true
 		"channel":   channel,
 		"node_id":   nodeID,
 		"node_name": nodeName,
-		"artifacts": arts,
+		"version":   installedVersion, "verified": verifyRemoteClaim(execFn, "ssh", target, port, localUser, "openwrt", nodeID),
 	}, false
 }
 

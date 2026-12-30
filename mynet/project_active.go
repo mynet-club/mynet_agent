@@ -245,6 +245,25 @@ func writeGnbProjection(gi *domain.GnbIntent, dry bool) error {
 	return writeGnbProjectionWithCloudProxy(gi, nil, dry)
 }
 
+// Reapplying an online projection must not replace the active identity files.
+// Keep the original intent intact for the caller and for relay policy derivation.
+func onlineProjectionIntent(dir string, gi *domain.GnbIntent) (*domain.GnbIntent, error) {
+	if gi.Identity.PrivateKey == "" && gi.Identity.PublicKey == "" {
+		return gi, nil
+	}
+	keep, err := preserveRefreshIdentity(dir, gi.Identity.NodeID, gi.Identity.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	if !keep {
+		return gi, nil
+	}
+	projected := *gi
+	projected.Identity.PrivateKey = ""
+	projected.Identity.PublicKey = ""
+	return &projected, nil
+}
+
 func writeGnbProjectionWithCloudProxy(gi *domain.GnbIntent, cloudPerm *domain.ProxyPermission, dry bool) error {
 	nodeID := gi.Identity.NodeID
 	if nodeID == "" {
@@ -268,7 +287,14 @@ func writeGnbProjectionWithCloudProxy(gi *domain.GnbIntent, cloudPerm *domain.Pr
 	if err := utils.SafeCreateDir(d.ConfDir, 0o700); err != nil {
 		return err
 	}
-	if err := d.WriteIntent(gi); err != nil {
+	projected := gi
+	if form == "online" {
+		projected, err = onlineProjectionIntent(confDir, gi)
+		if err != nil {
+			return fmt.Errorf("online identity: %w", err)
+		}
+	}
+	if err := d.WriteIntent(projected); err != nil {
 		return fmt.Errorf("WriteIntent: %w", err)
 	}
 	if err := writeProxyProjection(nodeID, pp, false); err != nil {

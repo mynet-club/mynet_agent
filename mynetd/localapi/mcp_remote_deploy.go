@@ -303,7 +303,7 @@ func mcpRemoteDeployToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "remote_deploy_node",
-			Description: "通过本机 MCP 端到端在远端 Linux 主机或本机 OrbStack Ubuntu 虚拟机上完成：探测架构 → 从 ctl.mynet.club 下载并核验 SHA256 → 安装纯 Agent CLI → 创建节点并免登录认领（token 全程不外泄）→ 启动隧道与路由 → 可选一键开启旁路网关（含 nftables、防火墙持久化与出口透明分流）。破坏性操作：未传 confirm=true 仅返回预览，传 confirm=true 才执行。",
+			Description: "仅在空白 Linux systemd 主机或 OrbStack Ubuntu 虚拟机安装。先核对官方一键安装脚本、V2 签名索引和设备信息，经可信客户端确认后安装、认领并核验。已有节点请使用远端原位升级。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -597,6 +597,7 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 			resp["preflight_ok"] = true
 			resp["preflight"] = pf
 			resp["message"] = "只读检查已完成，请核对目标机现状后点击「确认执行」以开始远程安装与配置。"
+			installPreflight(resp, pf, "linux", channel)
 		}
 		return resp, false
 	}
@@ -624,77 +625,9 @@ func (s *Server) mcpRemoteDeployNode(args map[string]any) (any, bool) {
 	}
 	steps = append(steps, map[string]any{"step": "preflight", "os": remoteOS, "arch": arch, "gateways": gwList})
 
-	// 2. 向 ctl.mynet.club 解析目标包与 SHA256
-	ctlBase := resolveMCPCTLBaseURL()
-	artifacts, warnings := fetchRemoteArtifacts(context.Background(), ctlBase, []string{"mynet-cli"}, "linux", arch, channel, "")
-	var agentArt *remoteInstallArtifact
-	for i := range artifacts {
-		if artifacts[i].Product == "mynet-cli" {
-			agentArt = &artifacts[i]
-			break
-		}
-	}
-	if agentArt == nil {
-		return map[string]any{
-			"error":    fmt.Sprintf("未在 %s (%s 渠道) 找到 linux/%s 的 mynet-cli 产物", ctlBase, channel, arch),
-			"warnings": warnings,
-		}, true
-	}
-	if !reSafeHex64.MatchString(agentArt.SHA256) {
-		return map[string]any{"error": "远端产物缺少合法 SHA256 校验值，拒绝安装"}, true
-	}
-	steps = append(steps, map[string]any{
-		"step":    "resolve_artifact",
-		"version": agentArt.Version,
-		"file":    agentArt.File,
-		"url":     agentArt.URL,
-		"signed":  agentArt.Signed,
-	})
-
-	// 3. 本机下载并校验 SHA256（可走本机加速），再通过 SSH/Orb 管道直推到目标机（无需目标机直连外网/Cloudflare）
-	dlCtx, cancelDL := context.WithTimeout(context.Background(), remoteDeployDownloadTimeout)
-	pkgBytes, err := downloadAndVerifyArtifact(dlCtx, *agentArt)
-	cancelDL()
+	installedVersion, err := runOfficialInstaller(execFn, transport, target, port, localUser, "linux", channel, gwList, strArg(args, "_installer_digest"))
 	if err != nil {
-		return map[string]any{
-			"error": "本机下载或校验安装包失败: " + err.Error(),
-			"steps": steps,
-		}, true
-	}
-
-	pushFn := pushRemoteFile
-	if mcpRemotePushOverride != nil {
-		pushFn = mcpRemotePushOverride
-	}
-	remotePkgPath := path.Join("/tmp/mynet-mcp-install", path.Base(agentArt.File))
-	pushCtx, cancelPush := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-	pushOut, err := pushFn(pushCtx, transport, target, port, localUser, pkgBytes, remotePkgPath)
-	cancelPush()
-	if err != nil {
-		return map[string]any{
-			"error":  "推送安装包到目标机失败: " + err.Error(),
-			"steps":  steps,
-			"output": truncateOutput(pushOut, 2048),
-		}, true
-	}
-	steps = append(steps, map[string]any{
-		"step":            "download_and_push",
-		"size_bytes":      len(pkgBytes),
-		"sha256_verified": true,
-		"remote_path":     remotePkgPath,
-	})
-
-	// 4. 在目标机复核 SHA256、解压并执行 install.sh（零外网下载）
-	installScript := buildRemoteLinuxInstallScript(path.Base(agentArt.File), agentArt.SHA256, gwList)
-	instCtx, cancelInst := context.WithTimeout(context.Background(), remoteDeployCmdTimeout)
-	instOut, err := execFn(instCtx, transport, target, port, localUser, "", installScript)
-	cancelInst()
-	if err != nil {
-		return map[string]any{
-			"error":  "远端解压或安装失败: " + err.Error(),
-			"steps":  steps,
-			"output": truncateOutput(instOut, 2048),
-		}, true
+		return netError(err.Error())
 	}
 	steps = append(steps, map[string]any{"step": "install", "ok": true})
 
@@ -810,13 +743,14 @@ echo "FW_RULE=$(ip rule show 2>/dev/null | grep '0xc8' | head -n 1)"
 		"target":         target,
 		"arch":           arch,
 		"channel":        channel,
-		"version":        agentArt.Version,
+		"version":        installedVersion,
 		"node_id":        nodeID,
 		"node_name":      nodeName,
 		"overlay_ip":     overlayIP,
 		"enable_gateway": enableGateway,
 		"exit_node_id":   exitNodeID,
 		"verify":         verifyMap,
+		"verified":       verifyRemoteClaim(execFn, transport, target, port, localUser, "linux", nodeID),
 		"steps":          steps,
 	}, false
 }

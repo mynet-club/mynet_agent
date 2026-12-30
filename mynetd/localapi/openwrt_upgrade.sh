@@ -57,9 +57,16 @@ pair() {
 
 preflight() {
     [ -f /etc/openwrt_release ] && [ "$(uname -m)" = x86_64 ] || return 1
+    # Refuse to modify files adopted by a package manager since preview.
+    [ ! -e /usr/lib/mynet/active ] && [ ! -e /usr/lib/mynet/receipt.json ] || return 1
+    if command -v opkg >/dev/null; then
+        installed=$(opkg list-installed) || return 1
+        [ -n "$installed" ] || return 1
+        if printf '%s\n' "$installed" | grep -Eq '^(luci-app-mynet|mynet-agent|mynet) '; then return 1; fi
+    fi
     [ -x "$service" ] && [ ! -e "$MYNET_HOME/state/upgrade_pending.json" ] || return 1
     [ -w "$bin" ] && [ "$(df -Pk "$bin" | awk 'END{print $4}')" -ge 98304 ] || return 1
-    for cmd in nohup setsid tar sha256sum jsonfilter curl sync; do command -v "$cmd" >/dev/null || return 1; done
+    for cmd in setsid tar sha256sum jsonfilter curl sync; do command -v "$cmd" >/dev/null || return 1; done
     for file in "$bin/mynet" "$bin/mynetd"; do
         [ -f "$file" ] && [ -x "$file" ] && [ ! -L "$file" ] || return 1
     done
@@ -145,7 +152,8 @@ if [ "${10:-}" != worker ]; then
     [ "$(digest "$dir/new/worker.sh")" = "$worker_digest" ] || exit 1
     echo pending > "$dir/result"
     trap - EXIT
-    nohup setsid sh "$dir/new/worker.sh" "$@" worker </dev/null >"$dir/worker.log" 2>&1 &
+    # BusyBox often omits nohup. Ignore HUP before detaching from SSH.
+    (trap '' HUP; exec setsid sh "$dir/new/worker.sh" "$@" worker) </dev/null >"$dir/worker.log" 2>&1 &
     echo queued
     exit 0
 fi
