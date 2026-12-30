@@ -1,14 +1,12 @@
 package mynet
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -83,7 +81,7 @@ type NodeStatus struct {
 
 	// ── ⑤ 对端与路由区（P2）────────────────────────────────
 	// Peers 含本机那一行 + 每个对端一行。每行三件事：
-	// 配置里有没有、OS 路由装没装、链路通不通（gnb_ctl 有则给）。
+	// 配置里有没有、OS 路由装没装、链路通不通（gnb.map 有则给）。
 	Peers             []PeerRow `json:"peers"`
 	TransportObserved bool      `json:"transport_observed,omitempty"`
 	// IndexNodes 本机 address.conf 中配置的 GNB Index 索引/协调节点，供拓扑图展示。
@@ -116,7 +114,7 @@ type PeerRow struct {
 	Link string `json:"link,omitempty"`
 	// ConnectionStatus 统一连接状态：direct / relay / disconnected / connecting / unknown / local
 	ConnectionStatus string `json:"connection_status,omitempty"`
-	// LatencyMs gnb_ctl 报的时延（ms）；0 表示未测量或非直连
+	// LatencyMs gnb.map 报的时延（ms）；0 表示未测量或非直连
 	LatencyMs int `json:"latency_ms,omitempty"`
 	// LastConfirmedAt 最近一次有效链路收包确认时间（Unix 秒）
 	LastConfirmedAt *int64 `json:"last_confirmed_at,omitempty"`
@@ -153,9 +151,10 @@ type statusProbe struct {
 	localRouteExists func(dest string) bool
 	// findIface 找挂了某 IP 的接口名
 	findIface func(ip string) string
+	routeText   func() string
 	// ifaceExists 按接口名查存在（tun 健康信号的「tun 在不在」事实；可空）
 	ifaceExists func(name string) bool
-	// gnbPeerLinks 读 gnb_ctl 的对端链路态；不可用时返回 nil
+	// gnbPeerLinks 读 gnb.map 的对端链路态；不可用时返回 nil
 	// （前端显示 unknown，不猜）。key = nodeID。
 	gnbPeerLinks func(confDir string) map[int64]PeerLinkInfo
 }
@@ -172,7 +171,7 @@ func ComputeNodeStatus() NodeStatus {
 
 func defaultProbe() statusProbe {
 	home := utils.GetMyNetHome()
-	route, local := statusRouteProbes()
+	route, local, routeText := statusRouteProbes()
 	return statusProbe{
 		home:             home,
 		gnbPath:          lookGnb(),
@@ -183,6 +182,7 @@ func defaultProbe() statusProbe {
 		ifaceExists:      ifaceExistsByName,
 		ifaceStats:       ifaceStats,
 		procUptimeSec:    procUptimeSec,
+		routeText:        routeText,
 		gnbPeerLinks:     gnbPeerLinksOf,
 	}
 }
@@ -196,7 +196,7 @@ type PeerLinkInfo struct {
 	LastConfirmedAt  *int64
 }
 
-// gnbPeerLinksOf 委托 driver 包读 gnb_ctl。失败返回 nil ——
+// gnbPeerLinksOf 委托 driver 包读 gnb.map。失败返回 nil ——
 // 链路态拿不到就是拿不到，不编。
 func gnbPeerLinksOf(confDir string) map[int64]PeerLinkInfo {
 	raw := driver.GnbPeerLinks(confDir)
@@ -214,163 +214,6 @@ func gnbPeerLinksOf(confDir string) map[int64]PeerLinkInfo {
 		}
 	}
 	return m
-}
-
-// ifaceStats 读接口计数器。Linux 走 sysfs，darwin 用 netstat -ibn（utun 的
-// ifconfig 不报 RX/TX bytes，会恒 0 —— 2026-10-28 本机 utun4 实测），
-// Windows 用 IP Helper API。
-func ifaceStats(iface string) (rx, tx int64, mtu int, ok bool) {
-	if runtime.GOOS == "windows" {
-		return windowsIfaceBytes(iface)
-	}
-	// Linux：/sys/class/net/<if>/statistics/{rx,tx}_bytes
-	if b, err := os.ReadFile(filepath.Join("/sys/class/net", iface, "statistics", "rx_bytes")); err == nil {
-		rx, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		if b, err := os.ReadFile(filepath.Join("/sys/class/net", iface, "statistics", "tx_bytes")); err == nil {
-			tx, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		}
-		if b, err := os.ReadFile(filepath.Join("/sys/class/net", iface, "mtu")); err == nil {
-			mtu, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-		}
-		return rx, tx, mtu, true
-	}
-	// darwin/BSD：netstat -ibn 的 <Link#> 行才有 Ibytes/Obytes
-	if rx, tx, mtu, ok := netstatIfaceBytes(iface); ok {
-		return rx, tx, mtu, true
-	}
-	// 回退：ifconfig 只保证 mtu（utun 常不报计数器）
-	bin := lookPathAny("ifconfig")
-	if bin == "" {
-		return 0, 0, 0, false
-	}
-	out, err := statusOutput(bin, iface)
-	if err != nil {
-		return 0, 0, 0, false
-	}
-	s := string(out)
-	if !strings.Contains(s, iface+":") && !strings.Contains(s, iface+" ") {
-		return 0, 0, 0, false
-	}
-	for _, ln := range strings.Split(s, "\n") {
-		f := strings.Fields(ln)
-		for i := 0; i+1 < len(f); i++ {
-			if f[i] == "mtu" {
-				mtu, _ = strconv.Atoi(f[i+1])
-			}
-		}
-		if n := parseCountAfter(ln, "bytes"); n > 0 && strings.Contains(ln, "RX") {
-			rx = n
-		}
-		if n := parseCountAfter(ln, "bytes"); n > 0 && strings.Contains(ln, "TX") {
-			tx = n
-		}
-	}
-	return rx, tx, mtu, true
-}
-
-// netstatIfaceBytes 解析 `netstat -ibn` 中接口的 <Link#> 行。
-// 形如：utun4  1400  <Link#25>  597606  0  571673514  318261  0  98392561  0
-// 列：Name Mtu Network Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll（Address 空）
-func netstatIfaceBytes(iface string) (rx, tx int64, mtu int, ok bool) {
-	bin := lookPathAny("netstat")
-	if bin == "" {
-		return 0, 0, 0, false
-	}
-	out, err := statusOutput(bin, "-ibn")
-	if err != nil {
-		return 0, 0, 0, false
-	}
-	return parseNetstatIfaceBytes(string(out), iface)
-}
-
-// parseNetstatIfaceBytes 从 netstat -ibn 文本取 <Link> 行计数（可测）。
-func parseNetstatIfaceBytes(out, iface string) (rx, tx int64, mtu int, ok bool) {
-	for _, ln := range strings.Split(out, "\n") {
-		f := strings.Fields(ln)
-		if len(f) < 9 || f[0] != iface || !strings.HasPrefix(f[2], "<Link") {
-			continue
-		}
-		mtu, _ = strconv.Atoi(f[1])
-		// <Link> 行无 Address：Ipkts Ierrs Ibytes Opkts Oerrs Obytes = f[3..8]
-		rx, _ = strconv.ParseInt(f[5], 10, 64)
-		tx, _ = strconv.ParseInt(f[8], 10, 64)
-		return rx, tx, mtu, true
-	}
-	return 0, 0, 0, false
-}
-
-func parseCountAfter(s, key string) int64 {
-	i := strings.Index(s, key)
-	if i < 0 {
-		return 0
-	}
-	f := strings.Fields(s[i+len(key):])
-	if len(f) == 0 {
-		return 0
-	}
-	n, _ := strconv.ParseInt(strings.Trim(f[0], ","), 10, 64)
-	return n
-}
-
-// procUptimeSec 进程运行时长。Linux 读 /proc/<pid>/stat 的 starttime，
-// darwin 用 ps -o etime=（elapsed）。
-func procUptimeSec(pid int) int64 {
-	if b, err := os.ReadFile("/proc/uptime"); err == nil {
-		// /proc/<pid>/stat 第 22 个字段是 starttime（clock ticks）
-		st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-		if err == nil {
-			// comm 可能带空格括号，从最后一个 ')' 之后切
-			s := string(st)
-			if i := strings.LastIndex(s, ")"); i >= 0 {
-				f := strings.Fields(s[i+1:])
-				// f[0]=state … starttime 是 f[19]（0-based，从 state 起）
-				if len(f) > 19 {
-					startTicks, _ := strconv.ParseInt(f[19], 10, 64)
-					var up float64
-					fmtS := strings.Fields(string(b))
-					if len(fmtS) > 0 {
-						up, _ = strconv.ParseFloat(fmtS[0], 64)
-					}
-					hz := float64(100) // Linux USER_HZ 通常 100
-					if up > 0 && startTicks > 0 {
-						return int64(up - float64(startTicks)/hz)
-					}
-				}
-			}
-		}
-	}
-	// darwin / 兜底：ps -o etime=
-	bin := lookPathAny("ps")
-	if bin == "" {
-		return 0
-	}
-	out, err := statusOutput(bin, "-o", "etime=", "-p", strconv.Itoa(pid))
-	if err != nil {
-		return 0
-	}
-	return parseETime(strings.TrimSpace(string(out)))
-}
-
-// parseETime 解析 ps etime：[[dd-]hh:]mm:ss
-func parseETime(s string) int64 {
-	if s == "" {
-		return 0
-	}
-	s = strings.TrimSpace(s)
-	days := int64(0)
-	if i := strings.Index(s, "-"); i >= 0 {
-		days, _ = strconv.ParseInt(s[:i], 10, 64)
-		s = s[i+1:]
-	}
-	parts := strings.Split(s, ":")
-	var sec int64
-	mult := int64(1)
-	for i := len(parts) - 1; i >= 0; i-- {
-		n, _ := strconv.ParseInt(parts[i], 10, 64)
-		sec += n * mult
-		mult *= 60
-	}
-	return days*86400 + sec
 }
 
 func lookGnb() string {
@@ -666,7 +509,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	// ⑤ 对端表 + 路由：每个对端 /32 都要在系统路由表里
 	routed := 0
 	var missing []string
-	// 链路态来自 gnb_ctl；拿不到就留 unknown，不编
+	// 链路态来自 gnb.map；拿不到就留 unknown，不编
 	var links map[int64]PeerLinkInfo
 	if st.ProcessUp && st.TunUp && p.gnbPeerLinks != nil {
 		// gnb -c 指运行投影时 gnb.map 在 /var/run/mynet/<id>/（不在 conf 节点目录）
@@ -720,7 +563,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 			NodeID:           r.NodeID,
 			Overlay:          r.PeerIP,
 			Routed:           ok,
-			Link:             "unknown", // gnb_ctl 不可用时如实说未知，别猜
+			Link:             "unknown", // gnb.map 不可用时如实说未知，别猜
 			ConnectionStatus: "unknown",
 			ObservedAt:       observedAt,
 		}
@@ -775,7 +618,9 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 		st.RouteConfText = string(b)
 	}
 	st.IndexNodes = loadIndexNodes(filepath.Join(gnbConf, "address.conf"))
-	st.SystemRoutesText = dumpSystemRoutes()
+	if p.routeText != nil {
+		st.SystemRoutesText = p.routeText()
+	}
 
 	// ── ④ 判状态 ─────────────────────────────────────────
 	switch {
@@ -1077,15 +922,6 @@ func cmdNodeStatusJSON(args []string) int {
 		return 1
 	}
 	return 0
-}
-
-// Status helpers run inside a long-lived daemon. Bound subprocesses and inherited pipes.
-func statusOutput(bin string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.WaitDelay = time.Second
-	return cmd.Output()
 }
 
 func clipText(s string, n int) string {

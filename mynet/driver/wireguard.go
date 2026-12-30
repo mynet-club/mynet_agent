@@ -8,12 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/logger"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-// WireGuardDriver 只读 + 生命周期。解析 `wg show`。
+// WireGuardDriver 只读 + 生命周期。状态使用原生控制接口。
 type WireGuardDriver struct {
 	Interface string
 	NodeID    int64
@@ -45,8 +48,7 @@ func (d *WireGuardDriver) GetDriverType() domain.VPNDriverType {
 }
 
 func (d *WireGuardDriver) IsAvailable() bool {
-	_, err := d.Exec("wg", "show", d.Interface)
-	return err == nil
+	return d.Refresh() == nil
 }
 
 func (d *WireGuardDriver) IsProcessAlive() bool { return d.IsAvailable() }
@@ -64,37 +66,62 @@ func (d *WireGuardDriver) Capabilities() domain.DriverCaps {
 }
 
 func (d *WireGuardDriver) Refresh() error {
-	_, err := d.dump()
+	_, err := d.GetAllPeers()
 	return err
 }
 
 func (d *WireGuardDriver) GetAllPeers() ([]*domain.VPNPeer, error) {
-	rows, err := d.dump()
+	c, err := wgctrl.New()
 	if err != nil {
 		return nil, err
 	}
+	defer c.Close()
+	dev, err := c.Device(d.Interface)
+	if err != nil {
+		return nil, err
+	}
+	return wireGuardPeers(dev), nil
+}
+
+// FirstWireGuard preserves the previous first-interface policy. Only expose
+// the same public status fields as GetAllPeers, never the raw device.
+func FirstWireGuard() (string, []*domain.VPNPeer, error) {
+	c, err := wgctrl.New()
+	if err != nil {
+		return "", nil, err
+	}
+	defer c.Close()
+	devices, err := c.Devices()
+	if err != nil || len(devices) == 0 {
+		return "", nil, err
+	}
+	return devices[0].Name, wireGuardPeers(devices[0]), nil
+}
+
+func wireGuardPeers(dev *wgtypes.Device) []*domain.VPNPeer {
 	var peers []*domain.VPNPeer
-	for _, r := range rows {
-		if !r.isPeer {
-			continue
+	for i, p := range dev.Peers {
+		var ips []string
+		for _, ip := range p.AllowedIPs {
+			ips = append(ips, ip.String())
 		}
 		status := "offline"
-		if r.handshake {
+		if !p.LastHandshakeTime.IsZero() && time.Since(p.LastHandshakeTime) < 2*time.Minute {
 			status = "online"
 		}
+		endpoint := "(none)"
+		if p.Endpoint != nil {
+			endpoint = p.Endpoint.String()
+		}
+		allowed := strings.Join(ips, ",")
 		peers = append(peers, &domain.VPNPeer{
-			PeerID:           r.peerNum,
-			NodeID:           r.nodeID,
-			VirtualIP:        strings.Join(r.allowedIPs, ","),
-			ConnectionStatus: status,
-			Endpoint:         r.endpoint,
-			RxBytes:          r.rx,
-			TxBytes:          r.tx,
-			LastHandshake:    r.lastHS,
-			AllowedIPs:       strings.Join(r.allowedIPs, ","),
+			PeerID: int64(i + 1), VirtualIP: allowed, AllowedIPs: allowed,
+			ConnectionStatus: status, Endpoint: endpoint,
+			RxBytes: uint64(p.ReceiveBytes), TxBytes: uint64(p.TransmitBytes),
+			LastHandshake: p.LastHandshakeTime,
 		})
 	}
-	return peers, nil
+	return peers
 }
 
 func (d *WireGuardDriver) GetOnlinePeers() ([]*domain.VPNPeer, error) {
@@ -133,18 +160,21 @@ func (d *WireGuardDriver) GetNetworkSummary() (*domain.VPNNetworkSummary, error)
 	if err != nil {
 		return nil, err
 	}
-	on, _ := d.GetOnlinePeers()
+	online := 0
 	var rx, tx uint64
 	for _, p := range peers {
+		if p.IsOnline() {
+			online++
+		}
 		rx += p.RxBytes
 		tx += p.TxBytes
 	}
 	return &domain.VPNNetworkSummary{
 		TotalPeers:     len(peers),
-		OnlinePeers:    len(on),
+		OnlinePeers:    online,
 		TotalRxBytes:   rx,
 		TotalTxBytes:   tx,
-		IsProcessAlive: d.IsProcessAlive(),
+		IsProcessAlive: true, // Successful native read above proves the interface exists.
 		LastUpdate:     time.Now(),
 	}, nil
 }
@@ -418,14 +448,6 @@ type wgRow struct {
 	rx, tx     uint64
 	lastHS     time.Time
 	listenPort int
-}
-
-func (d *WireGuardDriver) dump() ([]wgRow, error) {
-	out, err := d.Exec("wg", "show", d.Interface, "dump")
-	if err != nil {
-		return nil, fmt.Errorf("wg show dump: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return parseWGDump(string(out)), nil
 }
 
 func parseWGDump(s string) []wgRow {

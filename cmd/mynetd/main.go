@@ -812,8 +812,11 @@ func runAgent(ctx context.Context) {
 	_ = api.Close()
 }
 
-// execMynet 命令分派：全平台统一 exec mynet <子命令>。
+// execMynet handles exact read-only queries locally; all mutations use the executor.
 func execMynet(argv []string) (any, error) {
+	if out, err, ok := nativeStatus(argv); ok {
+		return out, err
+	}
 	return execMynetInternal(argv, "", false)
 }
 
@@ -871,11 +874,8 @@ func mynetBin() string {
 
 // heartbeatLoop 组装心跳并上报后端。
 //
-// 采集只在**启动时**走一次执行器（`mynet metrics --json`），把快照缓存下来；
-// 后续每一拍只用缓存重打时间戳发「存活」心跳，**不再 exec mynet**（2026-10-15
-// 用户裁定：mynetd 是纯通信层，常驻路径不背系统采集）。
-//
-// ⚠️ 采集在**执行器**里（mynet 二进制）—— AGENTS.md §1.2：mynetd 不含探测解析。
+// 启动或缓存失效后通过 nativeStatus 在进程内采集一次 metrics。
+// 稳态心跳复用快照，只更新时间戳。
 type heartbeatLoop struct {
 	ops func(argv []string) (string, string, error)
 

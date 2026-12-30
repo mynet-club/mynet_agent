@@ -760,7 +760,7 @@ func TestGnbCtlStatusPassesFullFlags(t *testing.T) {
 		return []byte(gnbStatusOutput), nil
 	}
 
-	if !d.IsAvailable() {
+	if _, err := d.ctlStatus(); err != nil {
 		t.Fatal("有真状态输出时应判为可用")
 	}
 	got := strings.Join(calls, " ")
@@ -777,11 +777,11 @@ func TestGnbCtlStatusRejectsUsageOutput(t *testing.T) {
 	d.Binary = stubGnbBinary(t)
 	d.Exec = func(string, ...string) ([]byte, error) { return []byte(gnbUsageOutput), nil }
 
-	if d.IsAvailable() {
+	if _, err := d.ctlStatus(); err == nil {
 		t.Fatal("gnb_ctl 打印 usage 时退出码也是 0 —— 只看退出码会把「命令没干活」当成「驱动可用」")
 	}
-	if _, err := d.GetAllPeers(); err == nil {
-		t.Fatal("GetAllPeers 必须报错，不能把 usage 文本当状态解析成 0 个 peer")
+	if _, err := d.ctlStatus(); err == nil {
+		t.Fatal("ctlStatus 必须报错，不能把 usage 文本当状态解析成 0 个 peer")
 	}
 }
 
@@ -791,10 +791,10 @@ func TestGnbCtlStatusRejectsCtlBlockError(t *testing.T) {
 	d.Binary = stubGnbBinary(t)
 	d.Exec = func(string, ...string) ([]byte, error) { return []byte(gnbCtlBlockError), nil }
 
-	if d.IsAvailable() {
+	if _, err := d.ctlStatus(); err == nil {
 		t.Fatal("读不到 ctl block（gnb.map 是 0600 root:root）时退出码仍是 0，必须靠输出判")
 	}
-	_, err := d.GetAllPeers()
+	_, err := d.ctlStatus()
 	if err == nil {
 		t.Fatal("应报错")
 	}
@@ -809,7 +809,8 @@ func TestGnbParseStatusFromRealCtlOutput(t *testing.T) {
 	d.Binary = stubGnbBinary(t)
 	d.Exec = func(string, ...string) ([]byte, error) { return []byte(gnbStatusOutput), nil }
 
-	peers, err := d.GetAllPeers()
+	out, err := d.ctlStatus()
+	peers := parseGNBStatus(out)
 	if err != nil {
 		t.Fatal(err)
 	}

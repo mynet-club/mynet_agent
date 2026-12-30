@@ -249,14 +249,10 @@ type wgPeerLive struct {
 	LastHandshake time.Time
 }
 
-// probeWGPeerLive 读 wg show dump 里该节点的 handshake。ok=false = 找不到接口/peer。
+// probeWGPeerLive 读原生 WireGuard 接口 里该节点的 handshake。ok=false = 找不到接口/peer。
 func probeWGPeerLive(nodeID int64) (wgPeerLive, bool) {
 	// 与 factory.DetectDriver 同思路：先 wg，再认不到就不算 wg。
 	d := driver.NewWireGuardDriver("wg0", 0)
-	d.Exec = statusOutput
-	if !d.IsAvailable() {
-		return wgPeerLive{}, false
-	}
 	peers, err := d.GetAllPeers()
 	if err != nil {
 		return wgPeerLive{}, false

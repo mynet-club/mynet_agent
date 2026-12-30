@@ -27,3 +27,23 @@ func TestRuntimeStatusWiring(t *testing.T) {
 		t.Fatalf("dns hook: %s %v", b, err)
 	}
 }
+
+func TestNativeStatusDispatch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	t.Setenv("MYNET_DATA_HOME", "")
+	t.Setenv("MYNET_CONFIG_HOME", "")
+	t.Setenv("MYNET_BIN", home+"/missing")
+	t.Setenv("PATH", home)
+	for _, args := range [][]string{{"metrics", "--json"}, {"node-status", "--json"}, {"node-status", "--json", "--activity"}, {"proxy", "dns-hook", "status"}} {
+		stdout, _, err := execMynetStd(args)
+		if err != nil || stdout == "" || args[0] != "proxy" && !json.Valid([]byte(stdout)) {
+			t.Fatalf("%q: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{{"metrics", "--json", "other"}, {"proxy", "dns-hook", "start"}, {"node-status --json"}, {"apply"}} {
+		if _, _, ok := nativeStatus(args); ok {
+			t.Fatalf("unexpected native command: %q", args)
+		}
+	}
+}
