@@ -1897,17 +1897,34 @@ func watchDNSHook(listen string) int {
 }
 
 func dnsHookStatus(asJSON bool) int {
+	if err := writeDNSHookStatus(os.Stdout, asJSON); err != nil {
+		return 1
+	}
+	return 0
+}
+
+// DNSHookStatusText returns the same report as proxy dns-hook status without redirecting process stdout.
+func DNSHookStatusText() ([]byte, error) {
+	var buf bytes.Buffer
+	err := writeDNSHookStatus(&buf, false)
+	return buf.Bytes(), err
+}
+
+func writeDNSHookStatus(w io.Writer, asJSON bool) error {
 	pid := readHookPID()
 	alive := pid > 0 && processAlive(pid)
 	pins := newPCProxySession()
 	if err := pins.load(hookTunDevice()); err != nil {
-		return 1
+		return err
 	}
 	routesOnly := alive && pcRoutesReady(pid)
-	state := accelerationStateReady(DNSHookWanted(), alive, liveHookTunDevice() != "",
-		accelerationNodeReady(), routesOnly || dnsResolutionReady())
+	wanted := DNSHookWanted()
+	tun := liveHookTunDevice()
+	// Only probe dependencies that can change the state. Avoid idle DNS traffic.
+	ready := !alive && wanted && tun != "" && accelerationNodeReady()
+	state := accelerationStateReady(wanted, alive, tun != "", ready, ready && dnsResolutionReady())
 	if routesOnly && !asJSON {
-		fmt.Println("routes_only=true")
+		fmt.Fprintln(w, "routes_only=true")
 	}
 	if alive && !routesOnly {
 		switch hookDNSObservation(pid) {
@@ -1917,10 +1934,10 @@ func dnsHookStatus(asJSON bool) int {
 			state = "dns_overridden"
 		}
 	}
-	if hookDNSInterrupted() && DNSHookWanted() {
+	if hookDNSInterrupted() && wanted {
 		state = "dns_overridden"
 	}
-	if st, err := LoadProxyState(); err == nil && st != nil && st.Desktop != nil && st.Desktop.GlobalMode && st.Desktop.Enabled {
+	if st, err := readProxyState(); err == nil && st != nil && st.Desktop != nil && st.Desktop.GlobalMode && st.Desktop.Enabled {
 		if pins.LastError != "" {
 			state = "global_error"
 		} else if alive && pins.IPv6 == nil {
@@ -1934,23 +1951,23 @@ func dnsHookStatus(asJSON bool) int {
 		if json.Unmarshal(raw, &h) != nil || h.PID != pid || !alive || routesOnly {
 			h = hookHealth{}
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"pid": pid, "alive": alive, "active": active, "state": state, "routes_only": routesOnly, "tun": liveHookTunDevice(), "bound_tun": h.Tun, "upstreams": h.Upstreams, "cache": h.Cache, "hedged_wins": h.HedgedWins, "updated_unix": h.Updated, "last_error": pins.LastError}); err != nil {
-			return 1
+		if err := json.NewEncoder(w).Encode(map[string]any{"pid": pid, "alive": alive, "active": active, "state": state, "routes_only": routesOnly, "tun": tun, "bound_tun": h.Tun, "upstreams": h.Upstreams, "cache": h.Cache, "hedged_wins": h.HedgedWins, "updated_unix": h.Updated, "last_error": pins.LastError}); err != nil {
+			return err
 		}
-		return 0
+		return nil
 	}
-	fmt.Printf("dns-hook: pid=%d alive=%v wanted=%v state=%s active=%v listen_default=%s pins=%d domains=%d routes=%d\n",
-		pid, alive, DNSHookWanted(), state, active, DNSHookListenDefault, len(LoadDNSHookPins()), len(pins.Domains), len(pins.Routes))
+	fmt.Fprintf(w, "dns-hook: pid=%d alive=%v wanted=%v state=%s active=%v listen_default=%s pins=%d domains=%d routes=%d\n",
+		pid, alive, wanted, state, active, DNSHookListenDefault, len(LoadDNSHookPins()), len(pins.Domains), len(pins.Routes))
 	// 出口探测（加速启用时按运行顺位）；未启用/无出口时输出空目标行。
 	probe, probeOK := LoadExitProbeResult()
-	if !alive || !DNSHookWanted() {
+	if !alive || !wanted {
 		probeOK = false
 	}
-	fmt.Println(FormatExitProbeStatus(probe, probeOK))
+	fmt.Fprintln(w, FormatExitProbeStatus(probe, probeOK))
 	if pins.LastError != "" {
-		fmt.Printf("last_error=%s\n", pins.LastError)
+		fmt.Fprintf(w, "last_error=%s\n", pins.LastError)
 	}
-	return 0
+	return nil
 }
 
 func readHookPID() int {

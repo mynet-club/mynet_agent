@@ -205,7 +205,8 @@ func runAgent(ctx context.Context) {
 		// 反代场景（如 gnb.mynet.club → 本机 8096/8097）需白名单 Host
 		AllowedHosts: parseHostList(os.Getenv("MYNET_ALLOWED_HOSTS")),
 	})
-	// 全平台（含 OpenWrt 23.05/24.10/25.12）统一走 Go 执行器 exec mynet，已全面弃用 Lua 执行器。
+	// All platforms share read-only status in process. Mutations stay in the executor.
+	wireRuntimeStatus(api)
 	execStd := execMynetStd
 	api.Ops = execMynet
 	api.ExecStdin = execMynetWithStdin

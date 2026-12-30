@@ -2,45 +2,33 @@
 
 package mynet
 
-// Windows 接口计数器：Get-NetAdapterStatistics（按适配器名）。
-// 与 darwin netstat、linux sysfs 同源用途 —— node-status 的收/发字节。
-
 import (
-	"encoding/json"
-	"os/exec"
+	"net"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
 
-// windowsIfaceBytes 取 Windows 适配器 RX/TX 字节与 MTU。
+// Windows 的 net.Interface.Name 是适配器别名。按索引读取后再核对别名，
+// 避免两次查询之间网卡被重建、索引被复用时返回其他网卡的计数。
 func windowsIfaceBytes(iface string) (rx, tx int64, mtu int, ok bool) {
 	if strings.TrimSpace(iface) == "" {
 		return 0, 0, 0, false
 	}
-	// 单次 PowerShell：统计 + MTU（Get-NetAdapter）
-	ps := `$n = ` + psQuote(iface) + `
-$s = Get-NetAdapterStatistics -Name $n -ErrorAction SilentlyContinue
-$a = Get-NetAdapter -Name $n -ErrorAction SilentlyContinue
-if (-not $s) { exit 1 }
-@{
-  rx = [int64]$s.ReceivedBytes
-  tx = [int64]$s.SentBytes
-  mtu = if ($a) { [int]$a.Mtu } else { 0 }
-} | ConvertTo-Json -Compress`
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Output()
+	nic, err := net.InterfaceByName(iface)
 	if err != nil {
 		return 0, 0, 0, false
 	}
-	var raw struct {
-		Rx  int64 `json:"rx"`
-		Tx  int64 `json:"tx"`
-		Mtu int   `json:"mtu"`
-	}
-	if err := json.Unmarshal(out, &raw); err != nil {
+	row := windows.MibIfRow2{InterfaceIndex: uint32(nic.Index)}
+	if err := windows.GetIfEntry2Ex(windows.MibIfEntryNormal, &row); err != nil {
 		return 0, 0, 0, false
 	}
-	return raw.Rx, raw.Tx, raw.Mtu, true
+	return windowsIfaceCounters(iface, &row)
 }
 
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+func windowsIfaceCounters(iface string, row *windows.MibIfRow2) (rx, tx int64, mtu int, ok bool) {
+	if windows.UTF16ToString(row.Alias[:]) != iface {
+		return 0, 0, 0, false
+	}
+	return int64(row.InOctets), int64(row.OutOctets), int(row.Mtu), true
 }

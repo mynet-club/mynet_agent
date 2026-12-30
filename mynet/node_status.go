@@ -1,12 +1,14 @@
 package mynet
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -216,8 +218,11 @@ func gnbPeerLinksOf(confDir string) map[int64]PeerLinkInfo {
 
 // ifaceStats 读接口计数器。Linux 走 sysfs，darwin 用 netstat -ibn（utun 的
 // ifconfig 不报 RX/TX bytes，会恒 0 —— 2026-10-28 本机 utun4 实测），
-// Windows 用 Get-NetAdapterStatistics。
+// Windows 用 IP Helper API。
 func ifaceStats(iface string) (rx, tx int64, mtu int, ok bool) {
+	if runtime.GOOS == "windows" {
+		return windowsIfaceBytes(iface)
+	}
 	// Linux：/sys/class/net/<if>/statistics/{rx,tx}_bytes
 	if b, err := os.ReadFile(filepath.Join("/sys/class/net", iface, "statistics", "rx_bytes")); err == nil {
 		rx, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
@@ -229,10 +234,6 @@ func ifaceStats(iface string) (rx, tx int64, mtu int, ok bool) {
 		}
 		return rx, tx, mtu, true
 	}
-	// Windows：Get-NetAdapterStatistics（node_status_iface_windows.go）
-	if rx, tx, mtu, ok := windowsIfaceBytes(iface); ok {
-		return rx, tx, mtu, true
-	}
 	// darwin/BSD：netstat -ibn 的 <Link#> 行才有 Ibytes/Obytes
 	if rx, tx, mtu, ok := netstatIfaceBytes(iface); ok {
 		return rx, tx, mtu, true
@@ -242,7 +243,7 @@ func ifaceStats(iface string) (rx, tx int64, mtu int, ok bool) {
 	if bin == "" {
 		return 0, 0, 0, false
 	}
-	out, err := exec.Command(bin, iface).Output()
+	out, err := statusOutput(bin, iface)
 	if err != nil {
 		return 0, 0, 0, false
 	}
@@ -275,7 +276,7 @@ func netstatIfaceBytes(iface string) (rx, tx int64, mtu int, ok bool) {
 	if bin == "" {
 		return 0, 0, 0, false
 	}
-	out, err := exec.Command(bin, "-ibn").Output()
+	out, err := statusOutput(bin, "-ibn")
 	if err != nil {
 		return 0, 0, 0, false
 	}
@@ -343,7 +344,7 @@ func procUptimeSec(pid int) int64 {
 	if bin == "" {
 		return 0
 	}
-	out, err := exec.Command(bin, "-o", "etime=", "-p", strconv.Itoa(pid)).Output()
+	out, err := statusOutput(bin, "-o", "etime=", "-p", strconv.Itoa(pid))
 	if err != nil {
 		return 0
 	}
@@ -1044,12 +1045,10 @@ func readIntentOverlay(home string) string {
 
 // cmdNodeStatusJSON — G3 执行器入口：mynet node-status --json
 // 输出 ComputeNodeStatus 的 JSON，供 mynetd localapi 经 Ops 读取。
-func cmdNodeStatusJSON(args []string) int {
-	if len(args) == 2 && args[0] == "--json" && args[1] == "--activity" {
-		if err := json.NewEncoder(os.Stdout).Encode(readPeerActivity(utils.GetMyNetHome())); err != nil {
-			return 1
-		}
-		return 0
+// NodeStatusJSON is the shared read-only snapshot for the CLI and mynetd.
+func NodeStatusJSON(activity bool) ([]byte, error) {
+	if activity {
+		return json.Marshal(readPeerActivity(utils.GetMyNetHome()))
 	}
 	st := ComputeNodeStatus()
 	home := os.Getenv("MYNET_HOME")
@@ -1065,31 +1064,28 @@ func cmdNodeStatusJSON(args []string) int {
 		st.PrimaryAction = ActRestart
 		st.Actions[ActRestart] = true
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(st); err != nil {
+	return json.MarshalIndent(st, "", "  ")
+}
+
+func cmdNodeStatusJSON(args []string) int {
+	data, err := NodeStatusJSON(len(args) == 2 && args[0] == "--json" && args[1] == "--activity")
+	if err == nil {
+		_, err = os.Stdout.Write(append(data, '\n'))
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "encode node-status: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-// dumpSystemRoutes 系统 IPv4 路由表摘录（UI「系统路由」标签）。
-// darwin/netstat 或 linux/route；失败返回空串，前端显示「不可用」。
-func dumpSystemRoutes() string {
-	if bin := lookPathAny("netstat"); bin != "" {
-		out, err := exec.Command(bin, "-rn", "-f", "inet").Output()
-		if err == nil {
-			return clipText(string(out), 8000)
-		}
-	}
-	if bin := lookPathAny("route"); bin != "" {
-		out, err := exec.Command(bin, "-n", "get", "default").Output()
-		if err == nil {
-			return clipText(string(out), 4000)
-		}
-	}
-	return ""
+// Status helpers run inside a long-lived daemon. Bound subprocesses and inherited pipes.
+func statusOutput(bin string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = time.Second
+	return cmd.Output()
 }
 
 func clipText(s string, n int) string {

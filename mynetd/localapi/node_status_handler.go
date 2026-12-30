@@ -7,8 +7,7 @@ import (
 	"github.com/mynet-club/mynet_agent/mynetd/nodes"
 )
 
-// handleNodeStatus —— G3：状态计算在执行器（`mynet node-status --json`），
-// localapi 只做 HTTP 壳 + 经 Ops 取 JSON。**不 import mynet 包**（B2）。
+// handleNodeStatus reads a shared snapshot and adds request-specific fields after decoding.
 func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
 	argv := []string{"node-status", "--json"}
 	if r.URL.Query().Get("activity") == "1" {

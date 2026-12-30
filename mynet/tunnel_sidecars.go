@@ -73,7 +73,7 @@ func DNSHookWanted() bool {
 	if it := legacyDNSHookIntent(); it != nil {
 		return it.Enabled
 	}
-	st, err := LoadProxyState()
+	st, err := readProxyState()
 	if err != nil {
 		return false
 	}
