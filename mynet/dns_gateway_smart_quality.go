@@ -101,19 +101,7 @@ func ProbeSmartDNSQuality(ctx context.Context, p SmartDNSPlan) []SmartDNSQuality
 				a, err := runtime.exchange(step, j.ep, "", q, false)
 				row.Samples++
 				if err != nil {
-					var cert *tls.CertificateVerificationError
-					var netErr net.Error
-					switch {
-					case ctx.Err() != nil:
-						row.Reason = "PROBE_CANCELLED"
-					case errors.As(err, &cert):
-						row.State = "abnormal"
-						row.Reason = "CERTIFICATE_MISMATCH"
-					case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout():
-						row.Reason = "PROBE_TIMEOUT"
-					default:
-						row.Reason = "PROBE_FAILED"
-					}
+					row.State, row.Reason = smartProbeFailure(ctx, step, err)
 					return
 				}
 				if i == 0 && !smartPositiveControl(a) {
@@ -132,4 +120,24 @@ func ProbeSmartDNSQuality(ctx context.Context, p SmartDNSPlan) []SmartDNSQuality
 	}
 	wg.Wait()
 	return results
+}
+
+// The step deadline closes the socket via context.AfterFunc. When that
+// wins against the socket timer, Read returns net.ErrClosed, not a timeout.
+// Preserve explicit parent cancellation and certificate verification errors.
+func smartProbeFailure(parent, step context.Context, err error) (string, string) {
+	var cert *tls.CertificateVerificationError
+	var netErr net.Error
+	switch {
+	case parent.Err() != nil:
+		return "unknown", "PROBE_CANCELLED"
+	case errors.As(err, &cert):
+		return "abnormal", "CERTIFICATE_MISMATCH"
+	case errors.Is(step.Err(), context.DeadlineExceeded),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.As(err, &netErr) && netErr.Timeout():
+		return "unknown", "PROBE_TIMEOUT"
+	default:
+		return "unknown", "PROBE_FAILED"
+	}
 }
