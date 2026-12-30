@@ -491,15 +491,12 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 	st.ProcessPID = pid
 	st.ProcessUp = pid > 0 && p.pidAlive(pid)
 
-	// tun：按 overlay IP 反查真实接口（darwin 是 utunN，配置里写的是 gnb_tun）
-	if st.OverlayIP != "" {
-		st.TunIface = p.findIface(st.OverlayIP)
-		st.TunUp = st.TunIface != ""
-	}
-	// 缺口⑥：隧道健康信号 —— tun 是否存在、挂没挂 VPN IP（期望口名来自 bundle；
-	// 两者都未知时 Checked=false，如实报「无判据」）
+	// 一次快照只按 VPN IP 查一次实际接口，避免重复枚举网卡和地址。
+	// 配置的期望口名可能与系统分配的口名不同（例如 macOS 的 utunN）。
 	expectedTun, _, _ := tunNameFromBundle()
 	st.Tunnel = computeTunHealth(st.OverlayIP, expectedTun, p.findIface, p.ifaceExists)
+	st.TunIface = st.Tunnel.TunIface
+	st.TunUp = st.Tunnel.VpnIPAttached
 	// ④ 运行区：进程时长 + 接口计数器
 	if st.ProcessUp && p.procUptimeSec != nil {
 		st.UptimeSec = p.procUptimeSec(pid)

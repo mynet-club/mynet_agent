@@ -22,7 +22,7 @@ func ExecTimeoutFor(argv []string) time.Duration {
 	}
 	if len(argv) >= 2 && argv[0] == "service" {
 		switch argv[1] {
-		case "start", "stop", "reload", "restart":
+		case "start", "stop", "reload", "restart", "migrate-probe":
 			return 120 * time.Second
 		}
 	}

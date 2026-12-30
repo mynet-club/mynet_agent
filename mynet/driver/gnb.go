@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/mynet-club/mynet_agent/mynet/driver/gnbmap"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/logger"
+	"github.com/mynet-club/mynet_agent/shared/releasepolicy"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -399,6 +401,27 @@ func (d *GNBDriver) systemdManages() bool {
 	}
 
 	return strings.TrimSpace(string(out)) == "loaded"
+}
+
+// The original restricted-only builds also advertised probe-v1 and
+// probe-v2. The first release reading probe-v1+native was 1.7.0-beta-rc.1.
+// Match the executable version, never the trailing protocol version.
+var probeRelease = regexp.MustCompile(`(?m)^GNB version (v?[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-beta-rc\.[0-9]+)?)(?:[[:space:]]|$)`)
+
+// CheckNativeProbe checks the same executable that Start will use.
+func (d *GNBDriver) CheckNativeProbe() error {
+	out, err := d.Exec(d.gnbBinary(), "--version")
+	if err != nil {
+		return err
+	}
+	if err := CheckGNBFeatures(out, "Probe", "probe-v1"); err != nil {
+		return err
+	}
+	match := probeRelease.FindSubmatch(out)
+	if match == nil || releasepolicy.CompareVersions(string(match[1]), "1.7.0-beta-rc.1") < 0 {
+		return fmt.Errorf("默认 Probe 需要支持原生发现的 GNB (>= 1.7.0-beta-rc.1)")
+	}
+	return nil
 }
 
 // Start 拉起 gnb。整段在**每 confdir 一把**的生命周期锁内执行（见 withLifecycle）。
@@ -810,6 +833,13 @@ func parseSameConfdirPidsMulti(out string, confDirs []string, exeNames ...string
 func snapshotAlive(snap gnbmap.Snapshot) bool {
 	now := uint64(time.Now().Unix())
 	return snap.KeepAlive <= now && now-snap.KeepAlive < 15
+}
+
+// RunningNodeMatches is an additional guard for unattended restarts.
+// A stale PID or an active systemd unit alone cannot identify this node.
+func (d *GNBDriver) RunningNodeMatches() bool {
+	snap, err := gnbmap.Read(filepath.Join(d.ConfDir, "gnb.map"))
+	return err == nil && d.NodeID > 0 && snap.LocalID == uint64(d.NodeID) && snapshotAlive(snap)
 }
 
 func (d *GNBDriver) Status() (*domain.DriverStatus, error) {

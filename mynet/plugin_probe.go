@@ -9,14 +9,26 @@ import (
 	"time"
 
 	"github.com/mynet-club/mynet_agent/mynet/driver"
+	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-// Enabling is explicit and local to the active node. GNB latches managed
+// Older local modes may only record the node in intent.json.
+func probeNodeID(form, node string) string {
+	if node == "" && form == utils.NodeFormLocal {
+		if li, err := (&config.Store{}).LoadLocalIntent(); err == nil {
+			return li.Node.ID
+		}
+	}
+	return node
+}
+
+// The explicit plugin command overrides the default. GNB latches managed
 // mode at startup; deleting a lease while running must never restore scans.
 func setProbeEnabled(on bool) error {
 	form, node := utils.ActiveNodeInfo()
+	node = probeNodeID(form, node)
 	if node == "" {
 		return fmt.Errorf("请先选择节点")
 	}
@@ -24,11 +36,10 @@ func setProbeEnabled(on bool) error {
 	if err != nil {
 		return err
 	}
-	base, store, err := activePluginBase()
+	base, _, err := activePluginBase()
 	if err != nil {
 		return err
 	}
-	marker := filepath.Join(dir, "probe.enabled")
 	if on {
 		bin := findGnbBin()
 		if bin == "" {
@@ -43,34 +54,53 @@ func setProbeEnabled(on bool) error {
 		if err = driver.CheckGNBFeatures(out, "Probe", "probe-v1"); err != nil {
 			return err
 		}
-		if err = os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
 	}
-	pc, err := loadPluginAt(base, "probe")
-	if os.IsNotExist(err) {
+	return writeProbeConfig(base, dir, on, false)
+}
+
+const nativeProbeMarker = "probe-v1+native\n"
+
+func writeProbeConfig(base, dir string, on, defaultsOnly bool) error {
+	store := &config.Store{}
+	marker := filepath.Join(dir, "probe.enabled")
+	pc, err := store.LoadPlugin(base, "probe")
+	missing := os.IsNotExist(err)
+	if missing {
 		pc = &domain.PluginConfig{Schema: domain.ConfigSchemaVersion, Plugin: "probe"}
 	} else if err != nil {
 		return err
 	}
-	if pc.Plugin != "probe" {
-		return fmt.Errorf("无效 probe 配置")
+	if pc.Plugin != "probe" || (defaultsOnly && !missing && !pc.Enabled) {
+		return fmt.Errorf("Probe 配置无效或已关闭")
+	}
+	if on {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		if _, e := os.Lstat(marker); os.IsNotExist(e) {
+			// Never replay a previous activation's lease.
+			if err := os.Remove(filepath.Join(dir, "probe.policy")); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if e != nil {
+			return e
+		} else if defaultsOnly {
+			return os.ErrExist
+		}
 	}
 	old := pc.Enabled
 	pc.Enabled = on
-	if err = store.SavePlugin(base, pc); err != nil {
-		return err
+	if missing || old != on {
+		if err = store.SavePlugin(base, pc); err != nil {
+			return err
+		}
 	}
 	if on {
-		if _, e := os.Stat(marker); os.IsNotExist(e) {
-			// Never replay a previous activation's lease.
-			err = os.Remove(filepath.Join(dir, "probe.policy"))
-			if os.IsNotExist(err) {
-				err = nil
-			}
+		if defaultsOnly {
+			err = os.WriteFile(marker+".pending", []byte("v1\n"), 0600)
 		}
 		if err == nil {
-			err = os.WriteFile(marker, []byte("probe-v1+native\n"), 0600)
+			err = os.WriteFile(marker, []byte(nativeProbeMarker), 0600)
 		}
 	} else {
 		err = os.Remove(marker)
@@ -78,16 +108,23 @@ func setProbeEnabled(on bool) error {
 			err = nil
 		}
 	}
-	if err != nil {
-		pc.Enabled = old
-		_ = store.SavePlugin(base, pc)
-		return err
+	if err == nil && !defaultsOnly {
+		finishProbeDefault(marker)
 	}
-	return nil
+	if err != nil {
+		if missing {
+			_ = os.Remove(filepath.Join(base, "probe.json"))
+		} else if old != on {
+			pc.Enabled = old
+			_ = store.SavePlugin(base, pc)
+		}
+	}
+	return err
 }
 
 func probeStatus() int {
 	form, node := utils.ActiveNodeInfo()
+	node = probeNodeID(form, node)
 	dir, err := utils.NodeRuntimePath(form, node)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

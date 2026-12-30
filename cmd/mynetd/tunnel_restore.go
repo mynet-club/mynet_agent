@@ -14,10 +14,11 @@ package main
 
 import (
 	"encoding/json"
-	"github.com/mynet-club/mynet_agent/shared/logger"
 	"os"
 	"path/filepath"
 
+	"github.com/mynet-club/mynet_agent/mynet" // GUARD-OK 组合根只读启动迁移条件，执行器负责判活与写入
+	"github.com/mynet-club/mynet_agent/shared/logger"
 	"github.com/mynet-club/mynet_agent/shared/tunnelstate"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
@@ -80,5 +81,24 @@ func consumeDesktopResume(desktop bool) {
 	st.WantRunning = desktop && autoRestoreEnabled()
 	if err := tunnelstate.Save(st); err != nil {
 		logger.Info("保存桌面恢复意图失败", "err", err)
+	}
+}
+
+// An Agent-only upgrade can leave GNB running even with an unchanged
+// bundle. Reconcile once at startup, including offline/local installations.
+func migrateRunningProbe(exclusive func(func() error) bool, run func([]string) (any, error)) {
+	if !mynet.ProbeMigrationNeeded() {
+		return
+	}
+	if !exclusive(func() error {
+		_, err := run([]string{"service", "migrate-probe", "gnb"})
+		if err != nil {
+			logger.Warn("默认 Probe 迁移未完成，下次启动时重试", "err", err)
+		} else if !mynet.ProbeMigrationNeeded() {
+			recordReloadFingerprint(driverConfFingerprint())
+		}
+		return err
+	}) {
+		logger.Info("配置变更中，跳过本次 Probe 迁移")
 	}
 }

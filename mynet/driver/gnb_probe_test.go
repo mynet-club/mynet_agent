@@ -154,3 +154,31 @@ func TestMacProbeStandbyMaintainsDirect(t *testing.T) {
 	g.Nodes = nil
 	check("darwin", true, normal)
 }
+
+func TestProbeDefaultDriverCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		version, features string
+		want              bool
+	}{
+		{"1.6.0.9", "probe-v1 probe-v2", false},
+		{"1.7.0-dev", "probe-v1 probe-v2", false},
+		{"1.7.0-beta-rc.0", "probe-v1 probe-v2", false},
+		{"1.7.0-beta-rc.1", "probe-v1 probe-v2", true},
+		{"1.7.0-beta-rc.10", "probe-v1", true},
+		{"1.7.0", "probe-v1", true},
+		{"1.7.0", "probe-v10 probe-v2", false},
+		{"1.8.0", "proxy", false},
+	} {
+		d := NewGNBDriver(42)
+		d.Binary = "fixture-gnb"
+		d.Exec = func(bin string, args ...string) ([]byte, error) {
+			if bin != d.Binary || len(args) != 1 || args[0] != "--version" {
+				t.Fatalf("unexpected invocation: %s %v", bin, args)
+			}
+			return []byte("GNB version " + tc.version + "  protocol version 1.7.0\r\nFeatures: " + tc.features + "\r\n"), nil
+		}
+		if err := d.CheckNativeProbe(); (err == nil) != tc.want {
+			t.Errorf("%s %s: %v", tc.version, tc.features, err)
+		}
+	}
+}

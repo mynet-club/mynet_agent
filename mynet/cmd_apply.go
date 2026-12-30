@@ -251,11 +251,13 @@ func cmdService(args []string) int {
 		return 1
 	}
 
-	switch action {
-	case "start":
+	launch := action == "start" || action == "restart" || action == "reload"
+	if launch {
 		// 启停意图（开机期望隧道）：用户说 start 就记 true —— 与成败无关，
 		// 意图只由启停动作产生（shared/tunnelstate，mynetd 开机恢复读它）。
 		_ = tunnelstate.MarkWant(true, name)
+	}
+	if action == "start" {
 		// 身份门禁：无私钥不起隧道（口径 B）
 		if err := RequireLocalIdentity(); err != nil {
 			fmt.Fprintf(os.Stderr, "start %s: %v\n", name, err)
@@ -265,6 +267,36 @@ func cmdService(args []string) int {
 			fmt.Fprintln(os.Stderr, "加速偏好迁移失败:", err)
 			return 1
 		}
+	}
+	// GNB 在启动时锁定 Probe 模式。旧进程跨 Agent 升级存活时，
+	// 仅在确实新增标记后重载一次，不改写用户启停意图。
+	migrating := action == "migrate-probe"
+	var marker string
+	if migrating || launch {
+		marker, err = prepareProbeDefault(d, migrating)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "跳过默认 Probe: %v\n", err)
+			if migrating {
+				return 1
+			}
+		}
+		if migrating && marker == "" {
+			return 0
+		}
+		if migrating {
+			action = "reload"
+		} else if g, ok := d.(*driver.GNBDriver); ok && action == "start" && marker != "" && g.IsProcessAlive() {
+			if g.RunningNodeMatches() {
+				action = "reload"
+			} else {
+				// Start 对已运行的实例是空操作，保留 pending 等待下次确认。
+				marker = ""
+			}
+		}
+	}
+
+	switch action {
+	case "start":
 		// 节点配置先行：确保 conf/<form>/<nodeId>/ 下驱动配置与当前意图/bundle 同步。
 		if err := ApplyFromActive(false); err != nil {
 			fmt.Fprintf(os.Stderr, "start %s: 同步节点配置失败: %v\n", name, err)
@@ -278,6 +310,7 @@ func cmdService(args []string) int {
 			fmt.Fprintf(os.Stderr, "start %s: %v\n", name, err)
 			return 1
 		}
+		finishProbeDefault(marker)
 		fmt.Printf("started %s\n", name)
 		// 启动验收（缺口⑥）：waitAlive 之后还要看 tun —— gnb 活了但 tun 未起
 		// （tun 名被占/权限不足）时进程在、零流量，只报 "started" 就是骗人。
@@ -331,7 +364,6 @@ func cmdService(args []string) int {
 		fmt.Printf("stopped %s\n", name)
 		return 0
 	case "reload", "restart":
-		_ = tunnelstate.MarkWant(true, name)
 		// UI 用语是「重启」；CLI 历史名是 reload。两者同一动作。
 		// 先投影再重启：refresh-config 只写原生配置，运行投影在 ApplyFromActive
 		// 里生成 —— 旧序「先 Reload 后 applyAfterStart」让 gnb 重启读的是旧投影，
@@ -348,6 +380,7 @@ func cmdService(args []string) int {
 			fmt.Fprintf(os.Stderr, "reload %s: %v\n", name, err)
 			return 1
 		}
+		finishProbeDefault(marker)
 		fmt.Printf("reloaded %s\n", name)
 		if err := verifyTunAfterStart(name, func() TunHealth {
 			return currentTunHealth(home)
@@ -481,7 +514,9 @@ func buildLocalLifecycleDriver(typ domain.VPNDriverType, li *domain.LocalIntent)
 			return nil, fmt.Errorf("intent.node.id 非法: %q", li.Node.ID)
 		}
 		d := driver.NewGNBDriver(nodeID)
-		d.ConfDir = gnbConfDir()
+		// UseLocal can leave active.node_id empty. Match applyLocal's
+		// projection of this intent instead of starting conf/local/default.
+		d.ConfDir = gnbConfDirForNode(li.Node.ID)
 		return d, nil
 	case domain.DriverTypeWireGuard:
 		return nil, fmt.Errorf("local 意图不含 wireguard 接口名，service 命令暂只支持 online 模式的 wireguard")

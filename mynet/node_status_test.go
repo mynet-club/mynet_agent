@@ -142,6 +142,35 @@ func TestNodeStatusRunning(t *testing.T) {
 	}
 }
 
+func TestNodeStatusLooksUpTunnelOncePerSnapshot(t *testing.T) {
+	f := newFixture(t)
+	f.write("conf/mynet.conf", "NODE_ID=1001\n")
+	f.write("var/gnb/node.conf", "nodeid 1001\n")
+	f.write("var/gnb/gnb.pid", "4242\n")
+	f.write("var/bundle.json", `{"network":{"addresses":["10.0.0.1/32"],"routes":[]}}`)
+	p := f.probe()
+	p.gnbPath = "/usr/local/bin/gnb"
+	p.pidAlive = func(pid int) bool { return pid == 4242 }
+	for _, name := range []string{"P2PNet", "", "utun4"} {
+		lookups := 0
+		p.findIface = func(ip string) string {
+			lookups++
+			if ip != "10.0.0.1" {
+				t.Fatalf("unexpected overlay IP %q", ip)
+			}
+			return name
+		}
+		st := computeNodeStatus(p)
+		if lookups != 1 {
+			t.Fatalf("interface %q: got %d lookups per snapshot, want 1", name, lookups)
+		}
+		up := name != ""
+		if st.TunIface != name || st.Tunnel.TunIface != name || st.TunUp != up || st.Tunnel.VpnIPAttached != up {
+			t.Fatalf("interface %q: got name=%q up=%t tunnel=%+v", name, st.TunIface, st.TunUp, st.Tunnel)
+		}
+	}
+}
+
 func TestNodeStatusDegradedMissingRoute(t *testing.T) {
 	f := newFixture(t)
 	f.write("conf/mynet.conf", "NODE_ID=1001\n")

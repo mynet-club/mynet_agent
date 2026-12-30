@@ -750,7 +750,7 @@ func pluginSetEnabled(args []string, on bool) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		fmt.Printf("probe enabled=%v，重启 GNB 后生效。启用后无有效策略时暂停探测。\n", on)
+		fmt.Printf("probe enabled=%v，重启 GNB 后生效。\n", on)
 		return 0
 	}
 	// proxy：写双控意图 + 投影插件壳（双轨合一）
@@ -835,11 +835,15 @@ func pluginInstall(args []string) int {
 		return 1
 	}
 	if _, err := loadPluginAt(base, name); err != nil {
+		if name == "probe" && !os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		var pc domain.PluginConfig
 		if name == domain.PluginNameProxy {
 			pc = domain.NewPluginProxy()
 		} else {
-			pc = domain.PluginConfig{Schema: domain.ConfigSchemaVersion, Plugin: name, Enabled: name != "probe"}
+			pc = domain.PluginConfig{Schema: domain.ConfigSchemaVersion, Plugin: name, Enabled: name != "probe" || probeDefaultEnabled()}
 		}
 		if err := store.SavePlugin(base, &pc); err != nil {
 			fmt.Fprintln(os.Stderr, err)
