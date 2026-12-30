@@ -110,3 +110,24 @@ func TestSmartDNSQualityTimeout(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestSmartDNSQualityDeadlineSocketClose(t *testing.T) {
+	live := context.Background()
+	expired, cancelTimer := context.WithTimeout(live, 0)
+	defer cancelTimer()
+	cancelled, cancel := context.WithCancel(live)
+	cancel()
+	for _, tc := range []struct {
+		parent, step context.Context
+		want         string
+	}{
+		{live, expired, "PROBE_TIMEOUT"},
+		{live, live, "PROBE_FAILED"},
+		{cancelled, expired, "PROBE_CANCELLED"},
+	} {
+		state, reason := smartProbeFailure(tc.parent, tc.step, &net.OpError{Op: "read", Net: "udp", Err: net.ErrClosed})
+		if state != "unknown" || reason != tc.want {
+			t.Fatalf("got %s/%s, want unknown/%s", state, reason, tc.want)
+		}
+	}
+}
