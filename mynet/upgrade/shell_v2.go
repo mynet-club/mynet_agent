@@ -12,6 +12,22 @@ import (
 )
 
 func isShell(n string) bool { return n == "mynet-desktop" || n == "mynet-tray" }
+
+// ManagedShell is the single native executable the installer owns. A generation
+// may also contain the other edition's package after a native merge.
+func (r InstallReceiptV2) ManagedShell() string {
+	if r.Owner != "native-installer" || r.InstallMode != "native-v2" {
+		return ""
+	}
+	switch r.Edition {
+	case "mynet":
+		return "mynet-desktop"
+	case "mynet-lite":
+		return "mynet-tray"
+	}
+	return ""
+}
+
 func onlineShellCandidate(in PlanInputV2, c CandidateV2) bool {
 	a := in.Installed["mynet-agent"].Manifest
 	return in.InstallMode == "native-v2" && in.Generation != "" && (in.Target.OS == "darwin" || in.Target.OS == "windows") &&
@@ -147,7 +163,7 @@ func (e ExecutorV2) shellSwapFor(tx TransactionV2, product string) (shellSwap, e
 		return s, errors.New("unmanaged shell target")
 	}
 	receipt, err := LoadInstallReceiptV2(e.Root)
-	if err != nil || receipt.Owner != "native-installer" || receipt.InstallMode != "native-v2" || receipt.Edition != map[string]string{"mynet-desktop": "mynet", "mynet-tray": "mynet-lite"}[product] {
+	if err != nil || receipt.ManagedShell() != product {
 		return s, errors.New("native shell ownership mismatch")
 	}
 	live, err := nativeShellPath(product)

@@ -12,6 +12,7 @@ func TestShellPlanRequiresBothCapabilities(t *testing.T) {
 		for _, platform := range []string{"darwin", "windows"} {
 			in := additionPlanInput()
 			in.InstallMode = "native-v2"
+			in.ManagedShell = name
 			in.Target = PackageTargetV2{OS: platform, Arch: "amd64", Libc: map[string]string{"windows": "msvc", "darwin": "darwin"}[platform]}
 			in.Request.Package = name
 			in.Installed[name] = InstalledPackageV2{Version: "0.5.0-rc.23", Manifest: &PackageManifestV2{Package: name, Version: "0.5.0-rc.23"}}
@@ -35,6 +36,53 @@ func TestShellPlanRequiresBothCapabilities(t *testing.T) {
 			in.Candidates[name][0] = c
 			in.InstallMode = "legacy"
 			check(0)
+		}
+	}
+}
+
+func TestShellPlanMixedGeneration(t *testing.T) {
+	for _, platform := range []string{"windows", "darwin"} {
+		for _, tc := range []struct{ edition, owned, other string }{
+			{"mynet", "mynet-desktop", "mynet-tray"},
+			{"mynet-lite", "mynet-tray", "mynet-desktop"},
+		} {
+			t.Run(platform+"/"+tc.edition, func(t *testing.T) {
+				in := additionPlanInput()
+				in.InstallMode = "native-v2"
+				in.ManagedShell = (InstallReceiptV2{Owner: "native-installer", InstallMode: in.InstallMode, Edition: tc.edition}).ManagedShell()
+				in.Target = PackageTargetV2{OS: platform, Arch: "amd64", Libc: map[string]string{"windows": "msvc", "darwin": "darwin"}[platform]}
+				in.UpdaterVersion = "1.1.9"
+				in.Candidates = map[string][]CandidateV2{}
+				for _, name := range []string{"mynet-agent", "mynet-desktop", "mynet-tray"} {
+					version := "0.5.0-rc.24.1"
+					if name == "mynet-agent" {
+						version = "0.5.0-rc.27"
+					}
+					m := &PackageManifestV2{Package: name, Version: version, BuildID: name + "-old"}
+					in.Installed[name] = InstalledPackageV2{Version: version, Manifest: m}
+					in.Candidates[name] = []CandidateV2{{Version: "0.5.0-rc.28", BuildID: name + "-new", Channel: "beta", Target: in.Target, Install: InstallDirectiveV2{MinUpdaterVersion: "1.1.8"}}}
+				}
+				in.Installed["mynet-agent"].Manifest.Provides = map[string]ProvidedInterfaceV2{"localapi": {Version: "1.5.0", Features: []string{"shell_update"}}}
+				p := PlanUpgradeV2(in)
+				if p.Strategy != "components" || len(p.Changes) != 2 || p.Changes[0].Package != "mynet-agent" || p.Changes[1].Package != tc.owned {
+					t.Fatalf("unexpected all-components plan: %+v", p)
+				}
+				in.Request.Package = tc.other
+				if p := PlanUpgradeV2(in); p.Strategy != "blocked" || len(p.Changes) != 0 || len(p.Problems) == 0 {
+					t.Fatalf("unowned shell was not blocked: %+v", p)
+				}
+				in.Request.Package = ""
+				in.ManagedShell = ""
+				if p := PlanUpgradeV2(in); len(p.Changes) != 1 || p.Changes[0].Package != "mynet-agent" {
+					t.Fatalf("ambiguous shell ownership blocked core or guessed a shell: %+v", p)
+				}
+				in.ManagedShell = tc.owned
+				delete(in.Candidates, "mynet-agent")
+				delete(in.Candidates, tc.owned)
+				if p := PlanUpgradeV2(in); p.Availability != "current" || len(p.Changes) != 0 {
+					t.Fatalf("stale shell produced a false update: %+v", p)
+				}
+			})
 		}
 	}
 }

@@ -76,6 +76,7 @@ type PlanInputV2 struct {
 	Request        PlanRequestV2
 	Target         PackageTargetV2
 	InstallMode    string
+	ManagedShell   string // From the local installation receipt, never a request parameter.
 	InstallRoot    string
 	CLIPath        string
 	Generation     string
@@ -270,6 +271,18 @@ func PlanUpgradeV2(in PlanInputV2) PlanV2 {
 	names := append(sortedKeys(in.Installed), additions...)
 	options := map[string][]CandidateV2{}
 	for _, name := range names {
+		// Retain all installed manifests for dependency and integrity checks,
+		// but never offer a shell the executor cannot replace. Filter before
+		// setting availability so a stale tray cannot keep Desktop "updatable".
+		if in.InstallMode == "native-v2" && isShell(name) && name != in.ManagedShell {
+			if in.Request.Package == name {
+				p.Strategy = "blocked"
+				p.Availability = "unknown"
+				p.Problems = append(p.Problems, "当前安装回执不允许单独更新 "+name)
+				return finishPlan(p)
+			}
+			continue
+		}
 		local := in.Installed[name]
 		for _, c := range in.Candidates[name] {
 			if c.Paused || c.Revoked || retiredGNBArchive(name, c.SHA256) || in.Trust.Artifacts[c.SHA256] || !ChannelAllows(in.Request.Channel, c.Channel) || MatchPackageTargetV2(c.Target, in.Target) != nil {

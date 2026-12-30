@@ -3,7 +3,6 @@ package mynet
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -68,12 +67,13 @@ func prepareUpgradePlanV2(req upgrade.PlanRequestV2, confirmedID string) (upgrad
 	if updater == "" {
 		updater = "0.0.0"
 	}
-	installMode, cliPath := resolvePlanHostContext(root, target.OS, generation.ID != "")
+	installMode, cliPath, managedShell := resolvePlanHostContext(root, target.OS, generation.ID != "")
 	in := upgrade.PlanInputV2{
 		Request:        req,
 		Installed:      installed,
 		Target:         target,
 		InstallMode:    installMode,
+		ManagedShell:   managedShell,
 		InstallRoot:    root,
 		CLIPath:        cliPath,
 		Generation:     generation.ID,
@@ -228,13 +228,11 @@ func planFileSHA256(path string) (string, error) {
 // resolvePlanHostContext derives the target device's install_mode and CLI
 // executable path from the local installation root and receipt metadata so
 // remote or local GUIs never have to guess platform paths from browser UA.
-func resolvePlanHostContext(root, targetOS string, hasV2Generation bool) (installMode, cliPath string) {
-	var receipt struct {
-		InstallMode string `json:"install_mode"`
-		Owner       string `json:"owner"`
-	}
-	if raw, err := os.ReadFile(filepath.Join(root, "receipt.json")); err == nil {
-		_ = json.Unmarshal(raw, &receipt)
+func resolvePlanHostContext(root, targetOS string, hasV2Generation bool) (installMode, cliPath, managedShell string) {
+	receipt, err := upgrade.LoadInstallReceiptV2(root)
+	if err != nil {
+		// Never infer shell ownership from a partially decoded receipt.
+		receipt = upgrade.InstallReceiptV2{}
 	}
 	mode := strings.TrimSpace(receipt.InstallMode)
 	owner := strings.TrimSpace(receipt.Owner)
@@ -280,5 +278,5 @@ func resolvePlanHostContext(root, targetOS string, hasV2Generation bool) (instal
 			cliPath = filepath.Join(root, "bin", "mynet")
 		}
 	}
-	return installMode, cliPath
+	return installMode, cliPath, receipt.ManagedShell()
 }

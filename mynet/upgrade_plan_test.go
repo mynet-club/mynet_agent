@@ -16,6 +16,28 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
+func TestPlanHostShellOwnership(t *testing.T) {
+	for _, tc := range []struct{ receipt, want string }{
+		{`{"install_mode":"native-v2","owner":"native-installer","edition":"mynet"}`, "mynet-desktop"},
+		{`{"install_mode":"native-v2","owner":"native-installer","edition":"mynet-lite"}`, "mynet-tray"},
+		{`{"install_mode":"native-v2","owner":"other","edition":"mynet"}`, ""},
+		{`{"install_mode":"legacy","owner":"native-installer","edition":"mynet"}`, ""},
+		{`{"install_mode":"native-v2","owner":"native-installer","edition":"unknown"}`, ""},
+		{`{"install_mode":"native-v2","owner":"native-installer","edition":"mynet","schema":false}`, ""},
+		{"", ""},
+	} {
+		root := t.TempDir()
+		if tc.receipt != "" {
+			if err := os.WriteFile(filepath.Join(root, "receipt.json"), []byte(tc.receipt), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, _, got := resolvePlanHostContext(root, "windows", true); got != tc.want {
+			t.Errorf("receipt %s: got %q, want %q", tc.receipt, got, tc.want)
+		}
+	}
+}
+
 func TestPU13RealPlanRecalculation(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
 	root := t.TempDir()
