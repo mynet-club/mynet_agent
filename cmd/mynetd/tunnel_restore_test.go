@@ -64,3 +64,24 @@ func TestRestoreTunnelIfNeededByIntent(t *testing.T) {
 	}
 	_ = utils.VarDir() // 路径同源自检（无副作用）
 }
+
+func TestDesktopResumeOnce(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	for _, desktop := range []bool{true, false} {
+		if err := tunnelstate.Save(tunnelstate.State{ResumeDesktop: true, Driver: "gnb"}); err != nil {
+			t.Fatal(err)
+		}
+		consumeDesktopResume(desktop)
+		st := tunnelstate.Load()
+		if st.WantRunning != desktop || st.ResumeDesktop {
+			t.Fatal(st)
+		}
+		if err := tunnelstate.MarkWant(false, "gnb"); err != nil {
+			t.Fatal(err)
+		}
+		consumeDesktopResume(true)
+		if tunnelstate.Load().WantRunning {
+			t.Fatal("resumed explicit stop")
+		}
+	}
+}

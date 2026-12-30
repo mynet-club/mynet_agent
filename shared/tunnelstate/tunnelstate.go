@@ -19,10 +19,11 @@ import (
 
 // State var/tunnel-state.json。
 type State struct {
-	WantRunning bool   `json:"want_running"`
-	Driver      string `json:"driver,omitempty"`
-	NodeID      string `json:"node_id,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
+	ResumeDesktop bool   `json:"resume_desktop,omitempty"`
+	WantRunning   bool   `json:"want_running"`
+	Driver        string `json:"driver,omitempty"`
+	NodeID        string `json:"node_id,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
 }
 
 // Path 状态文件位（var/，可丢缓存层，不进备份）。
@@ -62,6 +63,7 @@ func Save(st State) error {
 // MarkWant 记录启停意图（合并已有 NodeID；driver 只在给了值时更新）。
 func MarkWant(on bool, driver string) error {
 	st := Load()
+	st.ResumeDesktop = false
 	st.WantRunning = on
 	if driver != "" {
 		st.Driver = driver

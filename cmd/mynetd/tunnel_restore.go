@@ -14,6 +14,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/mynet-club/mynet_agent/shared/logger"
 	"os"
 	"path/filepath"
 
@@ -67,4 +68,17 @@ func restoreTunnelIfNeeded(runningFn func(driver string) bool, startFn func(driv
 
 func currentWantRunning() bool {
 	return tunnelstate.Load().WantRunning
+}
+
+// Consume the one-shot request before starting the normal restore loop.
+func consumeDesktopResume(desktop bool) {
+	st := tunnelstate.Load()
+	if !st.ResumeDesktop {
+		return
+	}
+	st.ResumeDesktop = false
+	st.WantRunning = desktop && autoRestoreEnabled()
+	if err := tunnelstate.Save(st); err != nil {
+		logger.Info("保存桌面恢复意图失败", "err", err)
+	}
 }

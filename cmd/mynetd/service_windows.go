@@ -45,6 +45,7 @@ func (m *winService) Execute(args []string, r <-chan svc.ChangeRequest, s chan<-
 	const accepts = svc.AcceptStop | svc.AcceptShutdown
 	s <- svc.Status{State: svc.StartPending}
 
+	consumeDesktopResume(len(args) == 2 && args[1] == "desktop-resume")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
