@@ -72,12 +72,55 @@ func (s *Server) photoNodeIP(ctx context.Context, c *mcpCredential, node string)
 	return "", errors.New("未找到同账号的组网设备，请核对节点编号")
 }
 
+type photoDestination struct {
+	Node string `json:"node"`
+	Cert string `json:"cert"`
+}
+
+func (x *xferService) recentPhotoDestination() *photoDestination {
+	raw, err := os.ReadFile(filepath.Join(x.root, "last-photo-target.json"))
+	var p photoDestination
+	if err != nil || json.Unmarshal(raw, &p) != nil || !photoNode.MatchString(p.Node) || !xferUpload.MatchString(p.Cert) || p.Node == x.identity.Node {
+		return nil
+	}
+	return &p
+}
+
+func (x *xferService) observePhotoDestination(id string, status xferMap) error {
+	p, ok := x.photoTargets[id]
+	if !ok {
+		return nil
+	}
+	switch status["state"] {
+	case "failed", "cancelled":
+		delete(x.photoTargets, id)
+	case "completed":
+		// Duplicate-only batches do not prove a connection to the supplied certificate.
+		committed, _ := status["committed_assets"].(float64)
+		if committed > 0 && status["target_id"] == p.Node {
+			raw, err := json.Marshal(p)
+			if err != nil || writeAtomicFile0600(filepath.Join(x.root, "last-photo-target.json"), raw) != nil {
+				return errors.New("备份已完成，但未能保存接收端")
+			}
+		}
+		delete(x.photoTargets, id)
+	}
+	return nil
+}
+
 func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, r xferRequest) (any, error) {
 	x := &s.xfer
 	var result any
 	call := func(args xferMap) (any, error) { err := x.native.call(args, &result); return result, err }
+	if op == "photo-recent" {
+		return x.recentPhotoDestination(), nil
+	}
 	if op == "photo-status" {
-		return call(xferMap{"op": "photo_backup_status", "id": r.ID})
+		var status xferMap
+		if err := x.native.call(xferMap{"op": "photo_backup_status", "id": r.ID}, &status); err != nil {
+			return nil, err
+		}
+		return status, x.observePhotoDestination(r.ID, status)
 	}
 	if !photoNode.MatchString(r.Node) {
 		return nil, errXferInput
@@ -146,6 +189,10 @@ func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, 
 	if err = x.native.call(xferMap{"op": "enqueue_assets", "id": id, "assets": assets}, nil); err != nil {
 		return nil, err
 	}
+	if x.photoTargets == nil || len(x.photoTargets) >= 128 {
+		x.photoTargets = make(map[string]photoDestination)
+	}
+	x.photoTargets[id] = photoDestination{Node: r.Node, Cert: r.Cert}
 	return id, nil
 }
 

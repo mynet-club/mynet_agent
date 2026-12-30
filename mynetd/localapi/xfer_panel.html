@@ -11,6 +11,7 @@ output{display:block;position:sticky;top:0;background:#15324e;color:white;border
 <section><h2>本机配对信息</h2><small>仅在自己的设备间交换。配对前请当面核对节点和完整证书指纹。</small>
 <textarea id="mine" readonly rows="3"></textarea><button id="refresh" class="alt">刷新本机和收件箱</button></section>
 <section><h2>相册备份</h2><p>两端登录同一账号并连接组网。在接收端粘贴手机信息并允许接收，再在手机粘贴接收端信息。仅备份手动选择的照片和视频，请保持页面打开。</p>
+<button hidden id="recent" class="alt"></button>
 <label>对端配对信息<input id="peer" autocomplete="off" placeholder="节点编号 / 证书指纹"></label>
 <button id="pair">允许这台设备备份到本机</button><button id="revoke" class="alt">撤销这台设备的授权</button>
 <input type="file" multiple accept="image/*,video/*" id="photos"><button id="backup">备份所选项目</button></section>
@@ -53,6 +54,13 @@ async function stage(field){
 async function refresh(){
  const me=await call('identity')
  el('mine').value=me.node_id+'/'+me.cert_sha256
+ const last=await call('photo-recent')
+ const recent=el('recent')
+ recent.hidden=!last
+ if(last){
+   recent.textContent='使用上次备份成功的设备 · '+last.node
+   recent.onclick=()=>{el('peer').value=last.node+'/'+last.cert;note('已选择接收设备 '+last.node)}
+ }
  const tasks=await call('tasks')
  el('tasks').replaceChildren()
  for(const t of tasks||[]){

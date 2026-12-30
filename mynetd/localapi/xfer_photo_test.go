@@ -62,3 +62,33 @@ func TestXferPanelBootstrap(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 }
+
+func TestXferRememberOnlyVerifiedReceiver(t *testing.T) {
+	dest := photoDestination{Node: "desktop", Cert: strings.Repeat("a", 64)}
+	x := xferService{root: t.TempDir(), photoTargets: map[string]photoDestination{"ok": dest, "failed": dest, "skip": dest, "wrong": dest}}
+	for _, id := range []string{"failed", "skip", "wrong", "ok"} {
+		status := xferMap{"target_id": "desktop", "committed_assets": float64(1), "state": "completed"}
+		switch id {
+		case "failed":
+			status["state"] = "failed"
+		case "skip":
+			status["committed_assets"] = float64(0)
+		case "wrong":
+			status["target_id"] = "other"
+		}
+		if err := x.observePhotoDestination(id, status); err != nil {
+			t.Fatal(err)
+		}
+		p := x.recentPhotoDestination()
+		if id != "ok" && p != nil {
+			t.Fatal(id)
+		}
+		if id == "ok" && (p == nil || *p != dest) {
+			t.Fatal("missing verified destination")
+		}
+	}
+	x.reset()
+	if len(x.photoTargets) != 0 {
+		t.Fatal("scope reset retained pending targets")
+	}
+}

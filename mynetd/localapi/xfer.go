@@ -34,15 +34,16 @@ type xferIdentity struct {
 	Cert string `json:"cert_sha256"`
 }
 type xferService struct {
-	companion *desktopTransferClient
-	mu        sync.Mutex
-	native    xferNative
-	scope     xferScope
-	identity  xferIdentity
-	root      string
-	stop      chan struct{}
-	closed    bool
-	failures  map[string]string
+	companion    *desktopTransferClient
+	photoTargets map[string]photoDestination
+	mu           sync.Mutex
+	native       xferNative
+	scope        xferScope
+	identity     xferIdentity
+	root         string
+	stop         chan struct{}
+	closed       bool
+	failures     map[string]string
 }
 
 var xferID = regexp.MustCompile("^xfer_[0-9a-f]{16}$")
@@ -62,6 +63,7 @@ func (x *xferService) reset() {
 	x.scope = xferScope{}
 	x.root = ""
 	x.failures = nil
+	x.photoTargets = nil
 }
 func (x *xferService) close() {
 	x.mu.Lock()
@@ -412,7 +414,7 @@ func (s *Server) xferCommand(ctx context.Context, c *mcpCredential, op string, r
 	switch op {
 	case "inbox", "friend-send", "friend-approve":
 		return s.friendControl(ctx, c, op, req)
-	case "photo-pair", "photo-revoke", "photo-send", "photo-status":
+	case "photo-recent", "photo-pair", "photo-revoke", "photo-send", "photo-status":
 		return s.photoCommand(ctx, c, op, req)
 	case "tasks":
 		return x.tasks()
