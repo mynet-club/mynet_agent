@@ -200,6 +200,7 @@ func resolveAssistantToken() string {
 }
 
 func runAgent(ctx context.Context) {
+	creds.CacheMachineID()
 	api := localapi.NewServer(localapi.Config{
 		Listen: *flagListen,
 		// 反代场景（如 gnb.mynet.club → 本机 8096/8097）需白名单 Host

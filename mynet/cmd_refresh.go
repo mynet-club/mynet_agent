@@ -154,6 +154,10 @@ func gnbConfDir() string {
 	if _, mode, err := store.ActiveSource(); err == nil && mode != nil {
 		nodeID = mode.Active.NodeID
 	}
+	return gnbConfDirForNode(nodeID)
+}
+
+func gnbConfDirForNode(nodeID string) string {
 	form, _ := utils.ActiveNodeInfo()
 	if nodeID != "" {
 		if p, err := utils.NodeRuntimeDir(form, nodeID); err == nil {

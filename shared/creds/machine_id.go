@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
@@ -22,7 +23,35 @@ func MachineIDPath() string {
 	return filepath.Join(utils.GetMyNetHome(), "state", "machine-id")
 }
 
-// MachineID 返回跨平台稳定机器码（格式 v1:<32hex>）。
+// Only mynetd opts in. Short-lived CLI commands keep resolving the current installation.
+var daemonIdentity struct {
+	sync.RWMutex
+	path, id string
+}
+
+// CacheMachineID resolves the installation once before starting daemon workers.
+func CacheMachineID() {
+	daemonIdentity.Lock()
+	defer daemonIdentity.Unlock()
+	path := MachineIDPath()
+	if daemonIdentity.path != path {
+		daemonIdentity.id = resolveMachineID(path)
+		daemonIdentity.path = path
+	}
+}
+
+func MachineID() string {
+	path := MachineIDPath()
+	daemonIdentity.RLock()
+	cached, id := daemonIdentity.path == path, daemonIdentity.id
+	daemonIdentity.RUnlock()
+	if cached {
+		return id
+	}
+	return resolveMachineID(path)
+}
+
+// resolveMachineID 返回跨平台稳定机器码（格式 v1:<32hex>）。
 //
 // 优先级（保证同机重装/清配置后必能算出相同机器码，自动恢复原配置）：
 //  1. 原生稳定硬件源（Linux /etc/machine-id 或 product_uuid、macOS IOPlatformUUID、
@@ -30,8 +59,7 @@ func MachineIDPath() string {
 //  2. 无硬件源时读取 $MYNET_HOME/state/machine-id；
 //  3. 兼容迁移旧路径 $MYNET_HOME/var/machine-id；
 //  4. 仍无则生成随机 v1:<32hex> 并持久化到 $MYNET_HOME/state/machine-id。
-func MachineID() string {
-	statePath := MachineIDPath()
+func resolveMachineID(statePath string) string {
 	// A user-confirmed independent installation must survive hardware re-detection.
 	if id := readRawTrimmedFile(statePath + ".independent"); isNormalizedMachineID(id) {
 		return id
@@ -123,7 +151,8 @@ func writeMachineIDCache(path, mid string) {
 // PrepareSeparateMachine is called under the wizard mutation lock. Reuse the
 // pending ID on a lost response, but publish it only after cloud confirmation.
 func PrepareSeparateMachine() (string, func() error, error) {
-	path := MachineIDPath() + ".independent"
+	statePath := MachineIDPath()
+	path := statePath + ".independent"
 	pending := path + ".pending"
 	id := readRawTrimmedFile(pending)
 	if !isNormalizedMachineID(id) {
@@ -139,5 +168,15 @@ func PrepareSeparateMachine() (string, func() error, error) {
 			return "", nil, err
 		}
 	}
-	return id, func() error { return os.Rename(pending, path) }, nil
+	return id, func() error {
+		daemonIdentity.Lock()
+		defer daemonIdentity.Unlock()
+		if err := os.Rename(pending, path); err != nil {
+			return err
+		}
+		if daemonIdentity.path == statePath {
+			daemonIdentity.id = id
+		}
+		return nil
+	}, nil
 }

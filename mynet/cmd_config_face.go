@@ -28,6 +28,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/mynet/keys"
 	"github.com/mynet-club/mynet_agent/shared/config"
+	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/domain"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
@@ -46,17 +47,25 @@ func printJSON(v any) int {
 func configFaceStatus() int {
 	store := &config.Store{}
 	m, err := store.LoadMode()
+	return printJSON(configStatus(m, err))
+}
+
+func ConfigStatusJSON() ([]byte, error) {
+	return json.Marshal(configStatus((&config.Store{}).ReadMode()))
+}
+
+func configStatus(m *domain.ModeFile, err error) map[string]any {
 	if err != nil {
-		return printJSON(map[string]any{"error": err.Error()})
+		return map[string]any{"error": err.Error()}
 	}
 	if m == nil {
-		return printJSON(map[string]any{"mode": "", "initialized": false})
+		return map[string]any{"mode": "", "initialized": false}
 	}
-	return printJSON(map[string]any{
+	return map[string]any{
 		"mode":        m.Mode,
 		"active":      m.Active,
 		"initialized": true,
-	})
+	}
 }
 
 // configFaceTenants 租户列表（含 profile 摘要）。
@@ -690,6 +699,18 @@ func localAPIBase() string {
 func configFaceIdentity() int {
 	store := &config.Store{}
 	m, _ := store.LoadMode()
+	return printJSON(configIdentity(store, m, LoadCredential()))
+}
+
+func ConfigIdentityJSON() ([]byte, error) {
+	store := &config.Store{}
+	m, _ := store.ReadMode()
+	// The CLI credential reader records errors in a process global.
+	cred, _, _ := creds.LoadCredentialStatus()
+	return json.Marshal(configIdentity(store, m, cred))
+}
+
+func configIdentity(store *config.Store, m *domain.ModeFile, cred *Credential) map[string]any {
 	out := map[string]any{
 		"logged_in": false,
 	}
@@ -698,7 +719,7 @@ func configFaceIdentity() int {
 	// api_base 键放的是**本机 localapi 基址** —— 云端地址不下发、不出现在任何用户面。
 	out["api_base"] = localAPIBase()
 	out["gateway"] = cfg.Gateway
-	cred := LoadCredential()
+
 	if cred != nil {
 		out["logged_in"] = true
 		out["user_email"] = cred.UserEmail
@@ -731,22 +752,31 @@ func configFaceIdentity() int {
 		}
 		out["tenants"] = arr
 	}
-	return printJSON(out)
+	return out
 }
 
 // configFaceRuntime 运行配置原文 + 计数。
 func configFaceRuntime() int {
 	store := &config.Store{}
 	_, mode, err := store.ActiveSource()
+	return printJSON(configRuntime(mode, err))
+}
+
+func ConfigRuntimeJSON() ([]byte, error) {
+	_, mode, err := (&config.Store{}).ReadActiveSource()
+	return json.Marshal(configRuntime(mode, err))
+}
+
+func configRuntime(mode *domain.ModeFile, err error) map[string]any {
 	if err != nil {
-		return printJSON(map[string]any{"error": err.Error()})
+		return map[string]any{"error": err.Error()}
 	}
 	nodeID := ""
 	if mode != nil {
 		nodeID = mode.Active.NodeID
 	}
 	// D4-E：gnb conf 在节点唯一存放位 conf/<form>/<nodeId>/（gnbConfDir 同源）
-	gnbConf := gnbConfDir()
+	gnbConf := gnbConfDirForNode(nodeID)
 	if nodeID == "" {
 		nodeID = filepath.Base(gnbConf)
 	}
@@ -789,7 +819,7 @@ func configFaceRuntime() int {
 		}
 	}
 
-	return printJSON(map[string]any{
+	return map[string]any{
 		"node_id":        nodeID,
 		"gnb_conf":       gnbConf,
 		"node_conf":      nodeConf,
@@ -798,7 +828,7 @@ func configFaceRuntime() int {
 		"peer_count":     peerN,
 		"network_count":  netN,
 		"endpoint_count": addrN,
-	})
+	}
 }
 
 // configFaceParity 对等配置检查：本地 node.conf vs 云端 options / 工作基线。

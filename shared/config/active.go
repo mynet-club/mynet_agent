@@ -188,14 +188,20 @@ func (s *Store) ActiveSource() (string, *domain.ModeFile, error) {
 // ReadActiveSource is safe for daemon snapshots. A legacy mode must remain
 // untouched until the normal startup migration runs.
 func (s *Store) ReadActiveSource() (string, *domain.ModeFile, error) {
-	m, err := readModeFile(s.modePath())
-	if err == nil && m == nil {
-		m, err = readModeFile(s.legacyModePath())
-	}
+	m, err := s.ReadMode()
 	if err != nil {
 		return "", nil, err
 	}
 	return s.sourceForMode(m)
+}
+
+// ReadMode reads the installed or legacy mode without migrating it.
+func (s *Store) ReadMode() (*domain.ModeFile, error) {
+	m, err := readModeFile(s.modePath())
+	if err == nil && m == nil {
+		m, err = readModeFile(s.legacyModePath())
+	}
+	return m, err
 }
 
 func (s *Store) sourceForMode(m *domain.ModeFile) (string, *domain.ModeFile, error) {

@@ -1,6 +1,7 @@
 package mynet
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,6 +21,28 @@ func pcRuntimeForOS(osName string) bool {
 	mode, err := runtimeModeForOS(osName)
 	return err == nil && mode == config.RuntimePC
 }
+func ConfigFormJSON() ([]byte, error) {
+	mode, err := runtimeModeForOS(runtime.GOOS)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(formSnapshot(mode))
+}
+
+func formSnapshot(mode string) map[string]any {
+	choices := []string{mode}
+	if !builtForOpenWrt && (runtime.GOOS == "linux" && openWrtPrefix() == "" || runtime.GOOS == "freebsd" || runtime.GOOS == "openbsd" || runtime.GOOS == "netbsd") {
+		choices = []string{"pc", "gw"}
+	}
+	sources := false
+	if mode == config.RuntimeGW && runtime.GOOS == "linux" {
+		if snap, err := shared.ReadSnapshot(shared.DefaultSnapshotPath()); err == nil {
+			sources = snap.Capabilities["nft"]
+		}
+	}
+	return map[string]any{"mode": mode, "choices": choices, "source_acl": sources}
+}
+
 func cmdConfigRuntime(args []string) int {
 	if len(args) == 0 || (len(args) == 1 && args[0] == "--json") {
 		mode, err := runtimeModeForOS(runtime.GOOS)
@@ -28,17 +51,7 @@ func cmdConfigRuntime(args []string) int {
 			return 1
 		}
 		if len(args) == 1 {
-			choices := []string{mode}
-			if !builtForOpenWrt && (runtime.GOOS == "linux" && openWrtPrefix() == "" || runtime.GOOS == "freebsd" || runtime.GOOS == "openbsd" || runtime.GOOS == "netbsd") {
-				choices = []string{"pc", "gw"}
-			}
-			sources := false
-			if mode == config.RuntimeGW && runtime.GOOS == "linux" {
-				if snap, err := shared.ReadSnapshot(shared.DefaultSnapshotPath()); err == nil {
-					sources = snap.Capabilities["nft"]
-				}
-			}
-			return printJSON(map[string]any{"mode": mode, "choices": choices, "source_acl": sources})
+			return printJSON(formSnapshot(mode))
 		}
 		fmt.Println(mode)
 		return 0

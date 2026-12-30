@@ -3,6 +3,7 @@ package mynet
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -180,6 +181,38 @@ func runBaselineRefreshLoop(ctx context.Context, refresh func(context.Context) e
 	}
 }
 
+func DomainBaselineJSON() ([]byte, error) {
+	out, err := domainBaselineSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(out)
+}
+
+func domainBaselineSnapshot() (map[string]any, error) {
+	base, err := config.LoadProxyDomainBaseline(ProxyStateDir())
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"proxied": []string{}, "direct": []string{}, "proxy_ips": []string{}, "version": ""}
+	if base != nil {
+		if base.Proxied == nil {
+			base.Proxied = []string{}
+		}
+		if base.Direct == nil {
+			base.Direct = []string{}
+		}
+		if base.ProxyIPs == nil {
+			base.ProxyIPs = []string{}
+		}
+		out["proxied"] = base.Proxied
+		out["direct"] = base.Direct
+		out["proxy_ips"] = base.ProxyIPs
+		out["version"] = base.Version
+	}
+	return out, nil
+}
+
 // cmdProxyDNSHookDomains —— 云端域名基线只读查看 / 手动刷新。
 // localapi 经 Ops 调这里；HTTP 下载留在执行器（mynetd 纯通信，B2）。
 func cmdProxyDNSHookDomains(args []string) int {
@@ -189,26 +222,10 @@ func cmdProxyDNSHookDomains(args []string) int {
 	}
 	switch args[0] {
 	case "status":
-		base, err := config.LoadProxyDomainBaseline(ProxyStateDir())
+		out, err := domainBaselineSnapshot()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
-		}
-		out := map[string]any{"proxied": []string{}, "direct": []string{}, "proxy_ips": []string{}, "version": ""}
-		if base != nil {
-			if base.Proxied == nil {
-				base.Proxied = []string{}
-			}
-			if base.Direct == nil {
-				base.Direct = []string{}
-			}
-			if base.ProxyIPs == nil {
-				base.ProxyIPs = []string{}
-			}
-			out["proxied"] = base.Proxied
-			out["direct"] = base.Direct
-			out["proxy_ips"] = base.ProxyIPs
-			out["version"] = base.Version
 		}
 		return printJSON(out)
 	case "refresh":

@@ -349,19 +349,31 @@ func cmdGatewayDNSSet(args []string) int {
 	return printGatewayDNSView(loaded, jsonOut)
 }
 
-func printGatewayDNSView(cfg domain.GatewayDNSConfig, jsonOut bool) int {
+func GatewayDNSStatusJSON() ([]byte, error) {
+	cfg, err := LoadGatewayDNSConfig()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(gatewayDNSSnapshot(cfg))
+}
+
+func gatewayDNSSnapshot(cfg domain.GatewayDNSConfig) gatewayDNSView {
 	var rules *domain.ProxyDomainRules
 	if p := EffectiveProxyPolicy(); p != nil {
 		rules = p.DomainRules
 	}
 	chain := InspectGatewayDNSChain(&cfg, rules)
-	view := gatewayDNSView{Config: cfg, Chain: chain}
+	return gatewayDNSView{Config: cfg, Chain: chain}
+}
+
+func printGatewayDNSView(cfg domain.GatewayDNSConfig, jsonOut bool) int {
+	view := gatewayDNSSnapshot(cfg)
 	if jsonOut {
 		raw, _ := json.Marshal(view)
 		fmt.Println(string(raw))
 		return 0
 	}
-	fmt.Println("dns: " + chain.Summary)
+	fmt.Println("dns: " + view.Chain.Summary)
 	fmt.Printf("mode=%s upstream_mode=%s listen=%s\n", cfg.EffectiveMode(), cfg.EffectiveUpstreamMode(), cfg.EffectiveListenAddr())
 	return 0
 }
