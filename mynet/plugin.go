@@ -49,6 +49,18 @@ func cmdPlugin(args []string) int {
 		fmt.Fprintln(os.Stderr, "用法: mynet plugin list|enable|disable|install|status|apply|exits|groups …")
 		return 2
 	}
+	if (args[0] == "apply" && len(args) == 1) || len(args) > 1 && (args[1] == "proxy" && args[0] != "status" || (args[0] == "groups" || args[0] == "exits" || args[0] == "domains") && args[1] != "list" && args[1] != "status") {
+		action := "intent"
+		if args[0] == "apply" {
+			action = "plugin"
+		}
+		release, err := legacyGatewayAction(action)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer release()
+	}
 	switch args[0] {
 	case "list":
 		return pluginList()
@@ -110,13 +122,17 @@ func pluginExits(args []string) int {
 		fmt.Fprintln(os.Stderr, "用法: mynet plugin exits list|add|rm|weight …")
 		return 2
 	}
-	base, store, err := activePluginBase()
+	base, _, err := activePluginBase()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	pc, err := loadPluginAt(base, domain.PluginNameProxy)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		// 无配置则给默认骨架
 		np := domain.NewPluginProxy()
 		pc = &np
@@ -214,19 +230,12 @@ func pluginExits(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	// 写回
-	raw, err := json.Marshal(pp)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	// Save the authoritative intent first. Publishing the plugin twice can
+	// leave a different effective exit set after a failed intent write.
+	if pp.Exits == nil {
+		pp.Exits = []domain.ProxyExit{}
 	}
-	pc.Config = raw
-	if err := store.SavePlugin(base, pc); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	// 双轨合一：出口写入 intent
-	if err := SetProxyExits(pp.Exits); err != nil {
+	if err := setProxyExitsLocked(pp.Exits); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -492,7 +501,7 @@ func pluginDomains(args []string) int {
 	}
 
 	saveCustoms := func(customP, customD, customIPs []string) int {
-		if err := SetProxyCustomAllowlist(customP, customD, customIPs); err != nil {
+		if err := setProxyCustomAllowlistLocked(customP, customD, customIPs); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -746,7 +755,7 @@ func pluginSetEnabled(args []string, on bool) int {
 	}
 	// proxy：写双控意图 + 投影插件壳（双轨合一）
 	if name == domain.PluginNameProxy {
-		if err := SetProxyEnabled(on); err != nil {
+		if err := setProxyEnabledLocked(on); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

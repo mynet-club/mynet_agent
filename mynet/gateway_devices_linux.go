@@ -350,14 +350,14 @@ func gatewayUCIValue(rest string) string {
 func gatewayUCIStaticHosts(r io.Reader, lans gatewayLANPrefixes) ([]domain.GatewayObservation, error) {
 	sc := bufio.NewScanner(r)
 	var obs []domain.GatewayObservation
-	var inHost bool
+	var inHost, disabled bool
 	var name, ipStr string
 	var macs []string
 	flush := func() error {
 		defer func() {
-			name, ipStr, macs = "", "", nil
+			name, ipStr, macs, disabled = "", "", nil, false
 		}()
-		if !inHost || ipStr == "" || len(macs) == 0 {
+		if !inHost || disabled || ipStr == "" || len(macs) == 0 {
 			return nil
 		}
 		addr, err := netip.ParseAddr(ipStr)
@@ -415,6 +415,12 @@ func gatewayUCIStaticHosts(r io.Reader, lans gatewayLANPrefixes) ([]domain.Gatew
 			afterKey := strings.TrimSpace(strings.TrimPrefix(afterKeyword, f[1]))
 			val := gatewayUCIValue(afterKey)
 			switch key {
+			case "disabled":
+				switch strings.ToLower(val) {
+				case "0", "false", "off", "no":
+				default:
+					disabled = true
+				}
 			case "name":
 				name = val
 			case "ip":
@@ -516,5 +522,27 @@ func DiscoverGatewayDevices(ctx context.Context, scope string, lans []string) ([
 			}
 		}
 	}
-	return domain.BuildGatewayDevices(scope, now, obs)
+	return gatewayUniqueSources(scope, now, obs)
+}
+
+// DNS and the single TUN both key sources by IPv4 alone. Preserve the
+// LAN-specific device IDs for display but never authorize overlapping IPs.
+func gatewayUniqueSources(scope string, now int64, obs []domain.GatewayObservation) ([]domain.GatewayDevice, error) {
+	devices, err := domain.BuildGatewayDevices(scope, now, obs)
+	if err != nil {
+		return nil, err
+	}
+	owners := map[string]*domain.GatewayDevice{}
+	for i := range devices {
+		d := &devices[i]
+		for _, ip := range d.Addresses {
+			if prev := owners[ip]; prev != nil && prev.LANID != d.LANID {
+				prev.Verified, prev.Conflict, prev.Evidence = false, true, "conflict"
+				d.Verified, d.Conflict, d.Evidence = false, true, "conflict"
+			} else {
+				owners[ip] = d
+			}
+		}
+	}
+	return devices, nil
 }

@@ -29,6 +29,22 @@ func cmdProxy(args []string) int {
 		return 2
 	}
 	switch args[0] {
+	case "disable", "apply", "dns-split", "resolv", "sync-exits":
+		action := "intent"
+		switch args[0] {
+		case "apply", "sync-exits":
+			action = "apply"
+		case "dns-split", "resolv":
+			action = "resolver"
+		}
+		release, err := legacyGatewayAction(action)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer release()
+	}
+	switch args[0] {
 	case "gateway":
 		return cmdSmartGateway(args[1:])
 	case "disable":
@@ -167,7 +183,7 @@ func proxyApplyMode(dry, sources bool) int {
 }
 
 func proxyDisable() int {
-	if err := SetProxyEnabled(false); err != nil {
+	if err := setProxyEnabledLocked(false); err != nil {
 		fmt.Fprintf(os.Stderr, "proxy disable: %v\n", err)
 		return 1
 	}

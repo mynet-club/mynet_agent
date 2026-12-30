@@ -43,6 +43,7 @@ type Config struct {
 }
 
 type Server struct {
+	deviceReads     accelerationDeviceReads
 	bindingRevision atomic.Uint64
 	notifications   notificationCache
 	xfer            xferService
@@ -81,9 +82,10 @@ type Server struct {
 	// CaptureShareStatus pins the current session before starting a local operation.
 	CaptureShareStatus func() func(bool, bool, string) error
 	// Proxy 意图读写 / 插件投影（组合根注入，localapi 不 import shared/config / mynet —— B2）
-	ProxyLoad       ProxyIntentLoader
-	ProxySave       ProxyIntentSaver
-	ProxySyncPlugin func(p *domain.ProxyPolicy) error
+	ProxyLoad               ProxyIntentLoader
+	ProxySave               ProxyIntentSaver
+	BeginLegacyGatewayWrite func() (func(), error)
+	ProxySyncPlugin         func(p *domain.ProxyPolicy) error
 	// ProxyPluginExits 读插件壳里**实际生效**的出口（config.exits + max_exits）。
 	// 出口不进 intent 的 wire，SyncPluginProxyFromPolicy 在 intent 为空时会保留
 	// 插件已有值 —— 只读 intent 的界面会在有出口的节点上误报「尚未选择出口设备」。

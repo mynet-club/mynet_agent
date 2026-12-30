@@ -73,9 +73,5 @@ func SaveProxyIntent(base string, st *domain.ProxyIntentState) error {
 	if err != nil {
 		return err
 	}
-	p := ProxyIntentPath(base)
-	if err := os.WriteFile(p+".tmp", raw, 0600); err != nil {
-		return err
-	}
-	return os.Rename(p+".tmp", p)
+	return utils.WriteProxyConfig(ProxyIntentPath(base), raw)
 }

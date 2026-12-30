@@ -5,6 +5,7 @@ package mynet
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -87,18 +88,39 @@ func (c *sgContext) compile(g domain.GatewayIntent) (GatewayRoutingPlan, SmartDN
 	}
 	if g.Enabled {
 		rp.TunDevice = hookTunDevice()
-		policy := EffectiveProxyPolicy()
+		st, err := sgReadProxy()
+		if err != nil {
+			return rp, dp, err
+		}
+		var policy *domain.ProxyPolicy
+		if eff := st.Effective(); eff != nil {
+			policy = &eff.Policy
+		}
+		if !c.base.Client {
+			policy = &domain.ProxyPolicy{Enabled: true, Role: "client", Exits: c.exits}
+			for _, d := range c.devices {
+				if sgPolicy(g, d.DeviceID).Scope == "smart" {
+					rp.SmartPrefixes, e = sgPrefixes()
+					if e != nil {
+						return rp, dp, e
+					}
+					break
+				}
+			}
+		}
 		if policy == nil || !policy.IsClientLike() || !policy.Enabled || policy.FullTunnel || policy.DoHMode == "tunnel" {
 			return rp, dp, errors.New("请先启用网关客户端和可用出口，并关闭全隧道与强制 DoH 隧道")
 		}
-		if st, err := LoadProxyState(); err != nil {
-			return rp, dp, err
-		} else if st != nil && st.SourceACL != nil && st.SourceACL.Enabled {
+		if st != nil && st.SourceACL != nil && st.SourceACL.Enabled {
 			return rp, dp, errors.New("已有来源访问规则，需先确认迁移，不能自动覆盖")
 		}
 		rp.Fwmark = policy.EffectiveFwmark()
 	}
 	return c.compileSources(g, rp, dp)
+}
+
+func sgStrictSource(p domain.GatewayAccessPolicy) bool {
+	return p.Exit.NodeID != "" || p.Scope == "deny" || p.Scope == "all_external" || p.Scope == "except_list" || p.Scope == "only_list"
 }
 
 func (c *sgContext) compileSources(g domain.GatewayIntent, rp GatewayRoutingPlan, dp SmartDNSPlan) (GatewayRoutingPlan, SmartDNSPlan, error) {
@@ -111,8 +133,7 @@ func (c *sgContext) compileSources(g domain.GatewayIntent, rp GatewayRoutingPlan
 		}
 		id := p.Exit.NodeID
 		invalid := d.Conflict || !d.Verified || d.ValidUntil <= c.now
-		strict := id != "" || p.Scope == "deny" || p.Scope == "all_external" || p.Scope == "except_list" || p.Scope == "only_list"
-		if invalid && !strict {
+		if invalid && !sgStrictSource(p) {
 			continue
 		}
 		for _, addr := range d.Addresses {
@@ -219,6 +240,7 @@ func (c *sgContext) dnsRules(g domain.GatewayIntent, dp SmartDNSPlan) string {
 		rule("guard", "iifname "+strconv.Quote(lan)+" "+ports+" ct status dnat return")
 	}
 	rule("guard", ports+" counter drop")
+	c.observeRules(&b, dp)
 	return b.String()
 }
 
@@ -248,6 +270,14 @@ func (c *sgContext) verify(g domain.GatewayIntent) error {
 			}
 			if len(rp.DNSPins) > 0 {
 				file := filepath.Join(rp.ConfDir, "gateway.pins")
+				_, expected, err := gatewayCompile(rp)
+				if err != nil {
+					return err
+				}
+				actual, err := gatewayOldPins(file)
+				if err != nil || !maps.Equal(actual, expected) {
+					return errors.New("实际出口绑定与试用方案不一致")
+				}
 				data, _ := os.ReadFile(file)
 				ack, _ := os.ReadFile(file + ".ack")
 				if f := strings.Fields(string(data)); len(f) < 3 || f[1] != strings.TrimSpace(string(ack)) {
@@ -276,12 +306,29 @@ func sgAliases() (map[string]bool, error) {
 	return out, nil
 }
 func (c *sgContext) apply(g domain.GatewayIntent, force bool) error {
+	if t := c.state.Trial; t != nil && t.Phase == "recovering" && c.state.Revision == 0 && t.LegacyBaseline {
+		if e := cleanupSmartGateway(false); e != nil {
+			return e
+		}
+		if c.state.Projection != nil {
+			dir, e := smartGatewayGnbConfDir(c.dir)
+			if e != nil {
+				return e
+			}
+			return c.projection(dir, false, true)
+		}
+		return nil
+	}
 	rp, dp, e := c.compile(g)
 	if e != nil {
 		return e
 	}
 	if len(c.lans) == 0 && !g.Enabled && c.state.Revision == 0 && c.state.Trial == nil {
 		return nil
+	}
+	if t := c.state.Trial; t != nil && t.Phase != "recovering" {
+		dp.Trial = t.ID
+		dp.Until = t.Deadline
 	}
 	rules := c.dnsRules(g, dp)
 	stamp := filepath.Join(utils.RunRoot(), "smart-gateway.applied")
@@ -304,8 +351,18 @@ func (c *sgContext) apply(g domain.GatewayIntent, force bool) error {
 			}
 		}
 	}
+	if !c.base.Client && g.Enabled {
+		if e = c.projection(rp.ConfDir, true, true); e != nil {
+			return e
+		}
+	}
 	if e = ApplyGatewayRouting(rp); e != nil {
 		return e
+	}
+	if !g.Enabled && c.state.Projection != nil {
+		if e = c.projection(rp.ConfDir, false, true); e != nil {
+			return e
+		}
 	}
 	dp.Generation = uint64(time.Now().UnixNano())
 	if e = c.prepareDNS(rules); e != nil {
@@ -358,7 +415,8 @@ func (c *sgContext) prepareDNS(rules string) error {
 	return e
 }
 
-func retireSmartGateway() error {
+func retireSmartGateway() error { return cleanupSmartGateway(true) }
+func cleanupSmartGateway(removeTakeover bool) error {
 	stamp := filepath.Join(utils.RunRoot(), "smart-gateway.applied")
 	_, planErr := os.Stat(smartPlanPath())
 	if planErr != nil && !os.IsNotExist(planErr) {
@@ -371,13 +429,27 @@ func retireSmartGateway() error {
 	if raw, err := os.ReadFile(DefaultGatewayDnsmasqConfPath()); err == nil && strings.HasPrefix(string(raw), gatewayTakeoverMarker) {
 		hasTakeover = true
 	}
-	if os.IsNotExist(planErr) && os.IsNotExist(stampErr) && !hasTable && len(aliases) == 0 && !hasTakeover {
+	// A crash can precede the first DNS plan and stamp. Persistent pins
+	// and a staged routing table still belong to this transaction.
+	dir, dirErr := smartGatewayGnbConfDir("")
+	if dirErr != nil && !removeTakeover {
+		return dirErr
+	}
+	hasPins := false
+	if dirErr == nil {
+		_, e := os.Stat(filepath.Join(dir, "gateway.pins"))
+		if e != nil && !os.IsNotExist(e) {
+			return e
+		}
+		hasPins = e == nil
+	}
+	if removeTakeover && !hasPins && os.IsNotExist(planErr) && os.IsNotExist(stampErr) && !hasTable && len(aliases) == 0 && !hasTakeover && sgNF("list", "table", "inet", "mynet_gateway") != nil && sgNF("list", "table", "inet", "mynet_gateway_hold") != nil {
 		return nil
 	}
 	var firstErr error
 	if dir, e := smartGatewayGnbConfDir(""); e == nil {
 		if e = ApplyGatewayRouting(GatewayRoutingPlan{ConfDir: dir}); e != nil {
-			if errors.Is(e, domain.ErrPinUnsupported) {
+			if removeTakeover && errors.Is(e, domain.ErrPinUnsupported) {
 				// GNB is already stopped; still clean up nftables and pins best-effort.
 				_, _ = runProxyFirewall(false, []string{"nft", "-f", "-"}, gatewayReset("mynet_gateway")+gatewayReset("mynet_gateway_hold")) // GUARD-OK smart-gateway retire cleanup
 				_ = os.Remove(filepath.Join(dir, "gateway.pins"))
@@ -395,7 +467,7 @@ func retireSmartGateway() error {
 	if e := RemoveSmartDNSPlan(); e != nil && firstErr == nil {
 		firstErr = e
 	}
-	if hasTakeover {
+	if removeTakeover && hasTakeover {
 		if e := RemoveGatewayDnsmasqTakeover(""); e != nil && firstErr == nil {
 			firstErr = e
 		}

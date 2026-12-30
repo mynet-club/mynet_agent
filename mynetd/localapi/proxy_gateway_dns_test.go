@@ -2,6 +2,8 @@ package localapi
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -95,5 +97,21 @@ func TestProxyGatewayDNSGetAndPost(t *testing.T) {
 	}
 	if reloaded.Local.Policy.DNS.Gateway.UpstreamMode != domain.GatewayDNSUpstreamAll {
 		t.Fatalf("persisted upstream_mode=%q, want all", reloaded.Local.Policy.DNS.Gateway.UpstreamMode)
+	}
+}
+
+func TestLegacyGatewayWriteConflict(t *testing.T) {
+	s := &Server{BeginLegacyGatewayWrite: func() (func(), error) { return nil, errors.New("REVISION_CONFLICT") }}
+	w := httptest.NewRecorder()
+	s.handleAcceleration(w, httptest.NewRequest("PUT", "/", nil))
+	if w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	for _, h := range []http.HandlerFunc{s.postPluginProxy, s.postProxySources, s.handleProxyGatewayDNS, s.handleAccelerationApply} {
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequest("POST", "/", nil))
+		if w.Code != 409 {
+			t.Fatal(w.Code)
+		}
 	}
 }

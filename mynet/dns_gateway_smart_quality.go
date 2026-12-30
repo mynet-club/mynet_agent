@@ -3,7 +3,6 @@ package mynet
 import (
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"net"
 	"net/http"
@@ -117,12 +116,12 @@ func ProbeSmartDNSQuality(ctx context.Context, p SmartDNSPlan) []SmartDNSQuality
 					}
 					return
 				}
-				if i == 0 && (a[3]&15 != 0 || len(extractDNSAnswerAIDs(a)) == 0) {
+				if i == 0 && !smartPositiveControl(a) {
 					row.State = "abnormal"
 					row.Reason = "POSITIVE_MISMATCH"
 					return
 				}
-				if i == 1 && (a[3]&15 != 3 || binary.BigEndian.Uint16(a[6:8]) != 0) {
+				if i == 1 && !smartNegativeControl(a) {
 					row.State = "abnormal"
 					row.Reason = "NEGATIVE_MISMATCH"
 					return

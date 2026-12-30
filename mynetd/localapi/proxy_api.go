@@ -119,6 +119,14 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postPluginProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && s.BeginLegacyGatewayWrite != nil {
+		release, err := s.BeginLegacyGatewayWrite()
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		defer release()
+	}
 	writeback := s.ProxyWriteback
 	var current func() bool
 	if s.CaptureProxyWriteback != nil {
@@ -349,6 +357,14 @@ func itoa64(v int64) string {
 
 // Source ACL edits never enter plugin projection or the cloud writeback path.
 func (s *Server) postProxySources(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && s.BeginLegacyGatewayWrite != nil {
+		release, err := s.BeginLegacyGatewayWrite()
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		defer release()
+	}
 	reject := func(code int, msg string) { writeJSON(w, code, map[string]any{"success": false, "message": msg}) }
 	if r.Method != http.MethodPost {
 		reject(405, "POST only")
@@ -410,6 +426,14 @@ func (s *Server) postProxySources(w http.ResponseWriter, r *http.Request) {
 //	GET  /api/v1/plugin/proxy/gateway-dns → 返回 config + chain（dnsmasq[53] -> ...）
 //	POST /api/v1/plugin/proxy/gateway-dns → 校验、落盘，若网关代理已启用则同步意图并触发 proxy apply
 func (s *Server) handleProxyGatewayDNS(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && s.BeginLegacyGatewayWrite != nil {
+		release, err := s.BeginLegacyGatewayWrite()
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		defer release()
+	}
 	reject := func(code int, msg string) { writeJSON(w, code, map[string]any{"success": false, "message": msg}) }
 	switch r.Method {
 	case http.MethodGet:

@@ -33,8 +33,11 @@ var smartDoHBootstrapEndpoints = []string{
 // No environment proxies, redirects, host resolver or cleartext bootstrap.
 // Connections are pooled per bind to prevent a reused socket crossing exits.
 func smartDoHTransport(bind string) *http.Transport {
-	t := &http.Transport{MaxIdleConns: 8, MaxIdleConnsPerHost: 2, IdleConnTimeout: 60 * time.Second, ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, DisableCompression: true, MaxResponseHeaderBytes: 8192}
+	t := &http.Transport{TLSHandshakeTimeout: 2500 * time.Millisecond, MaxIdleConns: 8, MaxIdleConnsPerHost: 2, IdleConnTimeout: 60 * time.Second, ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, DisableCompression: true, MaxResponseHeaderBytes: 8192}
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// Transport may detach dialing from the request cancellation.
+		ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
 		host, port, e := net.SplitHostPort(addr)
 		if e != nil {
 			return nil, e
@@ -43,13 +46,13 @@ func smartDoHTransport(bind string) *http.Transport {
 		if e != nil {
 			// Query the configured hostname only, through the same authenticated exit.
 			q := buildDNSQueryMsg(host)
-			seed := &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+			seed := &http.Transport{TLSHandshakeTimeout: 1800 * time.Millisecond, DisableKeepAlives: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 			d := net.Dialer{Timeout: 5 * time.Second}
 			if bind != "" {
 				d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(bind)}
 			}
 			seed.DialContext = func(c context.Context, _, a string) (net.Conn, error) {
-				return d.DialContext(c, "tcp4", a)
+				return d.DialContext(ctx, "tcp4", a)
 			}
 			var ips []string
 			for _, boot := range smartDoHBootstrapEndpoints {
@@ -120,6 +123,8 @@ func smartWire(ctx context.Context, ep, bind string, q []byte, tcp bool) ([]byte
 		return nil, e
 	}
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		if e = c.SetDeadline(deadline); e != nil {
 			return nil, e
@@ -169,18 +174,47 @@ func (s *smartDNSRuntime) exchange(ctx context.Context, ep, bind string, query [
 		}
 		return nil, e
 	}
-	if !smartAnswerOK(q, a, private) {
-		return nil, errors.New("invalid or unsafe DNS answer")
+	// A validated refusal from a local filtering resolver is terminal.
+	// Never send the same question to a second resolver to bypass a block.
+	if !smartValidatedAnswer(q, a, private, bind == "" && !strings.HasPrefix(ep, "https://")) {
+		return nil, errSmartAnswer
 	}
 	copy(a[:2], query[:2])
 	return a, nil
 }
 
 func smartAnswerOK(q, a []byte, private bool) bool {
+	return smartValidatedAnswer(q, a, private, false)
+}
+
+// A single unspecified address is a common filtering response. Do not
+// relax the rebinding checks for mixed answers or for trusted DoH.
+func smartFilterAddress(a []byte) bool {
+	if len(a) < 12 || a[3]&15 != 0 || binary.BigEndian.Uint16(a[6:]) != 1 {
+		return false
+	}
+	_, end, err := parseDNSQName(a, 12)
+	if err != nil || end+4 > len(a) {
+		return false
+	}
+	_, rr, err := parseDNSQName(a, end+4)
+	if err != nil || rr+10 > len(a) {
+		return false
+	}
+	typ := binary.BigEndian.Uint16(a[rr:])
+	size := int(binary.BigEndian.Uint16(a[rr+8:]))
+	if typ != binary.BigEndian.Uint16(a[end:]) || rr+10+size > len(a) || !(typ == 1 && size == 4 || typ == 28 && size == 16) {
+		return false
+	}
+	ip, ok := netip.AddrFromSlice(a[rr+10 : rr+10+size])
+	return ok && ip.IsUnspecified()
+}
+
+func smartValidatedAnswer(q, a []byte, private, local bool) bool {
 	if len(q) < 12 || len(a) < 12 || !bytes.Equal(q[:2], a[:2]) || a[2]&0xfa != 0x80 || binary.BigEndian.Uint16(a[4:]) != 1 {
 		return false
 	}
-	if r := a[3] & 15; r != 0 && r != 3 {
+	if r := a[3] & 15; r != 0 && r != 3 && !(local && r == 5 && binary.BigEndian.Uint16(a[6:]) == 0) {
 		return false
 	}
 	name, next, e := parseDNSQName(a, 12)
@@ -219,12 +253,15 @@ func smartAnswerOK(q, a []byte, private bool) bool {
 				owners = append(owners, strings.ToLower(owner))
 			}
 			addr, ok := netip.AddrFromSlice(a[end+10 : off])
-			if !ok || typ == 1 && size != 4 || typ == 28 && size != 16 || !private && !smartPublicIP(addr) {
+			if !ok || typ == 1 && size != 4 || typ == 28 && size != 16 || !private && !smartPublicIP(addr) && !(local && i == 0 && smartFilterAddress(a)) {
 				return false
 			}
 		}
 	}
-	if len(owners) > 0 && (queryType(q) == 1 || queryType(q) == 28) {
+	if len(owners) > 0 && a[3]&15 != 0 {
+		return false
+	}
+	if queryType(q) == 1 || queryType(q) == 28 {
 		chain := map[string]bool{}
 		for cursor := strings.ToLower(name); cursor != ""; cursor = aliases[cursor] {
 			if chain[cursor] || len(chain) >= 32 {

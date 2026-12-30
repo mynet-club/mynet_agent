@@ -12,12 +12,15 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type smartDNSRuntime struct {
 	plan       SmartDNSPlan
+	active     func(context.Context) *smartDNSRuntime
+	retired    chan struct{}
 	endpoints  map[string]*smartEndpoint
 	transports map[string]*http.Transport
 	pools      map[string][]string
@@ -162,6 +165,10 @@ func (s *smartDNSRuntime) answer(ctx context.Context, src netip.Addr, protected 
 	if ans == nil || ctx.Err() != nil || !s.current() {
 		return dnsFailure(q)
 	}
+	if pool != "trusted" && (ans[3]&15 == 5 || smartFilterAddress(ans)) {
+		// Do not install a routing lease or count a policy block as trial traffic.
+		return ans
+	}
 	if s.block != nil && s.block.blockedAlias(ans) {
 		return dnsBlockedAnswer(q)
 	}
@@ -178,7 +185,50 @@ func (s *smartDNSRuntime) answer(ctx context.Context, src netip.Addr, protected 
 	if !cached && ttl > 0 && len(ans) <= 4096 {
 		s.cache.put(key, ans, ttl)
 	}
+	if s.plan.Trial != "" && s.plan.Until > time.Now().Unix() && !private && queryType(q) == 1 && ttl > 0 && len(ans) > 3 && ans[3]&15 == 0 {
+		observeAnswer(s.plan.Trial, src, extractDNSAnswerAIDs(ans), ttl)
+	}
 	return ans
+}
+
+// Resolvers can discard TC replies without a matching question instead
+// of falling back to TCP. Drop all records, including any client OPT.
+func smartTruncated(q, resp []byte) []byte {
+	_, end, err := parseDNSQName(q, 12)
+	if err != nil || end+4 > len(q) || end+4 > 512 || len(resp) < 12 {
+		return nil
+	}
+	out := append([]byte(nil), q[:end+4]...)
+	copy(out[:4], resp[:4])
+	out[2] |= 2
+	clear(out[6:12])
+	return out
+}
+
+// The sockets and admission limit survive a plan change. A response
+// from a retired generation must never be delivered or reused as a cache hit.
+func (s *smartDNSRuntime) serving(ctx context.Context) *smartDNSRuntime {
+	if s.active != nil {
+		return s.active(ctx)
+	}
+	return s
+}
+
+func (s *smartDNSRuntime) dispatch(ctx context.Context, src netip.Addr, protected bool, q []byte) []byte {
+	for attempt := 0; attempt < 2; attempt++ {
+		current := s.serving(ctx)
+		if current == nil {
+			return dnsFailure(q)
+		}
+		if _, ok := current.source(src, protected); !ok {
+			return nil
+		}
+		response := current.answer(ctx, src, protected, q)
+		if current.current() {
+			return response
+		}
+	}
+	return dnsFailure(q)
 }
 
 func (s *smartDNSRuntime) udp(ctx context.Context, c *net.UDPConn, protected bool) error {
@@ -191,8 +241,10 @@ func (s *smartDNSRuntime) udp(ctx context.Context, c *net.UDPConn, protected boo
 		if n < 12 || n == len(buf) {
 			continue
 		}
-		if _, ok := s.source(peer.Addr(), protected); !ok {
-			continue
+		if s.active == nil {
+			if _, ok := s.source(peer.Addr(), protected); !ok {
+				continue
+			}
 		}
 		select {
 		case s.slots <- struct{}{}:
@@ -202,16 +254,14 @@ func (s *smartDNSRuntime) udp(ctx context.Context, c *net.UDPConn, protected boo
 		q := append([]byte{}, buf[:n]...)
 		go func() {
 			defer func() { <-s.slots }()
-			resp := s.answer(ctx, peer.Addr(), protected, q)
+			resp := s.dispatch(ctx, peer.Addr(), protected, q)
 			if len(resp) > 512 {
 				maxSize := 512
 				if _, off, e := parseDNSQName(q, 12); e == nil && off+9 <= len(q) && binary.BigEndian.Uint16(q[10:]) == 1 && q[off+4] == 0 && binary.BigEndian.Uint16(q[off+5:]) == 41 {
 					maxSize = min(1232, max(512, int(binary.BigEndian.Uint16(q[off+7:]))))
 				}
 				if len(resp) > maxSize {
-					resp = append([]byte{}, resp[:12]...)
-					resp[2] |= 2
-					clear(resp[4:])
+					resp = smartTruncated(q, resp)
 				}
 			}
 			if len(resp) > 0 && ctx.Err() == nil {
@@ -228,7 +278,12 @@ func (s *smartDNSRuntime) tcp(ctx context.Context, l *net.TCPListener, protected
 			return e
 		}
 		src := c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
-		if _, ok := s.source(src, protected); !ok {
+		cur := s.serving(ctx)
+		if cur == nil {
+			c.Close()
+			continue
+		}
+		if _, ok := cur.source(src, protected); !ok {
 			c.Close()
 			continue
 		}
@@ -240,6 +295,8 @@ func (s *smartDNSRuntime) tcp(ctx context.Context, l *net.TCPListener, protected
 		}
 		go func() {
 			defer func() { c.Close(); <-s.slots }()
+			stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+			defer stop()
 			if c.SetDeadline(time.Now().Add(15*time.Second)) != nil {
 				return
 			}
@@ -256,7 +313,7 @@ func (s *smartDNSRuntime) tcp(ctx context.Context, l *net.TCPListener, protected
 				if _, e := io.ReadFull(c, q); e != nil {
 					return
 				}
-				a := s.answer(ctx, src, protected, q)
+				a := s.dispatch(ctx, src, protected, q)
 				if len(a) == 0 || ctx.Err() != nil {
 					return
 				}
@@ -282,7 +339,40 @@ func runSmartDNS(ctx context.Context, plan SmartDNSPlan, initial os.FileInfo) er
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := newSmartDNSRuntime(plan, block)
-	s.current = func() bool { st, e := os.Stat(smartPlanPath()); return e == nil && os.SameFile(initial, st) }
+	var live atomic.Pointer[smartDNSRuntime]
+	reload := make(chan struct{}, 1)
+	bind := func(runtime *smartDNSRuntime, inode os.FileInfo) {
+		runtime.current = func() bool {
+			st, e := os.Stat(smartPlanPath())
+			return e == nil && inode != nil && os.SameFile(inode, st)
+		}
+		runtime.retired = make(chan struct{})
+		if previous := live.Swap(runtime); previous != nil {
+			close(previous.retired)
+		}
+	}
+	bind(s, initial)
+	listener := &smartDNSRuntime{slots: s.slots}
+	listener.active = func(ctx context.Context) *smartDNSRuntime {
+		r := live.Load()
+		if r.current() {
+			return r
+		}
+		select {
+		case reload <- struct{}{}:
+		default:
+		}
+		// A pending request may wait for the new validated view, never for
+		// an answer from the old view. The common path uses no timer.
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Second):
+			return nil
+		case <-r.retired:
+			return live.Load()
+		}
+	}
 	var wg sync.WaitGroup
 	var closes []io.Closer
 	published := false
@@ -292,7 +382,7 @@ func runSmartDNS(ctx context.Context, plan SmartDNSPlan, initial os.FileInfo) er
 			c.Close()
 		}
 		wg.Wait()
-		for _, tr := range s.transports {
+		for _, tr := range live.Load().transports {
 			tr.CloseIdleConnections()
 		}
 		if published {
@@ -313,8 +403,8 @@ func runSmartDNS(ctx context.Context, plan SmartDNSPlan, initial os.FileInfo) er
 		}
 		closes = append(closes, l)
 		wg.Add(2)
-		go func() { defer wg.Done(); errCh <- s.udp(ctx, u, i == 1) }()
-		go func() { defer wg.Done(); errCh <- s.tcp(ctx, l, i == 1) }()
+		go func() { defer wg.Done(); errCh <- listener.udp(ctx, u, i == 1) }()
+		go func() { defer wg.Done(); errCh <- listener.tcp(ctx, l, i == 1) }()
 	}
 	if !s.current() {
 		return errors.New("DNS projection changed during startup")
@@ -323,7 +413,13 @@ func runSmartDNS(ctx context.Context, plan SmartDNSPlan, initial os.FileInfo) er
 		return e
 	}
 	published = true
-	go s.monitor(ctx)
+	startMonitor := func(r *smartDNSRuntime) context.CancelFunc {
+		monitorCtx, stop := context.WithCancel(ctx)
+		go r.monitor(monitorCtx)
+		return stop
+	}
+	stopMonitor := startMonitor(s)
+	defer func() { stopMonitor() }()
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
@@ -336,16 +432,40 @@ func runSmartDNS(ctx context.Context, plan SmartDNSPlan, initial os.FileInfo) er
 		case e := <-errCh:
 			return fmt.Errorf("smart DNS listener: %w", e)
 		case <-hup:
-			if !s.current() {
-				return nil
-			}
+		case <-reload:
 		case <-tick.C:
-			if !s.current() {
+		}
+		current := live.Load()
+		if !current.current() {
+			inode, err := os.Stat(smartPlanPath())
+			if err != nil {
 				return nil
 			}
-			if e := smartWrite(smartStatusPath(), s.status()); e != nil {
-				return e
+			next, err := ReadSmartDNSPlan()
+			if err != nil {
+				return err
 			}
+			if next.Listen != plan.Listen || next.ProtectedListen != plan.ProtectedListen {
+				return nil
+			}
+			filter, _, err := loadDNSAdBlock()
+			if err != nil {
+				return err
+			}
+			fresh := newSmartDNSRuntime(next, filter)
+			stopMonitor()
+			for _, tr := range current.transports {
+				tr.CloseIdleConnections()
+			}
+			bind(fresh, inode)
+			if !fresh.current() {
+				continue
+			}
+			stopMonitor = startMonitor(fresh)
+			current = fresh
+		}
+		if err := smartWrite(smartStatusPath(), current.status()); err != nil {
+			return err
 		}
 	}
 }

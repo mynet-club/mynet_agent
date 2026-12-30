@@ -21,6 +21,7 @@ type GatewayRoute struct {
 }
 
 type GatewayRoutingPlan struct {
+	SmartPrefixes      []string
 	ConfDir, TunDevice string
 	Fwmark             int
 	Routes             []GatewayRoute
@@ -59,11 +60,22 @@ func gatewayCompile(p GatewayRoutingPlan) (string, map[string]string, error) {
 	emit := func(format string, args ...any) { fmt.Fprintf(&rules, format+"\n", args...) }
 	emit("%sadd table inet %s", gatewayReset(table), table)
 	emit("add chain inet mynet_gateway classify { type filter hook prerouting priority -149; policy accept; }")
+	emit("add chain inet mynet_gateway dns_identity { type filter hook input priority -149; policy accept; }")
 	emit("add chain inet mynet_gateway guard { type filter hook forward priority -149; policy accept; }")
 	emit("add chain inet mynet_gateway verify_src { type filter hook postrouting priority 101; policy accept; }")
 	rule := func(chain, expr string) { emit("add rule inet mynet_gateway %s %s", chain, expr) }
 	mark := fmt.Sprintf("0x%x", p.Fwmark)
 	tun := strconv.Quote(p.TunDevice)
+	if len(p.SmartPrefixes) > 0 {
+		for _, s := range p.SmartPrefixes {
+			a, e := netip.ParsePrefix(s)
+			if e != nil || !a.Addr().Is4() || a.Bits() == 0 {
+				return "", nil, domain.ErrPinUnsupported
+			}
+		}
+		emit("add set inet mynet_gateway region { type ipv4_addr; flags interval; auto-merge; }")
+		emit("add element inet mynet_gateway region { %s }", strings.Join(p.SmartPrefixes, ", "))
+	}
 	seen := map[string]bool{}
 	addPin := func(src, exit string) error {
 		id, e := strconv.ParseUint(exit, 10, 64)
@@ -80,27 +92,55 @@ func gatewayCompile(p GatewayRoutingPlan) (string, map[string]string, error) {
 	// forwarded traffic only, including packets whose mark was cleared later.
 	rule("classify", "ct direction reply return")
 	rule("classify", "fib daddr type { local, broadcast, multicast } return")
+	// Check both directions of the binding before any per-address return.
+	// A restricted MAC may have several verified addresses. A newly leased
+	// address must wait for reconciliation, even if it is otherwise unclaimed.
+	type binding struct{ lan, mac string }
+	allowed := map[binding][]string{}
+	var ordered []binding
+	macs := map[string]string{}
 	for _, r := range p.Routes {
-		src, e := gatewaySource(r.Source)
+		_, e := gatewaySource(r.Source)
 		if e != nil || seen[r.Source] || !gatewayDeviceName.MatchString(r.LAN) || r.LAN == "lo" || r.LAN == p.TunDevice {
 			return "", nil, domain.ErrSourceAmbiguous
 		}
 		seen[r.Source] = true
-		lan := "iifname " + strconv.Quote(r.LAN)
-		base := lan + " ip saddr " + r.Source
-		if r.MAC != "" {
-			hw, e := net.ParseMAC(r.MAC)
-			if e != nil || len(hw) != 6 || hw[0]&1 != 0 || hw.String() == "00:00:00:00:00:00" {
+		if r.MAC == "" {
+			if r.Deny || r.Exit != "" || r.Scope != "local" && r.Scope != "smart" {
 				return "", nil, domain.ErrSourceAmbiguous
 			}
-			mac := hw.String()
+			continue
+		}
+		hw, err := net.ParseMAC(r.MAC)
+		if err != nil || len(hw) != 6 || hw[0]&1 != 0 || hw.String() == "00:00:00:00:00:00" {
+			return "", nil, domain.ErrSourceAmbiguous
+		}
+		macs[r.Source] = hw.String()
+		if !r.Deny && r.Exit == "" && (r.Scope == "local" || r.Scope == "smart") {
+			continue
+		}
+		key := binding{r.LAN, hw.String()}
+		if allowed[key] == nil {
+			ordered = append(ordered, key)
+		}
+		allowed[key] = append(allowed[key], r.Source)
+	}
+	for _, k := range ordered {
+		rule("guard", "iifname "+strconv.Quote(k.lan)+" ether saddr "+k.mac+" ip saddr != { "+strings.Join(allowed[k], ", ")+" } counter drop")
+	}
+	for _, r := range p.Routes {
+		src := netip.MustParseAddr(r.Source) // validated above
+		lan := "iifname " + strconv.Quote(r.LAN)
+		base := lan + " ip saddr " + r.Source
+		if mac := macs[r.Source]; mac != "" {
+			// The protected resolver also accepts redirected public DNS.
+			// Do not let a different VLAN reuse this address's DNS view.
+			rule("dns_identity", "iifname != "+strconv.Quote(r.LAN)+" ip saddr "+r.Source+" meta l4proto { udp, tcp } th dport { 15353, 15354 } counter drop")
 			rule("guard", base+" ether saddr != "+mac+" counter drop")
 			if r.Deny || r.Exit != "" || r.Scope != "local" {
 				// Do not let an unhandled address family bypass a restricted plan.
 				rule("guard", lan+" ether saddr "+mac+" meta nfproto ipv6 counter drop")
 			}
-		} else if r.Deny || r.Exit != "" || r.Scope == "all_external" || r.Scope == "except_list" {
-			return "", nil, domain.ErrSourceAmbiguous
 		}
 		if r.Deny {
 			rule("guard", base+" counter drop")
@@ -129,6 +169,13 @@ func gatewayCompile(p GatewayRoutingPlan) (string, map[string]string, error) {
 			rule("classify", base+" "+local)
 			rule("guard", base+" oifname "+tun+" counter drop")
 		case "smart":
+			if len(p.SmartPrefixes) > 0 {
+				rule("classify", base+" ip daddr @region "+proxy)
+				if r.Exit != "" {
+					// The mark may be cleared after prerouting.
+					rule("guard", base+" ip daddr @region "+guard)
+				}
+			}
 			if r.Exit != "" {
 				rule("guard", base+" meta mark "+mark+" "+guard)
 			}
@@ -185,6 +232,8 @@ func gatewayCompile(p GatewayRoutingPlan) (string, map[string]string, error) {
 			if e := addPin(src, p.DNSPins[src]); e != nil {
 				return "", nil, e
 			}
+			// The alias belongs to local DNS sockets only.
+			rule("guard", "ip saddr "+src+" counter drop")
 			rule("dns_route", "ip saddr "+src+" meta mark set "+mark)
 			rule("dns_guard", "ip saddr "+src+" oifname != "+tun+" counter drop")
 		}

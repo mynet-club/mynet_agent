@@ -46,3 +46,33 @@ func TestMultiExitProjectionRoundTrip(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestLegacyGatewayCapOnReplay(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	t.Setenv("MYNET_CONFIG_HOME", "")
+	base, store, err := activePluginBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := domain.NewPluginProxy()
+	pp, err := domain.DecodePluginProxy(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp.MaxExits = 1
+	pp.Exits = []domain.ProxyExit{{NodeID: "2", Enabled: true, Weight: 15}, {NodeID: "3", Enabled: true, Weight: 20}}
+	cfg.Config, err = domain.EncodePluginProxyBody(pp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.SavePlugin(base, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err = SyncPluginProxyFromPolicy(&domain.ProxyPolicy{Enabled: true, Role: "client", Exits: pp.Exits}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := LoadPluginProxyConfig()
+	if err != nil || next.MaxExits != 1 || !reflect.DeepEqual(next.EffectiveExits(), pp.EffectiveExits()) {
+		t.Fatal(next, err)
+	}
+}

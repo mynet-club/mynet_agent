@@ -30,6 +30,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/domain"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 const (
@@ -58,8 +59,11 @@ func legacyProxyConfPath(home string) string {
 	return filepath.Join(home, "conf", "proxy", "proxy_role.conf")
 }
 
-// proxyLocalBaseDir 统一意图的落盘根（与 utils.LocalConfDir 同口径，但不依赖 env）。
+// Explicit offline installation roots remain independent of the active configuration.
 func proxyLocalBaseDir(home string) string {
+	if root := os.Getenv("MYNET_CONFIG_HOME"); root != "" && filepath.Clean(home) == filepath.Clean(utils.GetMyNetHome()) {
+		return filepath.Join(root, "local")
+	}
 	return filepath.Join(home, "conf", "local")
 }
 
@@ -74,6 +78,14 @@ func MigrateLegacyProxyConf(home string, dry bool) (MigrateResult, error) {
 		return MigrateResult{}, fmt.Errorf("读 %s: %w", src, err)
 	}
 
+	// Installation and the explicit CLI migration must use the same lease.
+	if !dry {
+		release, e := legacyGatewayWrite()
+		if e != nil {
+			return MigrateResult{}, e
+		}
+		defer release()
+	}
 	sum := sha256.Sum256(raw)
 	sha := hex.EncodeToString(sum[:])
 
@@ -95,7 +107,7 @@ func MigrateLegacyProxyConf(home string, dry bool) (MigrateResult, error) {
 		return MigrateResult{}, fmt.Errorf("旧 proxy conf 无法安全映射（拒绝猜测）: %w", perr)
 	}
 
-	st, err := config.LoadProxyIntent(base)
+	st, err := config.ReadProxyIntent(base)
 	if err != nil {
 		return MigrateResult{}, fmt.Errorf("读统一意图: %w", err)
 	}
@@ -171,18 +183,33 @@ func proxyPolicyFromLegacyConf(raw []byte) (*domain.ProxyPolicy, error) {
 		}
 		eq := strings.IndexByte(line, '=')
 		if eq < 0 {
-			return nil, fmt.Errorf("无法解析的行（非 KEY=VALUE）: %q", line)
+			return nil, fmt.Errorf("旧配置存在无法解析的行")
 		}
 		key := strings.ToUpper(strings.TrimSpace(line[:eq]))
 		if !legacyProxyConfKeys[key] {
 			return nil, fmt.Errorf("未知键 %q（旧 schema 未知，不猜）", key)
 		}
 		val := strings.TrimSpace(line[eq+1:])
-		val = strings.Trim(val, `"`)
+		if _, exists := kv[key]; exists {
+			return nil, fmt.Errorf("旧配置存在重复键 %s", key)
+		}
+		if strings.HasPrefix(val, `"`) || strings.HasSuffix(val, `"`) {
+			if len(val) < 2 || !strings.HasPrefix(val, `"`) || !strings.HasSuffix(val, `"`) {
+				return nil, fmt.Errorf("旧配置引号不完整")
+			}
+			val = val[1 : len(val)-1]
+		}
 		kv[key] = val
 	}
 
-	enabled := kv["PROXY_ENABLED"] == "1" || strings.EqualFold(kv["PROXY_ENABLED"], "true")
+	var enabled bool
+	switch strings.ToLower(kv["PROXY_ENABLED"]) {
+	case "1", "true":
+		enabled = true
+	case "0", "false":
+	default:
+		return nil, fmt.Errorf("旧配置缺少有效的 PROXY_ENABLED")
+	}
 
 	role := kv["PROXY_MODE"]
 	if role == "" {
@@ -269,7 +296,7 @@ func saveProxyMigrateMarker(base string, m *proxyMigrateMarker) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(base, proxyMigrateMarkerName), append(raw, '\n'), 0o600)
+	return utils.WriteProxyConfig(filepath.Join(base, proxyMigrateMarkerName), append(raw, '\n'))
 }
 
 func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }

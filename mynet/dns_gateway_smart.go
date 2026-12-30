@@ -20,6 +20,8 @@ import (
 // SmartDNSPlan is a local projection. Source addresses must have been
 // authenticated at the firewall before they can be used as lookup keys.
 type SmartDNSPlan struct {
+	Trial            string                    `json:"trial,omitempty"`
+	Until            int64                     `json:"until,omitempty"`
 	Generation       uint64                    `json:"generation"`
 	Listen           string                    `json:"listen"`
 	ProtectedListen  string                    `json:"protected_listen"`

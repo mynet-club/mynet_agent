@@ -5,6 +5,7 @@ package proxysync
 import (
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/domain"
@@ -58,13 +59,16 @@ func SyncPluginProxyFromPolicy(p *domain.ProxyPolicy) error {
 	}
 	pc, err := loadPluginAt(base, domain.PluginNameProxy)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
 		def := domain.NewPluginProxy()
 		pc = &def
 	}
 	pc.Enabled = p.Enabled
 	raw, err := domain.DecodePluginProxy(pc)
 	if err != nil {
-		raw = &domain.PluginProxyConfig{}
+		return err
 	}
 	// 出口列表：intent 有则以 intent 为准；省略时保留插件已有，显式 [] 清空（避免 enable 清掉 exits）
 	if p.Exits != nil {
@@ -75,8 +79,12 @@ func SyncPluginProxyFromPolicy(p *domain.ProxyPolicy) error {
 			}
 			exits = append(exits, e)
 		}
+		// Boot-time replay must not raise a legacy concurrency cap. The
+		// installer default is not a cap on a newly configured exit list.
+		if len(exits) == 0 || len(raw.Exits) == 0 || !slices.Equal(raw.Exits, exits) {
+			raw.MaxExits = len(exits)
+		}
 		raw.Exits = exits
-		raw.MaxExits = len(exits)
 	}
 	body, err := domain.EncodePluginProxyBody(raw)
 	if err != nil {

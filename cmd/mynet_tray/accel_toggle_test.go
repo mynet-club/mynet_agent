@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -435,5 +436,32 @@ func TestSyncAccelMenuFailClosedOnNon200AndError(t *testing.T) {
 				t.Fatalf("%s: 阻断态下关闭已运行加速应放行: put=%d apply=%d", tc.name, putHits, applyHits)
 			}
 		})
+	}
+}
+
+func TestTrayDeviceDirectoryBurst(t *testing.T) {
+	var hits, status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/acceleration/status":
+			session := "first"
+			if status.Add(1) > 25 {
+				session = "second"
+			}
+			_, _ = io.WriteString(w, `{"success":true,"data":{"cloud_logged_in":true,"cloud_session_revision":"`+session+`"}}`)
+		case "/api/v1/acceleration/devices":
+			hits.Add(1)
+			_, _ = io.WriteString(w, `{"success":true,"data":{"capability":{"effective_enabled":true}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a, _ := testApp(t, strings.TrimPrefix(srv.URL, "http://"), &fakeProber{})
+	for i := 0; i < 50; i++ {
+		a.syncAccelMenu()
+	}
+	if hits.Load() != 2 || status.Load() != 50 {
+		t.Fatalf("status %d devices %d", status.Load(), hits.Load())
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,5 +250,66 @@ func TestAccelerationInstallAndApplyEnforceLoginAndCapabilityGate(t *testing.T) 
 	s.mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/acceleration/apply", nil))
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("能力关闭 apply(enabled=true) 应 403，实际 %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestDeviceReadBurstAndSessionIsolation(t *testing.T) {
+	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	var hits atomic.Int32
+	s.Relay = func(context.Context, string, string, []byte) ([]byte, int, error) {
+		hits.Add(1)
+		return []byte(`{"success":true}`), 200, nil
+	}
+	cred := &mcpCredential{Token: "session1"}
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body, code, e := s.readAccelerationDevices(context.Background(), cred, "path", make(http.Header))
+			if code != 200 || string(body) != `{"success":true}` || e != nil {
+				t.Errorf("read: %d %v", code, e)
+			}
+		}()
+	}
+	wg.Wait()
+	if hits.Load() != 1 {
+		t.Fatalf("100 reads made %d requests", hits.Load())
+	}
+	s.readAccelerationDevices(context.Background(), cred, "other", make(http.Header))
+	s.readAccelerationDevices(context.Background(), cred, "path", make(http.Header))
+	if hits.Load() != 2 {
+		t.Fatalf("query isolation: %d", hits.Load())
+	}
+	cred.Token = t.Name()
+	s.readAccelerationDevices(context.Background(), cred, "path", make(http.Header))
+	if hits.Load() != 3 {
+		t.Fatal("stale session")
+	}
+	if _, _, _, err := s.fetchAuthoritativeAcceleration(context.Background(), cred, "123", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 4 {
+		t.Fatal("write gate reused display cache")
+	}
+}
+
+func TestDeviceReadRateLimitAcrossQueries(t *testing.T) {
+	s := NewServer(Config{ProxyConfDir: t.TempDir()})
+	hits := 0
+	s.Relay = func(context.Context, string, string, []byte) ([]byte, int, error) {
+		hits++
+		return nil, 429, nil
+	}
+	cred := &mcpCredential{Token: "session1"}
+	for _, path := range []string{"a", "b", "a"} {
+		h := make(http.Header)
+		_, code, e := s.readAccelerationDevices(context.Background(), cred, path, h)
+		if e != nil || code != 429 || h.Get("Retry-After") != "60" {
+			t.Fatalf("%v %d %v", h, code, e)
+		}
+	}
+	if hits != 1 {
+		t.Fatalf("429 retried: %d", hits)
 	}
 }

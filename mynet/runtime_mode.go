@@ -90,6 +90,11 @@ func setRuntimeMode(mode string) error {
 		}
 	}
 	if old == config.RuntimeGW {
+		release, err := legacyGatewayAction("retire")
+		if err != nil {
+			return err
+		}
+		defer release()
 		if err := retireSmartGateway(); err != nil {
 			return fmt.Errorf("清理智能网关失败: %w", err)
 		}
@@ -187,4 +192,19 @@ func runtimeGWCleanupCmds(snap *shared.SystemSnapshot, p *domain.ProxyPolicy) []
 		cmds = append(cmds, routeCmd{argv: args, optional: true})
 	}
 	return cmds
+}
+
+func legacyGatewayWrite() (func(), error) { return legacyGatewayAction("intent") }
+func legacyGatewayAction(action string) (func(), error) {
+	if runtime.GOOS != "linux" {
+		return func() {}, nil
+	}
+	mode, err := runtimeModeForOS("linux")
+	if err != nil {
+		return nil, err
+	}
+	if mode != "gw" {
+		return func() {}, nil
+	}
+	return utils.BeginLegacyGatewayAction(action)
 }

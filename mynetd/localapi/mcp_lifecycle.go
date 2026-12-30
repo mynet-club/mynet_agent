@@ -279,6 +279,23 @@ func (s *Server) mcpRequireCredential() (*mcpCredential, map[string]any) {
 }
 
 func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, backPath string, payload any) ([]byte, int, error) {
+	return s.mcpCloudCallWithHeaders(ctx, cred, method, backPath, payload, nil)
+}
+
+func forwardCloudRetryAfter(dst http.Header, resp *http.Response) {
+	if dst == nil || resp.StatusCode != http.StatusTooManyRequests {
+		return
+	}
+	delay := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if at, err := http.ParseTime(delay); err == nil {
+		delay = strconv.FormatInt(max(0, at.Unix()-time.Now().Unix()), 10)
+	}
+	if _, err := strconv.ParseUint(delay, 10, 32); err == nil {
+		dst.Set("Retry-After", delay)
+	}
+}
+
+func (s *Server) mcpCloudCallWithHeaders(ctx context.Context, cred *mcpCredential, method, backPath string, payload any, headers http.Header) ([]byte, int, error) {
 	var bodyBytes []byte
 	if payload != nil {
 		var err error
@@ -353,11 +370,13 @@ func (s *Server) mcpCloudCall(ctx context.Context, cred *mcpCredential, method, 
 				if retryResp, dErr := utils.GatewayDo(client, retryReq); dErr == nil {
 					defer retryResp.Body.Close()
 					retryRaw, readErr := io.ReadAll(io.LimitReader(retryResp.Body, 4<<20))
+					forwardCloudRetryAfter(headers, retryResp)
 					return retryRaw, retryResp.StatusCode, readErr
 				}
 			}
 		}
 	}
+	forwardCloudRetryAfter(headers, resp)
 	return raw, resp.StatusCode, err
 }
 

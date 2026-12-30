@@ -12,6 +12,7 @@ import (
 
 	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/domain"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 // Device-local preference, deliberately separate from cloud-synchronized proxy intent.
@@ -154,21 +155,7 @@ func SaveGatewayDNSConfig(cfg domain.GatewayDNSConfig) error {
 		return err
 	}
 	raw, _ := json.MarshalIndent(cfg, "", "  ")
-	f, err := os.CreateTemp(ProxyStateDir(), ".gateway-dns-config-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	_, err = f.Write(raw)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(tmp, gatewayDNSConfigPath())
+	return utils.WriteProxyConfig(gatewayDNSConfigPath(), raw)
 }
 
 type hookDNSSelection struct {

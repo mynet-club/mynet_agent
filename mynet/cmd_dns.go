@@ -274,6 +274,13 @@ func splitCSVEndpoints(raw string) []string {
 }
 
 func cmdGatewayDNSSet(args []string) int {
+	release, err := legacyGatewayAction("dns")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer release()
+
 	cfg, err := LoadGatewayDNSConfig()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

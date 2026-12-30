@@ -214,6 +214,19 @@ func runAgent(ctx context.Context) {
 	// B2：proxy 状态读写经注入，localapi 不 import shared/config / mynet
 	api.ProxyLoad = config.LoadProxyIntent
 	api.ProxySave = config.SaveProxyIntent
+	api.BeginLegacyGatewayWrite = func() (func(), error) {
+		if runtime.GOOS != "linux" {
+			return func() {}, nil
+		}
+		mode, err := config.LoadRuntimeMode("linux", isOpenWrtHost())
+		if err != nil {
+			return nil, err
+		}
+		if mode != "gw" {
+			return func() {}, nil
+		}
+		return utils.BeginLegacyGatewayWrite()
+	}
 	api.ProxySyncPlugin = proxysync.SyncPluginProxyFromPolicy
 	api.ProxyPluginExits = proxysync.PluginExits
 	egressCache := &egressIPCache{}

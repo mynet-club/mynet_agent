@@ -93,13 +93,13 @@ func TestSmartDNSReconcileVersionedLifecycle(t *testing.T) {
 		t.Fatalf("expected reload on same generation: %+v", procs[0])
 	}
 
-	// 3. New generation stops old process and starts gen 202.
+	// 3. Keep both sockets while the worker loads a new generation.
 	if err := os.WriteFile(path, []byte(`{"generation":202,"listen":"0.0.0.0:15353"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	m.Reconcile()
-	if len(procs) != 2 || procs[0].stopped != 1 || procs[1].version != 202 {
-		t.Fatalf("expected restart on new generation: %+v", procs)
+	if len(procs) != 1 || procs[0].stopped != 0 || procs[0].reloaded != 2 || m.version != 202 {
+		t.Fatalf("expected hot reload on new generation: %+v", procs)
 	}
 
 	// 4. Removing smart_dns.json stops gen 202 gracefully.
@@ -107,8 +107,8 @@ func TestSmartDNSReconcileVersionedLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Reconcile()
-	if procs[1].stopped != 1 {
-		t.Fatalf("expected stop on plan removal: %+v", procs[1])
+	if procs[0].stopped != 1 {
+		t.Fatalf("expected stop on plan removal: %+v", procs[0])
 	}
 
 	// 5. Parent TriggerReconcile forwards to smart child.

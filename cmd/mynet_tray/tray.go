@@ -162,6 +162,15 @@ type App struct {
 	accelActiveExitID        string
 	accelCapabilityBlocked   string
 	accelDevices             []trayAccelDevice
+	// Accessed only under accelMu. Runtime events change the selected exit,
+	// not the cloud device directory.
+	accelDirectory struct {
+		session string
+		until   time.Time
+		devices []trayAccelDevice
+		blocked string
+		ok      bool
+	}
 	// autoTitle 「登录时启动」菜单项的真实文案，由 syncAutoMenu 解析后写入。
 	// 存起来而不是渲染时现查：AutoStarter 会 shell out（launchctl / 注册表），
 	// 不能压在 mu 里。
@@ -1507,11 +1516,13 @@ func (a *App) syncAccelMenu() {
 	loggedIn := false
 	active := false
 	activeExitID := ""
+	session := ""
 	if err == nil && code == http.StatusOK {
 		var env struct {
 			Success bool `json:"success"`
 			Data    struct {
 				CloudLoggedIn    *bool  `json:"cloud_logged_in"`
+				Session          string `json:"cloud_session_revision"`
 				ActiveExitNodeID string `json:"active_exit_node_id"`
 				Config           struct {
 					Enabled bool `json:"enabled"`
@@ -1527,6 +1538,7 @@ func (a *App) syncAccelMenu() {
 		}
 		if json.Unmarshal(body, &env) == nil && env.Success {
 			loggedIn = env.Data.CloudLoggedIn != nil && *env.Data.CloudLoggedIn
+			session = env.Data.Session
 			activeExitID = strings.TrimSpace(env.Data.ActiveExitNodeID)
 			r := env.Data.Runtime
 			active = r.Active
@@ -1557,7 +1569,17 @@ func (a *App) syncAccelMenu() {
 	var devices []trayAccelDevice
 	blockedReason := ""
 	if loggedIn {
-		list, blocked, ok := a.fetchAuthoritativeAccelDevices()
+		c := &a.accelDirectory
+		if c.session != session || !time.Now().Before(c.until) {
+			c.session = session
+			c.devices, c.blocked, c.ok = a.fetchAuthoritativeAccelDevices()
+			ttl := 5 * time.Second
+			if c.ok && session != "" {
+				ttl = 30 * time.Second
+			}
+			c.until = time.Now().Add(ttl)
+		}
+		list, blocked, ok := c.devices, c.blocked, c.ok
 		if ok {
 			devices = list
 			blockedReason = blocked
@@ -1569,6 +1591,7 @@ func (a *App) syncAccelMenu() {
 			}
 		}
 	} else {
+		a.accelDirectory.until = time.Time{}
 		blockedReason = "请先登录云端账号后再开启 AI 加速"
 	}
 

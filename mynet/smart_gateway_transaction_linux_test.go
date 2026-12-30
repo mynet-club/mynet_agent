@@ -13,9 +13,16 @@ import (
 
 type sgTestExecutor struct {
 	plan                          string
+	evidence                      bool
 	live, failVerify, failRestore bool
 }
 
+func (x *sgTestExecutor) verification() sgVerification {
+	if x.evidence {
+		return sgVerification{"verified", "ok"}
+	}
+	return sgVerification{"waiting", "wait"}
+}
 func (x *sgTestExecutor) apply(g domain.GatewayIntent, force bool) error {
 	if !g.Enabled && x.failRestore {
 		return errors.New("restore failed")
@@ -65,6 +72,10 @@ func TestSmartGatewayTransaction(t *testing.T) {
 			}
 			reload()
 			r.ID = c.state.Trial.ID
+			if _, err := c.execute(ex, "confirm", r); err == nil || c.state.Trial == nil {
+				t.Fatal("confirmed without evidence")
+			}
+			ex.evidence = true
 			op := "confirm"
 			switch mode {
 			case "timeout":
@@ -104,5 +115,67 @@ func TestSmartGatewayTransaction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSmartGatewayMigration(t *testing.T) {
+	st := &domain.ProxyIntentState{}
+	g, b := sgImport(st, nil, HostDNSEnv{})
+	if b.Migration != "fresh" || g.Enabled {
+		t.Fatal(b)
+	}
+	st.Local = &domain.StampedProxyPolicy{Policy: domain.ProxyPolicy{Enabled: true, Role: "client"}}
+	g, b = sgImport(st, &domain.GatewayDNSConfig{Mode: "passthrough"}, HostDNSEnv{})
+	if !g.Enabled || g.DefaultPolicy != "smart" || g.DNS.Mode != "preserve" || b.Migration != "compatible" {
+		t.Fatal(g, b)
+	}
+	st.Local.Policy.FullTunnel = true
+	_, b = sgImport(st, nil, HostDNSEnv{})
+	if b.Migration != "legacy" {
+		t.Fatal(b)
+	}
+	st.Local.Policy.FullTunnel = false
+	st.SourceACL = &domain.SourceACL{Enabled: true}
+	_, b = sgImport(st, nil, HostDNSEnv{})
+	if b.Migration != "legacy" {
+		t.Fatal(b)
+	}
+}
+
+func TestSmartGatewayImpactAndRead(t *testing.T) {
+	c := sgContext{now: 100, state: sgJournal{Version: 1, Active: domain.DefaultGatewayIntent()}, devices: []domain.GatewayDevice{{DeviceID: "a"}, {DeviceID: "b"}}}
+	g := domain.DefaultGatewayIntent()
+	g.Enabled = true
+	g.Assignments = []domain.GatewayAssignment{{DeviceID: "a", PolicyRef: "smart"}}
+	ids, scope, w := c.impact(g)
+	if len(ids) != 1 || ids[0] != "a" || scope != "device" || len(w) == 0 {
+		t.Fatal(ids, scope, w)
+	}
+	g.DNS.Mode = "managed"
+	_, scope, _ = c.impact(g)
+	if scope != "network" {
+		t.Fatal(scope)
+	}
+	c.state.Trial = &sgTrial{Phase: "pending", Deadline: 90, Candidate: g}
+	ex := &sgTestExecutor{live: true}
+	if _, e := c.execute(ex, "explain", sgRequest{Device: "a", Target: "example.org"}); e != nil || !ex.live || c.state.Trial == nil {
+		t.Fatal(e)
+	}
+}
+
+func TestGatewayOwnershipIndependentOfDNS(t *testing.T) {
+	for _, m := range []string{"fresh", "compatible", "legacy", "blocked"} {
+		c := sgContext{base: sgBaseline{Migration: m}}
+		for _, ready := range []bool{false, true} {
+			status := c.gatewayStatus(ready)
+			if status["unified"] != (m == "fresh" || m == "compatible") || status["compatibility_editor"] != (m == "legacy" || m == "compatible") {
+				t.Fatal(status)
+			}
+			c.state.Trial = &sgTrial{Phase: "pending"}
+			if c.gatewayStatus(ready)["compatibility_editor"] != false {
+				t.Fatal("legacy editor during trial")
+			}
+			c.state.Trial = nil
+		}
 	}
 }

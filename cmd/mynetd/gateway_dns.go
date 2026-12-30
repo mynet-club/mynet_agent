@@ -268,14 +268,23 @@ func (m *gatewayDNSManager) Reconcile() {
 		return
 	}
 
-	if curProc != nil && curListen == desired.listenAddr && curVersion == desired.version {
+	if curProc != nil && curListen == desired.listenAddr && (curVersion == desired.version || curVersion != 0 && desired.version != 0) {
 		if err := curProc.Reload(); err != nil {
 			logger.Warn("网关 DNS 转发器热重载信号失败", "listen", curListen, "err", err)
+			if curVersion == desired.version {
+				return
+			}
+		} else {
+			m.mu.Lock()
+			if m.proc == curProc {
+				m.version = desired.version
+			}
+			m.mu.Unlock()
+			return
 		}
-		return
 	}
 
-	// 监听地址或代次发生变化：先摘除当前句柄再停旧实例，避免 watchProcess 误判为意外退出
+	// 监听地址变化、切换服务类型或热加载失败：先摘除当前句柄再停旧实例，避免 watchProcess 误判为意外退出
 	if curProc != nil {
 		logger.Info("网关 DNS 转发器配置变更，准备重启", "old_listen", curListen, "new_listen", desired.listenAddr, "old_version", curVersion, "new_version", desired.version)
 		m.mu.Lock()

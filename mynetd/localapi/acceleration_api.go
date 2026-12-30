@@ -3,6 +3,7 @@ package localapi
 import (
 	"context"
 	"encoding/json"
+	"hash/maphash"
 	"net/http"
 	"net/url"
 	"os"
@@ -242,6 +243,14 @@ func (s *Server) handleAcceleration(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "GET|PUT only"})
 		return
 	}
+	if s.BeginLegacyGatewayWrite != nil {
+		release, err := s.BeginLegacyGatewayWrite()
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		defer release()
+	}
 	var cfg domain.DesktopAccelerationConfig
 	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "bad json"})
@@ -305,6 +314,14 @@ func (s *Server) handleAccelerationApply(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
 		return
 	}
+	if s.BeginLegacyGatewayWrite != nil {
+		release, err := s.BeginLegacyGatewayWrite()
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		defer release()
+	}
 	st, dir, err := s.loadProxyState()
 	if err != nil || st.Desktop == nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "reason_code": "NOT_CONFIGURED", "message": "桌面加速尚未配置"})
@@ -333,6 +350,13 @@ func (s *Server) handleAccelerationApply(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": st.Desktop})
 }
 
+// Process-local change marker for tray cache invalidation.
+var accelerationSessionSeed = maphash.MakeSeed()
+
+func accelerationSession(cred *mcpCredential) string {
+	return strconv.FormatUint(maphash.String(accelerationSessionSeed, cred.UserID+"\x00"+cred.TenantID+"\x00"+cred.Token), 16)
+}
+
 func (s *Server) handleAccelerationStatus(w http.ResponseWriter, r *http.Request) {
 	st, _, err := s.loadProxyState()
 	if err != nil {
@@ -344,6 +368,9 @@ func (s *Server) handleAccelerationStatus(w http.ResponseWriter, r *http.Request
 		"config":              st.Desktop,
 		"cloud_logged_in":     cred != nil,
 		"active_exit_node_id": activeAccelerationExitNodeID(st, nil),
+	}
+	if cred != nil {
+		data["cloud_session_revision"] = accelerationSession(cred)
 	}
 	if s.Ops != nil {
 		out, opErr := s.readOps([]string{"proxy", "dns-hook", "status"})
@@ -658,7 +685,7 @@ func (s *Server) handleAccelerationDevices(w http.ResponseWriter, r *http.Reques
 		backPath += "?" + enc
 	}
 
-	raw, code, err := s.mcpCloudCall(r.Context(), cred, http.MethodGet, backPath, nil)
+	raw, code, err := s.readAccelerationDevices(r.Context(), cred, backPath, w.Header())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"success": false,

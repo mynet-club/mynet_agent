@@ -3,13 +3,24 @@ package mynet
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
+	"net"
 	"sort"
 	"sync"
 	"time"
 )
 
+var (
+	errSmartAnswer   = errors.New("invalid or unsafe DNS answer")
+	errSmartPositive = errors.New("probe missing address")
+	errSmartNegative = errors.New("probe negative mismatch")
+)
+
 type SmartDNSHealth struct {
+	Reason      string `json:"reason,omitempty"`
+	ProbeReason string `json:"probe_reason,omitempty"`
+
 	Pool      string `json:"pool"`
 	Endpoint  string `json:"endpoint"`
 	Bind      string `json:"bind,omitempty"`
@@ -26,9 +37,12 @@ type SmartDNSHealth struct {
 type smartEndpoint struct {
 	sync.Mutex
 	SmartDNSHealth
-	addr     string
-	cooldown time.Time
-	recovery int
+	addr          string
+	cooldown      time.Time
+	recovery      int
+	checking      bool
+	cleanProbes   int
+	probeCooldown time.Time
 }
 
 func (e *smartEndpoint) snapshot() SmartDNSHealth {
@@ -42,11 +56,52 @@ func (e *smartEndpoint) observe(now time.Time, elapsed time.Duration, err error,
 	e.LastCheck = now.Unix()
 	e.Probe = probe
 	e.Samples++
+	// A wildcard, filtered control name or domain-specific SERVFAIL is
+	// evidence about that answer, not a transport outage for every client.
+	if errors.Is(err, errSmartAnswer) || errors.Is(err, errSmartPositive) || errors.Is(err, errSmartNegative) {
+		reason := "INVALID_ANSWER"
+		if errors.Is(err, errSmartPositive) {
+			reason = "POSITIVE_MISMATCH"
+		}
+		if errors.Is(err, errSmartNegative) {
+			reason = "NEGATIVE_MISMATCH"
+		}
+		if probe {
+			e.ProbeReason = reason
+			e.cleanProbes = 0
+			e.probeCooldown = now.Add(30 * time.Second)
+		}
+		e.recovery = 0
+		if e.State != "unavailable" {
+			e.State = "degraded"
+			e.Reason = reason
+			e.Failures = 0
+		}
+		return
+	}
+	if probe && e.ProbeReason != "" {
+		if err != nil {
+			e.cleanProbes = 0
+		} else {
+			e.cleanProbes++
+			if e.cleanProbes >= 2 && !now.Before(e.probeCooldown) {
+				e.ProbeReason = ""
+			}
+		}
+	}
 	if err != nil {
 		e.Failures++
 		e.recovery = 0
 		var cert *tls.CertificateVerificationError
-		if e.Failures >= 3 || errors.As(err, &cert) {
+		e.Reason = "EXCHANGE_FAILED"
+		var ne net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
+			e.Reason = "TIMEOUT"
+		}
+		if errors.As(err, &cert) {
+			e.Reason = "CERTIFICATE_MISMATCH"
+		}
+		if e.Failures >= 3 || cert != nil {
 			e.State = "unavailable"
 			e.cooldown = now.Add(30 * time.Second)
 		} else if e.State != "unavailable" {
@@ -69,6 +124,25 @@ func (e *smartEndpoint) observe(now time.Time, elapsed time.Duration, err error,
 		}
 	}
 	e.State = "healthy"
+	e.Reason = e.ProbeReason
+	if e.Reason != "" {
+		e.State = "degraded"
+	}
+}
+
+// Private resolvers cannot be probed with external control names. Allow
+// one real request after cooldown, without duplicating the query.
+func (e *smartEndpoint) acquire(now time.Time) (allowed, checking bool) {
+	e.Lock()
+	defer e.Unlock()
+	if e.State != "unavailable" {
+		return true, false
+	}
+	if e.checking || now.Before(e.cooldown) {
+		return false, false
+	}
+	e.checking = true
+	return true, true
 }
 
 func (s *smartDNSRuntime) candidates(bind, pool string) []*smartEndpoint {
@@ -79,12 +153,20 @@ func (s *smartDNSRuntime) candidates(bind, pool string) []*smartEndpoint {
 		if item == nil {
 			continue
 		}
-		health := item.snapshot()
-		if health.State == "unavailable" {
+		item.Lock()
+		health := item.SmartDNSHealth
+		cooling := item.checking || time.Now().Before(item.cooldown)
+		item.Unlock()
+		if health.State == "unavailable" && cooling {
 			continue
 		}
 		all = append(all, item)
 		costs[item] = int64(health.Failures)*5000 + health.LatencyMS
+		if health.State == "unavailable" {
+			costs[item] += 60000
+		} else if health.State == "degraded" {
+			costs[item] += 5000
+		}
 		if health.Samples == 0 {
 			costs[item] = 3000
 		}
@@ -100,14 +182,26 @@ func (s *smartDNSRuntime) queryPool(ctx context.Context, bind, pool string, quer
 		if ctx.Err() != nil {
 			break
 		}
+		allowed, checking := up.acquire(time.Now())
+		if !allowed {
+			continue
+		}
 		step, stop := context.WithTimeout(ctx, 1800*time.Millisecond)
 		start := time.Now()
 		answer, e := s.exchange(step, up.addr, bind, query, pool == "private")
 		stop()
+		if ctx.Err() == nil {
+			up.observe(time.Now(), time.Since(start), e, false)
+		}
+		if checking {
+			up.Lock()
+			up.checking = false
+			up.Unlock()
+		}
 		if ctx.Err() != nil {
 			break
 		}
-		up.observe(time.Now(), time.Since(start), e, false)
+
 		if e == nil {
 			return answer
 		}
@@ -115,9 +209,19 @@ func (s *smartDNSRuntime) queryPool(ctx context.Context, bind, pool string, quer
 	return nil
 }
 
+func smartPositiveControl(a []byte) bool {
+	return len(a) >= 12 && a[3]&15 == 0 && len(extractDNSAnswerAIDs(a)) > 0 && !smartFilterAddress(a)
+}
+func smartNegativeControl(a []byte) bool {
+	return len(a) >= 12 && a[3]&15 == 3 && binary.BigEndian.Uint16(a[6:]) == 0
+}
+
 // Passive observations do not include cache hits. Probe only controlled
 // material. The private pool never receives an external name from this loop.
 func (s *smartDNSRuntime) monitor(ctx context.Context) {
+	if smartMatches("example.com", s.plan.PrivateDomains) || smartMatches("mynet-health.invalid", s.plan.PrivateDomains) {
+		return
+	}
 	var items []*smartEndpoint
 	for _, v := range s.endpoints {
 		if v.Pool != "private" {
@@ -158,13 +262,15 @@ func (s *smartDNSRuntime) monitor(ctx context.Context) {
 				defer cancel()
 				start := time.Now()
 				pos, e := s.exchange(step, item.addr, item.Bind, buildDNSQueryMsg("example.com"), false)
-				if e == nil && len(extractDNSAnswerAIDs(pos)) == 0 {
-					e = errors.New("probe missing address")
+				if e == nil && !smartPositiveControl(pos) {
+					e = errSmartPositive
 				}
 				if e == nil {
 					neg, err := s.exchange(step, item.addr, item.Bind, buildDNSQueryMsg("mynet-health.invalid"), false)
-					if err != nil || neg[3]&15 != 3 {
-						e = errors.New("probe negative mismatch")
+					if err != nil {
+						e = err
+					} else if !smartNegativeControl(neg) {
+						e = errSmartNegative
 					}
 				}
 				if ctx.Err() == nil {

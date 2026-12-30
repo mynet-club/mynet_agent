@@ -65,6 +65,14 @@ func SyncPluginProxyFromPolicy(p *domain.ProxyPolicy) error {
 
 // SetProxyEnabled 合并写入：intent + 插件投影。
 func SetProxyEnabled(on bool) error {
+	release, err := legacyGatewayWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return setProxyEnabledLocked(on)
+}
+func setProxyEnabledLocked(on bool) error {
 	st, err := LoadProxyState()
 	if err != nil {
 		return err
@@ -121,6 +129,15 @@ func SetProxyEnabled(on bool) error {
 
 // SetProxyExits 合并写入出口列表。
 func SetProxyExits(exits []domain.ProxyExit) error {
+	release, err := legacyGatewayWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return setProxyExitsLocked(exits)
+}
+
+func setProxyExitsLocked(exits []domain.ProxyExit) error {
 	st, err := LoadProxyState()
 	if err != nil {
 		return err
@@ -148,6 +165,15 @@ func SetProxyCustomDomains(customProxied, customDirect []string) error {
 // SetProxyCustomAllowlist D5 扩展：域名 + 原始 IP 白名单（本机，不回写云端）。
 // customIPs 直接进 PC pin 钉扎集（不经 DNS）。
 func SetProxyCustomAllowlist(customProxied, customDirect, customIPs []string) error {
+	release, err := legacyGatewayWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return setProxyCustomAllowlistLocked(customProxied, customDirect, customIPs)
+}
+
+func setProxyCustomAllowlistLocked(customProxied, customDirect, customIPs []string) error {
 	st, err := LoadProxyState()
 	if err != nil {
 		return err
