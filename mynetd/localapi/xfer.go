@@ -34,14 +34,15 @@ type xferIdentity struct {
 	Cert string `json:"cert_sha256"`
 }
 type xferService struct {
-	mu       sync.Mutex
-	native   xferNative
-	scope    xferScope
-	identity xferIdentity
-	root     string
-	stop     chan struct{}
-	closed   bool
-	failures map[string]string
+	companion *desktopTransferClient
+	mu        sync.Mutex
+	native    xferNative
+	scope     xferScope
+	identity  xferIdentity
+	root      string
+	stop      chan struct{}
+	closed    bool
+	failures  map[string]string
 }
 
 var xferID = regexp.MustCompile("^xfer_[0-9a-f]{16}$")
@@ -68,6 +69,13 @@ func (x *xferService) close() {
 	x.closed = true
 	x.reset()
 }
+func (s *Server) transferScope() (xferScope, *mcpCredential) {
+	if client := s.xfer.companion; client != nil {
+		return client.scope()
+	}
+	return currentXferScope()
+}
+
 func currentXferScope() (xferScope, *mcpCredential) {
 	c := readMCPCredential().Cred
 	raw, err := os.ReadFile(filepath.Join(mcpHomeDir(), "conf", "mode.json"))
@@ -115,8 +123,26 @@ func (s *Server) xferStart(ctx context.Context, scope xferScope, c *mcpCredentia
 	x := &s.xfer
 	st, err := s.opsJSON([]string{"node-status", "--json"})
 	vip := strings.Split(fmt.Sprint(st["overlay_ip"]), "/")[0]
+	if err != nil || st["config_mismatch"] == true || fmt.Sprint(st["node_id"]) != scope.Node {
+		return errXferScope
+	}
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		// Desktop process detection cannot see VpnService or PacketTunnel.
+		// Resolve this exact account's node, then require a real local UDP bind.
+		vip, err = s.photoNodeIP(ctx, c, scope.Node)
+		if err != nil {
+			return err
+		}
+		probe, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(vip)})
+		if e != nil {
+			return errXferScope
+		}
+		probe.Close()
+	} else if st["state"] != "RUNNING" && st["state"] != "DEGRADED" {
+		return errXferScope
+	}
 	ip := net.ParseIP(vip)
-	if err != nil || st["config_mismatch"] == true || fmt.Sprint(st["node_id"]) != scope.Node || ip.To4() == nil || !ip.IsPrivate() || (st["state"] != "RUNNING" && st["state"] != "DEGRADED") {
+	if ip.To4() == nil || !ip.IsPrivate() {
 		return errXferScope
 	}
 	if x.identity.VIP == vip && x.scope == scope {
@@ -132,11 +158,15 @@ func (s *Server) xferStart(ctx context.Context, scope xferScope, c *mcpCredentia
 	if raw, e := hex.DecodeString(key.Key); e != nil || len(raw) != 32 {
 		return errXferTicket
 	}
-	if now, _ := currentXferScope(); now != scope {
+	if now, _ := s.transferScope(); now != scope {
 		return errXferScope
 	}
 	data, _ := json.Marshal(scope)
-	root := filepath.Join(mcpHomeDir(), "var", "xfer", fmt.Sprintf("%x", sha256.Sum256(data)))
+	home := mcpHomeDir()
+	if x.companion != nil {
+		home = x.companion.home
+	}
+	root := filepath.Join(home, "var", "xfer", fmt.Sprintf("%x", sha256.Sum256(data)))
 	for _, dir := range []string{"engine", "out", "in", "queue"} {
 		if !privateXferDir(filepath.Join(root, dir)) {
 			return errors.New("无法创建快传私有目录")
@@ -170,7 +200,7 @@ func (s *Server) watchScope(stop chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			now, _ := currentXferScope()
+			now, _ := s.transferScope()
 			x.mu.Lock()
 			if x.stop == stop && time.Since(lastCleanup) > time.Hour {
 				x.pruneStaging(time.Now())
@@ -202,6 +232,10 @@ func (s *Server) handleXfer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	op := strings.TrimPrefix(r.URL.Path, "/api/v1/xfer/")
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if op == "open" && r.Method == "GET" && net.ParseIP(host).IsLoopback() && r.Header.Get("Origin") == "" && r.Header.Get("Sec-Fetch-Site") != "cross-site" {
+		http.Redirect(w, r, "/api/v1/xfer/panel", http.StatusSeeOther)
+		return
+	}
 	cookie, e := r.Cookie(AuthCookieName)
 	origin := r.Header.Get("Origin")
 	if !net.ParseIP(host).IsLoopback() || e != nil || cookie.Value == "" || cookie.Value != s.Token() ||
@@ -209,8 +243,14 @@ func (s *Server) handleXfer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", 403)
 		return
 	}
+	if op == "panel" && r.Method == "GET" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		w.Write(xferPanel)
+		return
+	}
 	if op == "capabilities" && r.Method == "GET" {
-		writeJSON(w, 200, xferMap{"data": xferMap{"protocol": 1}})
+		writeJSON(w, 200, xferMap{"data": xferMap{"protocol": 1, "photo_backup": 1}})
 		return
 	}
 	download := op == "download" && r.Method == "GET"
@@ -220,7 +260,7 @@ func (s *Server) handleXfer(w http.ResponseWriter, r *http.Request) {
 	}
 	x := &s.xfer
 	x.mu.Lock()
-	scope, c := currentXferScope()
+	scope, c := s.transferScope()
 	if x.scope != scope {
 		x.reset()
 	}
@@ -271,6 +311,8 @@ func (s *Server) handleXfer(w http.ResponseWriter, r *http.Request) {
 }
 
 type xferRequest struct {
+	Node  string   `json:"node,omitempty"`
+	Cert  string   `json:"cert,omitempty"`
 	ID    string   `json:"id"`
 	Files []string `json:"files"`
 	Rate  uint64   `json:"rate"`
@@ -368,6 +410,10 @@ func (s *Server) xferCommand(ctx context.Context, c *mcpCredential, op string, r
 	x := &s.xfer
 	args := xferMap{"op": op, "id": req.ID}
 	switch op {
+	case "inbox", "friend-send", "friend-approve":
+		return s.friendControl(ctx, c, op, req)
+	case "photo-pair", "photo-revoke", "photo-send", "photo-status":
+		return s.photoCommand(ctx, c, op, req)
 	case "tasks":
 		return x.tasks()
 	case "manifest", "queue":
@@ -383,7 +429,7 @@ func (s *Server) xferCommand(ctx context.Context, c *mcpCredential, op string, r
 			if err := s.xferCloud(ctx, c, "requests/"+req.ID, &rec); err != nil {
 				return nil, err
 			}
-			if now, _ := currentXferScope(); now != x.scope {
+			if now, _ := s.transferScope(); now != x.scope {
 				return nil, errXferScope
 			}
 			if rec.Sender != x.scope.User || rec.SenderNode != x.scope.Node || (rec.Status != "pending" && rec.Status != "approved" && rec.Status != "ready") {
@@ -406,7 +452,7 @@ func (s *Server) xferCommand(ctx context.Context, c *mcpCredential, op string, r
 		if err := s.xferCloud(ctx, c, "requests/"+req.ID, &rec); err != nil {
 			return nil, err
 		}
-		if now, _ := currentXferScope(); now != x.scope {
+		if now, _ := s.transferScope(); now != x.scope {
 			return nil, errXferScope
 		}
 		if err := x.authorize(args, req.ID, rec); err != nil {

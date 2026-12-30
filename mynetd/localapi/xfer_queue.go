@@ -100,7 +100,7 @@ func (s *Server) advanceXfer(stop chan struct{}) {
 		if state := active[req.ID]; state != "" && state != "pending" {
 			continue
 		}
-		scope, c := currentXferScope()
+		scope, c := s.transferScope()
 		if c == nil {
 			return
 		}
@@ -116,7 +116,7 @@ func (s *Server) advanceXfer(stop chan struct{}) {
 			continue
 		}
 		x.mu.Lock()
-		now, _ := currentXferScope()
+		now, _ := s.transferScope()
 		if x.stop != stop || x.scope != scope || scope != now {
 			x.mu.Unlock()
 			return

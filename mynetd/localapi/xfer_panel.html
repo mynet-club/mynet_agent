@@ -1,0 +1,91 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MyNet · 文件快传与相册备份</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.55 system-ui;color:#16283e;background:#eef3f8;margin:auto;max-width:620px;padding:18px;overflow-wrap:anywhere}
+section{background:white;border-radius:18px;margin:14px 0;padding:18px}h1{font-size:24px}h2{font-size:18px;margin:0 0 10px}small,p{color:#495e72}
+button,input,textarea{font:inherit;border:1px solid #ccc;border-radius:9px;padding:10px;margin:6px 0;width:100%}
+button{background:#145ccc;color:white;border:0;cursor:pointer}button.alt{color:#145ccc;background:#eaf1ff}button:disabled{opacity:.6}
+output{display:block;position:sticky;top:0;background:#15324e;color:white;border-radius:10px;padding:12px}
+</style>
+<h1>文件快传与相册备份</h1><output id="notice" role="status">正在连接本机…</output>
+<section><h2>本机配对信息</h2><small>仅在自己的设备间交换。配对前请当面核对节点和完整证书指纹。</small>
+<textarea id="mine" readonly rows="3"></textarea><button id="refresh" class="alt">刷新本机和收件箱</button></section>
+<section><h2>相册备份</h2><p>两端登录同一账号并连接组网。在接收端粘贴手机信息并允许接收，再在手机粘贴接收端信息。仅备份手动选择的照片和视频，请保持页面打开。</p>
+<label>对端配对信息<input id="peer" autocomplete="off" placeholder="节点编号 / 证书指纹"></label>
+<button id="pair">允许这台设备备份到本机</button><button id="revoke" class="alt">撤销这台设备的授权</button>
+<input type="file" multiple accept="image/*,video/*" id="photos"><button id="backup">备份所选项目</button></section>
+<section><h2>好友快传</h2><label>好友接收节点编号<input id="friend"></label><input type="file" multiple id="files"><button id="send">发送快传申请</button>
+<div id="inbox"></div></section><section><h2>传输记录</h2><div id="tasks"></div></section>
+<script>
+const el=id=>document.getElementById(id), note=text=>el('notice').textContent=text
+async function call(op,data={}){
+ const r=await fetch('/api/v1/xfer/'+op,{method:'POST',headers:{'X-MyNet-Xfer':'1','Content-Type':'application/json'},body:data instanceof Blob?data:JSON.stringify(data)})
+ const j=await r.json().catch(()=>({}))
+ if(!r.ok||!j.success)throw Error(j.message||'操作失败，请检查本机登录和组网状态')
+ return j.data
+}
+function action(button,fn){button.onclick=async()=>{
+ const buttons=[...document.querySelectorAll('button')]
+ buttons.forEach(b=>b.disabled=true)
+ try{await fn()}catch(e){note(e.message)}finally{buttons.forEach(b=>b.disabled=false)}
+}}
+function peer(){
+ const [node,cert]=el('peer').value.trim().split('/')
+ if(!node||!cert)throw Error('请粘贴对端完整配对信息')
+ return {node,cert}
+}
+async function stage(field){
+ const ids=[],files=Array.from(el(field).files)
+ if(!files.length)throw Error('请先选择文件')
+ for(const f of files){
+ let offset=0,id=''
+ do{
+ note('正在暂存 '+(ids.length+1)+' / '+files.length)
+ const chunk=f.slice(offset,offset+4194304)
+ const res=await call('upload?'+new URLSearchParams({name:f.name,id,offset}),chunk)
+ if(!res.id||res.offset!==offset+chunk.size)throw Error('文件暂存不完整')
+ id=res.id;offset=res.offset
+ }while(offset<f.size)
+ ids.push(id)
+ }
+ return ids
+}
+async function refresh(){
+ const me=await call('identity')
+ el('mine').value=me.node_id+'/'+me.cert_sha256
+ const tasks=await call('tasks')
+ el('tasks').replaceChildren()
+ for(const t of tasks||[]){
+ const row=document.createElement('p')
+ row.textContent=(t.direction==='send'?'发送':'接收')+' · '+t.state+' · '+t.committed_files+'/'+t.total_files
+ for(const name of t.downloads||[]){
+ const a=document.createElement('a')
+ a.href='/api/v1/xfer/download?'+new URLSearchParams({name,id:t.session_id})
+ a.textContent=' 下载 '+name;a.download=name;row.append(a)
+ }
+ el('tasks').append(row)
+ }
+ el('inbox').replaceChildren()
+ for(const r of await call('inbox')||[]){
+ const b=document.createElement('button')
+ b.textContent='接收 '+r.sender+' 的文件 '+(r.names||[]).join('、')+' ('+r.bytes+' B)'
+ action(b,async()=>{await call('friend-approve',{id:r.id});note('已同意接收');b.remove()})
+ el('inbox').append(b)
+ }
+ note('本机快传已启动')
+}
+action(el('refresh'),refresh)
+action(el('pair'),async()=>{const p=peer();if(confirm('确认已核对设备 '+p.node+' 的证书指纹并允许持续接收？'))note('接收目录 '+await call('photo-pair',p))})
+action(el('revoke'),async()=>{await call('photo-revoke',{node:peer().node});note('已撤销授权')})
+action(el('send'),async()=>{const node=el('friend').value.trim();if(!node)throw Error('请填写好友节点编号');await call('friend-send',{node,files:await stage('files')});note('已申请，等待好友接收')})
+action(el('backup'),async()=>{
+ const id=await call('photo-send',{...peer(),files:await stage('photos')})
+ for(;;){
+ const s=await call('photo-status',{id})
+ note('已备份 '+s.committed_assets+'，已跳过 '+s.skipped_already_committed+' · '+s.state)
+ if(['completed','failed','cancelled','paused'].includes(s.state)||!s.enqueued_assets)return
+ await new Promise(resolve=>setTimeout(resolve,1200))
+ }
+})
+el('refresh').click()
+</script></html>

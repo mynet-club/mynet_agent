@@ -5,7 +5,8 @@ package localapi
 /*
 #cgo LDFLAGS: -lxfer_ffi
 #cgo darwin LDFLAGS: -framework Security -framework CoreFoundation -liconv
-#cgo linux LDFLAGS: -ldl -lm -lpthread
+#cgo linux,!android LDFLAGS: -ldl -lm -lpthread
+#cgo android LDFLAGS: -ldl -lm -llog
 #cgo windows LDFLAGS: -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -lkernel32 -lcrypt32 -lsecur32 -liphlpapi
 #include <stdlib.h>
 void *mynet_xfer_new(void);
