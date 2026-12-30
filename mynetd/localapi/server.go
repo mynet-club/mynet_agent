@@ -43,10 +43,13 @@ type Config struct {
 }
 
 type Server struct {
-	bindingRevision       atomic.Uint64
-	notifications         notificationCache
-	xfer                  xferService
-	runtimeReads          runtimeReads
+	bindingRevision atomic.Uint64
+	notifications   notificationCache
+	xfer            xferService
+	runtimeReads    runtimeReads
+	// Optional in-process readers. Companion servers keep their own Ops transport.
+	NodeStatusJSON        func(activity bool) ([]byte, error)
+	DNSHookStatusText     func() ([]byte, error)
 	events                runtimeEvents
 	desktopLogins         sync.Map // 一次性 state -> *desktopLogin；不落盘
 	network               networkService

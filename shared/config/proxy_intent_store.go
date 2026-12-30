@@ -18,6 +18,15 @@ func ProxyIntentPath(base string) string {
 
 // LoadProxyIntent 读双控状态；文件不存在返回空状态（非错误）。
 func LoadProxyIntent(base string) (*domain.ProxyIntentState, error) {
+	return loadProxyIntent(base, true)
+}
+
+// ReadProxyIntent returns the effective legacy state without rewriting even
+// historical status fields during gateway discovery or plan validation.
+func ReadProxyIntent(base string) (*domain.ProxyIntentState, error) {
+	return loadProxyIntent(base, false)
+}
+func loadProxyIntent(base string, healDisk bool) (*domain.ProxyIntentState, error) {
 	raw, err := os.ReadFile(ProxyIntentPath(base))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -32,7 +41,7 @@ func LoadProxyIntent(base string) (*domain.ProxyIntentState, error) {
 	// 旧状态自愈：LocalOnly 不该挂 dirty（历史 ApplyLocal 无条件标脏），
 	// 同时清理已退役的 Lua 执行器遗留报错并回写盘面。
 	st.HealLocalOnlyDirty()
-	if st.HealLegacyExecutorError() {
+	if st.HealLegacyExecutorError() && healDisk {
 		_ = SaveProxyIntent(base, &st)
 	}
 	baseline, err := LoadProxyDomainBaseline(base)

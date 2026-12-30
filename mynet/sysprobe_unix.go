@@ -4,7 +4,7 @@ package mynet
 
 import (
 	"os"
-	"os/exec"
+
 	"strings"
 	"syscall"
 )
@@ -38,9 +38,9 @@ func osRouteExists(dest string) bool {
 	var out []byte
 	var err error
 	if strings.HasSuffix(bin, "ip") {
-		out, err = exec.Command(bin, "route", "show", dest).Output()
+		out, err = statusOutput(bin, "route", "show", dest)
 	} else {
-		out, err = exec.Command(bin, "-n", "get", dest).Output()
+		out, err = statusOutput(bin, "-n", "get", dest)
 	}
 	if err != nil {
 		return false
@@ -58,7 +58,7 @@ func darwinRouteGet(host string) bool {
 	if bin == "" {
 		return false
 	}
-	out, err := exec.Command(bin, "-n", "get", host).Output()
+	out, err := statusOutput(bin, "-n", "get", host)
 	if err != nil {
 		return false
 	}
@@ -67,4 +67,22 @@ func darwinRouteGet(host string) bool {
 
 func statusRouteProbes() (func(string) bool, func(string) bool) {
 	return osRouteExists, localRouteExists
+}
+
+// dumpSystemRoutes 系统 IPv4 路由表摘录（UI「系统路由」标签）。
+// darwin/netstat 或 linux/route；失败返回空串，前端显示「不可用」。
+func dumpSystemRoutes() string {
+	if bin := lookPathAny("netstat"); bin != "" {
+		out, err := statusOutput(bin, "-rn", "-f", "inet")
+		if err == nil {
+			return clipText(string(out), 8000)
+		}
+	}
+	if bin := lookPathAny("route"); bin != "" {
+		out, err := statusOutput(bin, "-n", "get", "default")
+		if err == nil {
+			return clipText(string(out), 4000)
+		}
+	}
+	return ""
 }

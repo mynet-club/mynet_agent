@@ -33,6 +33,11 @@ func LoadProxyState() (*domain.ProxyIntentState, error) {
 	return config.LoadProxyIntent(ProxyStateDir())
 }
 
+// Snapshot reads must never repair or migrate configuration in the daemon.
+func readProxyState() (*domain.ProxyIntentState, error) {
+	return config.ReadProxyIntent(ProxyStateDir())
+}
+
 // SaveProxyState 写双控状态。
 func SaveProxyState(st *domain.ProxyIntentState) error {
 	return config.SaveProxyIntent(ProxyStateDir(), st)
@@ -40,7 +45,7 @@ func SaveProxyState(st *domain.ProxyIntentState) error {
 
 // EffectiveProxyPolicy 当前生效策略（可能 nil）。
 func EffectiveProxyPolicy() *domain.ProxyPolicy {
-	st, err := LoadProxyState()
+	st, err := readProxyState()
 	if err != nil {
 		return nil
 	}

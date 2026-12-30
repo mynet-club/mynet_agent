@@ -6,7 +6,7 @@ require (
 	filippo.io/edwards25519 v1.1.0
 	github.com/coder/websocket v1.8.12
 	github.com/redis/go-redis/v9 v9.5.1
-	golang.org/x/sys v0.15.0
+	golang.org/x/sys v0.28.0
 )
 
 require (

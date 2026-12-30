@@ -1567,7 +1567,11 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 	d := NewGNBDriver(0)
 	d.ConfDir = confDir
 	// ctl 块是 gnb.map（不是 ctl），缺 -b 会打印 usage 却 exit 0
-	out, err := d.Exec(d.gnbCtlBinary(), "-b", confDir+"/gnb.map", "-c", "-s")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, d.gnbCtlBinary(), "-b", confDir+"/gnb.map", "-c", "-s")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil
 	}
