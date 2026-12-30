@@ -13,6 +13,8 @@ output{display:block;position:sticky;top:0;background:#15324e;color:white;border
 <section><h2>相册备份</h2><p>两端登录同一账号并连接组网。在接收端粘贴手机信息并允许接收，再在手机粘贴接收端信息。仅备份手动选择的照片和视频，请保持页面打开。</p>
 <button hidden id="recent" class="alt"></button>
 <label>对端配对信息<input id="peer" autocomplete="off" placeholder="节点编号 / 证书指纹"></label>
+<button id="offer">生成 iPhone 配对二维码</button>
+<div id="approval" hidden><p>在 iPhone 的相册备份中扫码，核实为本人设备后输入手机显示的核对码。3 分钟内有效。</p><img id="qr" width="280" alt="一次性配对二维码"><input id="verify" maxlength="8" autocomplete="off" placeholder="手机核对码"><button id="approve">确认允许备份</button><button id="reject" class="alt">拒绝</button></div>
 <button id="pair">允许这台设备备份到本机</button><button id="revoke" class="alt">撤销这台设备的授权</button>
 <input type="file" multiple accept="image/*,video/*" id="photos"><button id="backup">备份所选项目</button></section>
 <section><h2>好友快传</h2><label>好友接收节点编号<input id="friend"></label><input type="file" multiple id="files"><button id="send">发送快传申请</button>
@@ -83,6 +85,19 @@ async function refresh(){
  note('本机快传已启动')
 }
 action(el('refresh'),refresh)
+function clearOffer(){el('approval').hidden=true;el('qr').removeAttribute('src');el('verify').value=''}
+action(el('offer'),async()=>{
+ clearOffer()
+ const p=peer(),id=el('peer').value.trim().split('/')[2]
+ if(!id)throw Error('请先粘贴 iPhone 相册备份页面复制的配对请求')
+ el('qr').src='data:image/png;base64,'+await call('photo-offer',{...p,id})
+ el('approval').hidden=false
+ note('等待手机扫码确认')
+})
+action(el('approve'),async()=>{
+ try{await call('photo-confirm',{id:el('verify').value.trim()});note('已确认，请在 iPhone 上完成连接')}finally{clearOffer()}
+})
+action(el('reject'),async()=>{clearOffer();await call('photo-confirm',{id:''}).catch(()=>{});note('已拒绝')})
 action(el('pair'),async()=>{const p=peer();if(confirm('确认已核对设备 '+p.node+' 的证书指纹并允许持续接收？'))note('接收目录 '+await call('photo-pair',p))})
 action(el('revoke'),async()=>{await call('photo-revoke',{node:peer().node});note('已撤销授权')})
 action(el('send'),async()=>{const node=el('friend').value.trim();if(!node)throw Error('请填写好友节点编号');await call('friend-send',{node,files:await stage('files')});note('已申请，等待好友接收')})

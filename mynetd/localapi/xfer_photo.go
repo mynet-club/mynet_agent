@@ -115,6 +115,12 @@ func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, 
 	if op == "photo-recent" {
 		return x.recentPhotoDestination(), nil
 	}
+	if op == "photo-cancel" {
+		if _, ok := x.photoTargets[r.ID]; !ok {
+			return nil, errXferInput
+		}
+		return call(xferMap{"op": "cancel", "id": r.ID})
+	}
 	if op == "photo-status" {
 		var status xferMap
 		if err := x.native.call(xferMap{"op": "photo_backup_status", "id": r.ID}, &status); err != nil {
@@ -122,10 +128,19 @@ func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, 
 		}
 		return status, x.observePhotoDestination(r.ID, status)
 	}
+	if op == "photo-confirm" {
+		sender, e := x.consume(r.ID)
+		if e != nil {
+			return nil, e
+		}
+		r.Node, r.Cert = sender.Node, sender.Cert
+		op = "photo-pair"
+	}
 	if !photoNode.MatchString(r.Node) {
 		return nil, errXferInput
 	}
 	if op == "photo-revoke" {
+		x.offerPending = nil
 		return call(xferMap{"op": "revoke_backup_sender", "node_id": r.Node})
 	}
 	if !xferUpload.MatchString(r.Cert) || r.Cert == x.identity.Cert {
@@ -138,6 +153,9 @@ func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, 
 	if now, _ := s.transferScope(); now != x.scope {
 		return nil, errXferScope
 	}
+	if op == "photo-offer" {
+		return x.offer(photoDestination{r.Node, r.Cert}, r.ID)
+	}
 	if op == "photo-pair" {
 		root := filepath.Join(x.root, "photos")
 		if !privateXferDir(root) {
@@ -146,7 +164,48 @@ func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, 
 		_, err = call(xferMap{"op": "register_backup_sender", "sender": xferMap{"sender_node_id": r.Node, "sender_cert_sha256": r.Cert, "device_slug": r.Node, "save_root": root, "reserved_disk_bytes": uint64(10 << 30), "enabled": true}})
 		return filepath.Join(root, r.Node), err
 	}
-	if op != "photo-send" {
+	target := xferMap{"target_node_id": r.Node, "target_vip": vip, "target_port": 19527, "target_cert_sha256": r.Cert}
+	if op == "photo-select" {
+		if old := x.recentPhotoDestination(); old != nil && old.Node == r.Node && old.Cert != r.Cert {
+			return nil, errors.New("接收端证书已变更，请先核实设备身份")
+		}
+		if _, err := call(xferMap{"op": "album_check", "target": target, "digests": []string{}}); err != nil {
+			return nil, err
+		}
+		if now, _ := s.transferScope(); now != x.scope {
+			return nil, errXferScope
+		}
+		raw, err := json.Marshal(photoDestination{r.Node, r.Cert})
+		if err != nil {
+			return nil, err
+		}
+		return true, writeAtomicFile0600(filepath.Join(x.root, "last-photo-target.json"), raw)
+	}
+	if op == "photo-check" {
+		if len(r.Files) > 32 {
+			return nil, errXferInput
+		}
+		for _, digest := range r.Files {
+			if !xferUpload.MatchString(digest) {
+				return nil, errXferInput
+			}
+		}
+		reply, err := call(xferMap{"op": "album_check", "target": target, "digests": append([]string{}, r.Files...)})
+		if err != nil {
+			// Distinguish local routing failure from a peer that did not return a receipt.
+			conn, e := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP(vip), Port: 19527})
+			if e != nil {
+				return nil, errors.New("组网路由不可用，请检查本机连接")
+			}
+			defer conn.Close()
+			if !conn.LocalAddr().(*net.UDPAddr).IP.Equal(net.ParseIP(x.identity.VIP)) {
+				return nil, errors.New("接收端地址未经过本机组网，请检查连接")
+			}
+			return nil, errors.New("接收端未返回核对结果，请检查设备连接、配对和快传版本")
+		}
+		return reply, nil
+	}
+	if op != "photo-send" && op != "photo-repair" {
 		return nil, errXferInput
 	}
 	files, err := x.files(r.Files)
@@ -182,11 +241,11 @@ func (s *Server) photoCommand(ctx context.Context, c *mcpCredential, op string, 
 		return nil, errXferScope
 	}
 	var id string
-	err = x.native.call(xferMap{"op": "start_photo_backup", "target": xferMap{"target_node_id": r.Node, "target_vip": vip, "target_port": 19527, "target_cert_sha256": r.Cert}}, &id)
+	err = x.native.call(xferMap{"op": "start_photo_backup", "target": target}, &id)
 	if err != nil {
 		return nil, err
 	}
-	if err = x.native.call(xferMap{"op": "enqueue_assets", "id": id, "assets": assets}, nil); err != nil {
+	if err = x.native.call(xferMap{"op": "enqueue_assets", "id": id, "assets": assets, "repair": op == "photo-repair"}, nil); err != nil {
 		return nil, err
 	}
 	if x.photoTargets == nil || len(x.photoTargets) >= 128 {

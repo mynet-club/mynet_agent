@@ -35,6 +35,7 @@ type xferIdentity struct {
 	Cert      string `json:"cert_sha256"`
 }
 type xferService struct {
+	offerPending *albumOffer
 	companion    *desktopTransferClient
 	photoTargets map[string]photoDestination
 	mu           sync.Mutex
@@ -65,6 +66,7 @@ func (x *xferService) reset() {
 	x.root = ""
 	x.failures = nil
 	x.photoTargets = nil
+	x.offerPending = nil
 }
 func (x *xferService) close() {
 	x.mu.Lock()
@@ -249,7 +251,7 @@ func (s *Server) handleXfer(w http.ResponseWriter, r *http.Request) {
 	}
 	if op == "panel" && r.Method == "GET" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 		w.Write(xferPanel)
 		return
 	}
@@ -416,7 +418,7 @@ func (s *Server) xferCommand(ctx context.Context, c *mcpCredential, op string, r
 	switch op {
 	case "inbox", "friend-send", "friend-approve":
 		return s.friendControl(ctx, c, op, req)
-	case "photo-recent", "photo-pair", "photo-revoke", "photo-send", "photo-status":
+	case "photo-recent", "photo-pair", "photo-revoke", "photo-send", "photo-status", "photo-check", "photo-repair", "photo-cancel", "photo-offer", "photo-confirm", "photo-select":
 		return s.photoCommand(ctx, c, op, req)
 	case "tasks":
 		return x.tasks()
