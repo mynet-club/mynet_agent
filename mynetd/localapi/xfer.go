@@ -28,10 +28,11 @@ import (
 type xferMap = map[string]any
 type xferScope struct{ User, Tenant, Profile, Node string }
 type xferIdentity struct {
-	Node string `json:"node_id"`
-	VIP  string `json:"listen_addr"`
-	Port int    `json:"listen_port"`
-	Cert string `json:"cert_sha256"`
+	StorageID string `json:"storage_id,omitempty"`
+	Node      string `json:"node_id"`
+	VIP       string `json:"listen_addr"`
+	Port      int    `json:"listen_port"`
+	Cert      string `json:"cert_sha256"`
 }
 type xferService struct {
 	companion    *desktopTransferClient
@@ -180,6 +181,7 @@ func (s *Server) xferStart(ctx context.Context, scope xferScope, c *mcpCredentia
 		return err
 	}
 	x.identity.Node = scope.Node
+	x.identity.StorageID = filepath.Base(root)
 	x.identity.VIP = vip
 	x.scope = scope
 	x.root = root

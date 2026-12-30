@@ -5,8 +5,10 @@ package localapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -95,6 +97,35 @@ func RunTransferPanel(ctx context.Context) error {
 	h := &http.Server{Addr: "127.0.0.1:54194", Handler: s.withSecurity(mux), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
 	stop := context.AfterFunc(ctx, func() { h.Close() })
 	defer stop()
+	// Restore only an existing profile. A fresh installation must first open Xfer.
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		for {
+			select {
+			case <-run.Done():
+				return
+			case <-timer.C:
+				scope, c := s.transferScope()
+				if c != nil {
+					data, _ := json.Marshal(scope)
+					dir := filepath.Join(d.home, "var", "xfer", fmt.Sprintf("%x", sha256.Sum256(data)), "engine")
+					if st, e := os.Lstat(dir); e == nil && st.IsDir() && run.Err() == nil {
+						s.xfer.mu.Lock()
+						if s.xfer.root == "" {
+							_ = s.xferStart(run, scope, c)
+						}
+						s.xfer.mu.Unlock()
+					}
+				}
+				timer.Reset(30 * time.Second)
+			}
+		}
+	}()
 	err = h.ListenAndServe()
 	if err == http.ErrServerClosed {
 		return nil
