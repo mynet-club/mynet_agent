@@ -1725,7 +1725,7 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 		out["desktop_confirmation_requested"] = true
 		out["desktop_listening"] = now.Sub(mgr.desktopSeen) < 30*time.Second
 		if out["desktop_listening"] == false {
-			out["desktop_hint"] = "请打开正式版 MyNet Desktop。若未弹窗，请在托盘授权本次会话接收 MCP 升级确认。"
+			out["desktop_hint"] = "请打开正式版 MyNet Desktop。若未弹窗，请在托盘检查 MCP 升级确认授权。"
 		}
 	}
 	out["operation_id"] = op.OperationID
