@@ -36,8 +36,9 @@ const (
 
 // NodeStatus 状态机输出。one_line 是「状态一言之」；actions 是按钮面。
 type NodeStatus struct {
-	State   NodeState `json:"state"`
-	OneLine string    `json:"one_line"`
+	LANDiscoveryEnabled *bool     `json:"lan_discovery_enabled,omitempty"`
+	State               NodeState `json:"state"`
+	OneLine             string    `json:"one_line"`
 	// PrimaryAction 主按钮动作 id；空表示无（不应发生）。
 	PrimaryAction string `json:"primary_action"`
 	// Actions 全部动作的可用性。键是动作 id，值是是否可点。
@@ -104,12 +105,15 @@ type IndexNodeRow struct {
 // ConnectionStatus/LocalNodeID/LastConfirmedAt/ObservedAt 为双状态模型标准字段，
 // Link/LatencyMs 保留向后兼容。
 type PeerRow struct {
-	Transport   string `json:"transport,omitempty"`
-	LocalNodeID string `json:"local_node_id,omitempty"`
-	NodeID      string `json:"node_id"`
-	Overlay     string `json:"overlay,omitempty"`
-	IsSelf      bool   `json:"is_self"`
-	Routed      bool   `json:"routed"`
+	LANVerifiedAt int64  `json:"lan_verified_at,omitempty"`
+	LANEndpoint   string `json:"lan_endpoint,omitempty"`
+	LANInterface  string `json:"lan_interface,omitempty"`
+	Transport     string `json:"transport,omitempty"`
+	LocalNodeID   string `json:"local_node_id,omitempty"`
+	NodeID        string `json:"node_id"`
+	Overlay       string `json:"overlay,omitempty"`
+	IsSelf        bool   `json:"is_self"`
+	Routed        bool   `json:"routed"`
 	// Link 兼容链路态：direct / relay / offline / unknown / local
 	Link string `json:"link,omitempty"`
 	// ConnectionStatus 统一连接状态：direct / relay / disconnected / connecting / unknown / local
@@ -147,11 +151,11 @@ type statusProbe struct {
 	procUptimeSec func(pid int) int64
 	// routeExists 查一条 OS 路由是否已装（目的地 CIDR 或 IP）
 	routeExists func(dest string) bool
+	routeText   func() string
 	// localRouteExists 目的地已由本机物理接口承载；这类网段不应计为 MyNet 缺失。
 	localRouteExists func(dest string) bool
 	// findIface 找挂了某 IP 的接口名
 	findIface func(ip string) string
-	routeText   func() string
 	// ifaceExists 按接口名查存在（tun 健康信号的「tun 在不在」事实；可空）
 	ifaceExists func(name string) bool
 	// gnbPeerLinks 读 gnb.map 的对端链路态；不可用时返回 nil
@@ -165,6 +169,7 @@ func ComputeNodeStatus() NodeStatus {
 	if st.ProcessUp && st.TunUp && st.Driver == "gnb" && st.NodeID != "" {
 		st.TransportObserved = true
 		attachUTCTransport(&st)
+		attachLANNeighbors(&st)
 	}
 	return st
 }
@@ -177,12 +182,12 @@ func defaultProbe() statusProbe {
 		gnbPath:          lookGnb(),
 		pidAlive:         pidAlive,
 		routeExists:      route,
+		routeText:        routeText,
 		localRouteExists: local,
 		findIface:        ifaceWithAddr,
 		ifaceExists:      ifaceExistsByName,
 		ifaceStats:       ifaceStats,
 		procUptimeSec:    procUptimeSec,
-		routeText:        routeText,
 		gnbPeerLinks:     gnbPeerLinksOf,
 	}
 }

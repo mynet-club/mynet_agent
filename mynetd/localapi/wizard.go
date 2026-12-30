@@ -141,6 +141,7 @@ func (s *Server) registerWizardRoutes() {
 	s.mux.HandleFunc("/api/v1/wizard/create-connect", s.withConfigMutation(s.handleWizardAutoCreate))
 	// P1 状态机：六态 + 一言之 + 按钮面。与 wizard/state 分开是刻意的 ——
 	// wizard/state 回答「向导走到哪」，node-status 回答「这台机器的节点能不能用」。
+	s.mux.HandleFunc("/api/v1/lan-discovery", s.withConfigMutation(s.handleLANDiscovery))
 	s.mux.HandleFunc("/api/v1/node-status", s.handleNodeStatus)
 	s.mux.HandleFunc("/api/v1/experience/state", s.handleExperienceState)
 	s.mux.HandleFunc("/api/v1/experience/capabilities", getOnly(s.handleExperienceCapabilities))
