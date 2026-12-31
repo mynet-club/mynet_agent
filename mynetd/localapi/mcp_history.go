@@ -45,6 +45,10 @@ type networkHistory struct {
 
 func historyFile() string { return filepath.Join(utils.StateDir(), "network-history.json") }
 func (n *networkService) load() {
+	n.loadHistory(true)
+}
+
+func (n *networkService) loadHistory(persistPrune bool) {
 	if !n.loaded {
 		n.loaded = true
 		n.history.Policy.Minutes = 60
@@ -67,7 +71,9 @@ func (n *networkService) load() {
 	}
 	if len(records) != len(n.history.Records) {
 		n.history.Records = records
-		_ = n.save()
+		if persistPrune {
+			_ = n.save()
+		}
 	}
 }
 func (n *networkService) save() error {
@@ -92,7 +98,9 @@ func (p monitorPolicy) quiet(hour int) bool {
 	return hour >= p.Start && hour < p.End
 }
 func (n *networkService) record(report netArgs, scheduled bool) {
-	n.load()
+	n.historyMu.Lock()
+	defer n.historyMu.Unlock()
+	n.loadHistory(false)
 	h := &n.history
 	nodes, _ := report["nodes"].([]auditNodeReport)
 	matrix, _ := report["latency_matrix"].(netArgs)
@@ -130,13 +138,13 @@ func (n *networkService) record(report netArgs, scheduled bool) {
 		}
 	}
 	h.Records = append(h.Records, rec)
-	n.load()
+	n.loadHistory(false)
 	_ = n.save()
 }
 func (s *Server) historyCall(name string, args netArgs) (any, bool) {
 	n := &s.network
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.historyMu.Lock()
+	defer n.historyMu.Unlock()
 	n.load()
 	h := &n.history
 	if name == "get_network_history" {
@@ -212,6 +220,8 @@ func (s *Server) historyCall(name string, args netArgs) (any, bool) {
 		return netError("无法保存巡检设置")
 	}
 	if !h.Policy.Enabled {
+		n.mu.Lock()
+		defer n.mu.Unlock()
 		for _, t := range n.tasks {
 			if t.scheduled {
 				t.cancel()
@@ -245,6 +255,8 @@ func (s *Server) monitorTick(now time.Time) {
 	n := &s.network
 	n.mu.Lock()
 	n.prune(now)
+	n.mu.Unlock()
+	n.historyMu.Lock()
 	n.load()
 	h := &n.history
 	due := h.Policy.Enabled && !now.Before(h.Next)
@@ -252,7 +264,7 @@ func (s *Server) monitorTick(now time.Time) {
 		h.Next = now.Add(time.Duration(h.Policy.Minutes) * time.Minute)
 		_ = n.save()
 	}
-	n.mu.Unlock()
+	n.historyMu.Unlock()
 	if due {
 		s.launchAudit(netArgs{"include_offline": true}, true)
 	}

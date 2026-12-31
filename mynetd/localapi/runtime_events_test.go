@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -101,4 +102,58 @@ func TestRuntimeSampleDistinguishesLinksExitAndTraffic(t *testing.T) {
 	if s.sampleRuntime().state == relay.state {
 		t.Fatal("missed exit switch")
 	}
+}
+
+func TestRuntimeMonitorStopsAndRestarts(t *testing.T) {
+	t.Setenv("MYNET_HOME", t.TempDir())
+	t.Setenv("MYNET_DATA_HOME", "")
+	t.Setenv("MYNET_CONFIG_HOME", "")
+	s := NewServer(Config{Listen: "127.0.0.1:0"})
+	s.Ops = func([]string) (any, error) { return map[string]any{"stdout": "{}"}, nil }
+	var samples atomic.Int32
+	s.ExitProbe = func() map[string]any {
+		samples.Add(1)
+		return nil
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	client := &http.Client{Timeout: 20 * time.Second}
+	open := func() *http.Response {
+		t.Helper()
+		res, err := client.Get("http://" + s.Addr() + "/api/v1/runtime/events")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { res.Body.Close() })
+		return res
+	}
+	expect := func(n int, monitoring bool, count int32) {
+		t.Helper()
+		deadline := time.Now().Add(7 * time.Second)
+		for {
+			s.events.mu.Lock()
+			got, running := s.events.subscribers, s.events.monitoring
+			s.events.mu.Unlock()
+			if got == n && running == monitoring && samples.Load() == count {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("subscribers=%d monitoring=%v samples=%d, want %d %v %d",
+					got, running, samples.Load(), n, monitoring, count)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	first := open()
+	second := open()
+	expect(2, true, 1)
+	first.Body.Close()
+	expect(1, true, 1)
+	second.Body.Close()
+	expect(0, false, 1)
+	third := open()
+	expect(1, true, 2)
+	third.Body.Close()
 }

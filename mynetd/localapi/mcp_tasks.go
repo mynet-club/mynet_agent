@@ -25,15 +25,18 @@ func networkID() string {
 func netError(msg string) (any, bool) { return netArgs{"error": msg}, true }
 
 type networkService struct {
-	mu       sync.Mutex
-	tuningMu sync.Mutex
-	tasks    map[string]*auditTask
-	stop     context.CancelFunc
-	closed   bool
-	workers  sync.WaitGroup
-	loaded   bool
-	history  networkHistory
-	ops      map[string]*networkOperation
+	// When both locks are needed acquire historyMu first. Task polling never waits on disk.
+	historyMu sync.Mutex
+	syncRuns  map[string]context.CancelFunc
+	mu        sync.Mutex
+	tuningMu  sync.Mutex
+	tasks     map[string]*auditTask
+	stop      context.CancelFunc
+	closed    bool
+	workers   sync.WaitGroup
+	loaded    bool
+	history   networkHistory
+	ops       map[string]*networkOperation
 }
 type auditTask struct {
 	owner, id, state, stage, reason string
@@ -51,6 +54,9 @@ func (n *networkService) close() {
 	n.closed = true
 	if n.stop != nil {
 		n.stop()
+	}
+	for _, cancel := range n.syncRuns {
+		cancel()
 	}
 	for _, task := range n.tasks {
 		task.cancel()
@@ -91,12 +97,12 @@ func (n *networkService) taskStateVersion(id, owner string) (string, bool) {
 		return "", false
 	}
 	return hashCanonicalJSON(map[string]any{
-		"id":     t.id,
-		"owner":  t.owner,
-		"state":  t.state,
-		"stage":  t.stage,
-		"done":   t.done,
-		"total":  t.total,
+		"id":    t.id,
+		"owner": t.owner,
+		"state": t.state,
+		// Progress may advance while the native confirmation is open.
+		"scope":  t.scope,
+		"start":  t.start,
 		"active": t.end.IsZero(),
 	}), true
 }
@@ -123,6 +129,10 @@ func (s *Server) startAudit(args netArgs) (any, bool) {
 }
 func (s *Server) launchAudit(args netArgs, scheduled bool) (any, bool) {
 	n := &s.network
+	if scheduled {
+		n.historyMu.Lock()
+		defer n.historyMu.Unlock()
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if scheduled && !n.history.Policy.Enabled {
@@ -135,7 +145,7 @@ func (s *Server) launchAudit(args netArgs, scheduled bool) (any, bool) {
 		n.tasks = make(map[string]*auditTask)
 	}
 	n.prune(time.Now())
-	active := 0
+	active := len(n.syncRuns)
 	for _, t := range n.tasks {
 		if t.end.IsZero() {
 			active++
@@ -174,6 +184,7 @@ func (s *Server) launchAudit(args netArgs, scheduled bool) (any, bool) {
 		}
 		var report netArgs
 		var bad bool
+		var completed auditTask
 		func() {
 			defer func() {
 				if recover() != nil {
@@ -183,9 +194,13 @@ func (s *Server) launchAudit(args netArgs, scheduled bool) (any, bool) {
 			out, failed := s.runAudit(ctx, args, progress)
 			report, _ = out.(netArgs)
 			bad = failed
+			if !bad && report != nil && ctx.Err() == nil {
+				completed.total = task.total
+				completed.complete(report)
+			}
 		}()
 		n.mu.Lock()
-		defer n.mu.Unlock()
+		record := false
 		task.end = time.Now().UTC()
 		switch {
 		case ctx.Err() == context.Canceled:
@@ -197,7 +212,12 @@ func (s *Server) launchAudit(args netArgs, scheduled bool) (any, bool) {
 			task.state = "failed"
 			task.reason = redactSecretsString(strArg(report, "error"))
 		default:
-			task.complete(report)
+			task.state, task.stage, task.reason = completed.state, completed.stage, completed.reason
+			task.summary, task.sections = completed.summary, completed.sections
+			record = true
+		}
+		n.mu.Unlock()
+		if record {
 			n.record(report, scheduled)
 		}
 	}()
@@ -224,6 +244,15 @@ func (t *auditTask) complete(report netArgs) {
 	}
 	t.sections = map[string][]any{}
 	for k, src := range (netArgs{"nodes": report["nodes"], "anomalies": report["anomalies"], "kb": report["matched_kb_articles"], "local": matrix["local_to_nodes"], "matrix": matrix["peer_to_peer"]}) {
+		// Matrix rows are already plain values owned by the completed audit.
+		if rows, ok := src.([]netArgs); ok {
+			items := make([]any, len(rows))
+			for i, row := range rows {
+				items[i] = row
+			}
+			t.sections[k] = items
+			continue
+		}
 		raw, _ := json.Marshal(src)
 		var items []any
 		_ = json.Unmarshal(raw, &items)

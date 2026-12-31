@@ -2,12 +2,14 @@ package localapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -422,7 +424,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		source:        "mcp",
 		externalLocal: nativeMCPPeer(r),
 	}
-	resp := s.dispatchMCP(req, id, pctx)
+	resp := s.dispatchMCPContext(r.Context(), req, id, pctx)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -432,6 +434,10 @@ func acceptsEventStream(r *http.Request) bool {
 }
 
 func (s *Server) dispatchMCP(req mcpRPCRequest, id any, pctx mcpPreviewContext) mcpRPCResponse {
+	return s.dispatchMCPContext(context.Background(), req, id, pctx)
+}
+
+func (s *Server) dispatchMCPContext(ctx context.Context, req mcpRPCRequest, id any, pctx mcpPreviewContext) mcpRPCResponse {
 	switch req.Method {
 	case "initialize":
 		return mcpRPCResponse{
@@ -526,9 +532,13 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any, pctx mcpPreviewContext) 
 			out, isErr = s.previewMCPOperation(resolved, pctx)
 			out = sanitizeOperationEvidence(out)
 		} else {
-			out, isErr = s.executeMCPReadTool(resolved.ToolName, resolved.Args)
+			out, isErr = s.executeMCPReadContext(ctx, resolved.ToolName, resolved.Args)
 		}
-		raw, _ := json.Marshal(redactSecretsValue(out))
+		raw, marshalErr := json.Marshal(redactSecretsValue(out))
+		if marshalErr != nil {
+			raw = []byte(`{"error":"无法编码工具结果"}`)
+			isErr = true
+		}
 		maxChars := 4000
 		if resolved.ToolName == "network_health_audit" {
 			maxChars = 12000
@@ -542,16 +552,15 @@ func (s *Server) dispatchMCP(req mcpRPCRequest, id any, pctx mcpPreviewContext) 
 		} else if !networkTool(resolved.ToolName) && resolved.ToolName != "contribute_kb_case" {
 			text = truncateMCPText(text, maxChars)
 		}
-		var structured map[string]any
-		_ = json.Unmarshal([]byte(text), &structured)
 		result := map[string]any{
 			"content": []map[string]any{
 				{"type": "text", "text": text},
 			},
 			"isError": isErr,
 		}
-		if structured != nil {
-			result["structuredContent"] = structured
+		if strings.HasPrefix(text, "{") && json.Valid([]byte(text)) {
+			// Reuse the compact redacted object without a lossy float64 round trip.
+			result["structuredContent"] = json.RawMessage(text)
 		}
 		return mcpRPCResponse{JSONRPC: "2.0", ID: id, Result: result}
 	default:
@@ -617,6 +626,10 @@ func (s *Server) executeMCPTool(name string, args map[string]any) (any, bool) {
 }
 
 func (s *Server) executeMCPReadTool(name string, args map[string]any) (any, bool) {
+	return s.executeMCPReadContext(context.Background(), name, args)
+}
+
+func (s *Server) executeMCPReadContext(ctx context.Context, name string, args map[string]any) (any, bool) {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -823,8 +836,8 @@ func (s *Server) executeMCPReadTool(name string, args map[string]any) (any, bool
 		if out, isErr, handled := s.executeMCPRemoteHealthTool(name, args); handled {
 			return out, isErr
 		}
-		if out, isErr, handled := s.executeMCPNetworkAuditTool(name, args); handled {
-			return out, isErr
+		if name == "network_health_audit" {
+			return s.auditWithContext(ctx, args)
 		}
 		if out, isErr, handled := s.executeMCPKBTroubleshootTool(name, args); handled {
 			return out, isErr
@@ -911,11 +924,63 @@ func toStringSlice(raw any) []string {
 	}
 }
 
-func truncateMCPText(s string, maxChars int) string {
-	if len(s) <= maxChars {
+// Budget fields before serializing. Both MCP representations must describe the
+// same result, including when one field alone exceeds the transport budget.
+func truncateMCPText(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
-	return s[:maxChars] + "…(truncated)"
+	var data map[string]json.RawMessage
+	if json.Unmarshal([]byte(s), &data) != nil || data == nil {
+		data = map[string]json.RawMessage{"content": json.RawMessage(s)}
+	}
+	out := netArgs{"details_truncated": true}
+	add := func(key string, v any) bool {
+		out[key] = v
+		if raw, err := json.Marshal(out); err == nil && len(raw) <= limit {
+			return true
+		}
+		delete(out, key)
+		return false
+	}
+	for _, k := range []string{"ok", "success", "state", "code", "preflight_ok", "preview_only", "dry_run", "queued", "needs_input", "confirmation_required", "trusted_confirmation_required", "task_id", "operation_id", "network_operation_id", "action_id", "count", "offset", "next_offset", "error", "summary", "message", "questions", "target", "version", "bytes", "path", "content", "output"} {
+		v, exists := data[k]
+		if !exists {
+			continue
+		}
+		delete(data, k)
+		if len(v) <= limit && add(k, v) {
+			continue
+		}
+		if k == "error" {
+			add(k, "错误详情过长，请缩小查询范围")
+		} else if k == "content" || k == "output" || k == "message" {
+			var value string
+			if json.Unmarshal(v, &value) == nil {
+				for size := min(len(value), limit/2); size > 0; size /= 2 {
+					if add(k, strings.ToValidUTF8(value[:size], "")+"…") {
+						break
+					}
+				}
+			}
+		}
+	}
+	for _, k := range sortedResultKeys(data) {
+		if len(data[k]) <= limit {
+			add(k, data[k])
+		}
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw)
+}
+
+func sortedResultKeys(data map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Preserve a parseable summary when detailed observations exceed the client budget.

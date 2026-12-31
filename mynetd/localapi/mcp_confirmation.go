@@ -710,10 +710,10 @@ func (s *Server) computePreStateVersion(resolved ActionResolution, args map[stri
 
 	case "network.monitor.configure":
 		n := &s.network
-		n.mu.Lock()
+		n.historyMu.Lock()
 		n.load()
 		p := n.history.Policy
-		n.mu.Unlock()
+		n.historyMu.Unlock()
 		return hashCanonicalJSON(map[string]any{
 			"target":           targetIdentity,
 			"enabled":          p.Enabled,
@@ -724,14 +724,14 @@ func (s *Server) computePreStateVersion(resolved ActionResolution, args map[stri
 
 	case "network.history.clear":
 		n := &s.network
-		n.mu.Lock()
+		n.historyMu.Lock()
 		n.load()
 		h := n.history
 		var lastAt string
 		if len(h.Records) > 0 {
 			lastAt = h.Records[len(h.Records)-1].At.UTC().Format(time.RFC3339Nano)
 		}
-		n.mu.Unlock()
+		n.historyMu.Unlock()
 		return hashCanonicalJSON(map[string]any{
 			"target":     targetIdentity,
 			"count":      len(h.Records),
@@ -1267,10 +1267,10 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 			return map[string]any{"error": "enabled 必须是布尔值", "code": "invalid_arguments", "action_id": resolved.ActionID}, true
 		}
 		n := &s.network
-		n.mu.Lock()
+		n.historyMu.Lock()
 		n.load()
 		curPolicy := n.history.Policy
-		n.mu.Unlock()
+		n.historyMu.Unlock()
 		p := monitorPolicy{
 			Enabled: enabled,
 			Minutes: intArg(resolved.Args, "interval_minutes", curPolicy.Minutes),
@@ -1295,10 +1295,10 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 
 	case "network.history.clear":
 		n := &s.network
-		n.mu.Lock()
+		n.historyMu.Lock()
 		n.load()
 		count := len(n.history.Records)
-		n.mu.Unlock()
+		n.historyMu.Unlock()
 		preStateVersion, preErr = s.computePreStateVersion(resolved, resolved.Args, targetIdentity, owner)
 		if preErr != nil {
 			return map[string]any{"error": preErr.Error(), "code": "preflight_failed", "action_id": resolved.ActionID}, true
@@ -1316,6 +1316,9 @@ func (s *Server) previewMCPOperation(resolved ActionResolution, pctx mcpPreviewC
 		status, ok := s.network.getTask(taskID, owner)
 		if !ok {
 			return map[string]any{"state": "interrupted", "reason": "任务已过期、服务已重启或调用方不匹配", "code": "task_not_found", "action_id": resolved.ActionID}, false
+		}
+		if status["state"] != "running" {
+			return netArgs{"error": "任务已结束或正在取消，请刷新任务状态", "code": "task_inactive"}, true
 		}
 		preStateVersion, preErr = s.computePreStateVersion(resolved, resolved.Args, targetIdentity, owner)
 		if preErr != nil {
@@ -2097,10 +2100,10 @@ func (s *Server) verifyOperationReadback(op *AssistantOperation, execOut any, ex
 
 	case "network.monitor.configure":
 		n := &s.network
-		n.mu.Lock()
+		n.historyMu.Lock()
 		n.load()
 		p := n.history.Policy
-		n.mu.Unlock()
+		n.historyMu.Unlock()
 		if wantEnabled, ok := op.storedArgs["enabled"].(bool); ok && p.Enabled != wantEnabled {
 			return false, OpStateUnknown, map[string]any{"verified": false, "expected_enabled": wantEnabled, "actual_enabled": p.Enabled}
 		}
@@ -2108,10 +2111,10 @@ func (s *Server) verifyOperationReadback(op *AssistantOperation, execOut any, ex
 
 	case "network.history.clear":
 		n := &s.network
-		n.mu.Lock()
+		n.historyMu.Lock()
 		n.load()
 		remaining := len(n.history.Records)
-		n.mu.Unlock()
+		n.historyMu.Unlock()
 		if remaining != 0 {
 			return false, OpStateUnknown, map[string]any{"verified": false, "remaining": remaining}
 		}
@@ -2242,7 +2245,7 @@ func (s *Server) handleAssistantOperationPreview(w http.ResponseWriter, r *http.
 		return
 	}
 	if !resolved.IsMutating {
-		out, isErr := s.executeMCPReadTool(resolved.ToolName, resolved.Args)
+		out, isErr := s.executeMCPReadContext(r.Context(), resolved.ToolName, resolved.Args)
 		writeJSON(w, http.StatusOK, map[string]any{"success": !isErr, "read_only": true, "result": sanitizeOperationResult(out)})
 		return
 	}

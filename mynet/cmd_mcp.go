@@ -45,7 +45,10 @@ func cmdMCP(args []string) int {
 }
 
 func runMCPStdioBridge(endpoint string, in io.Reader, out io.Writer, errOut io.Writer) int {
-	client := &http.Client{Timeout: 30 * time.Second}
+	// A redirect must never replay an operation or forward its arguments.
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -57,7 +60,8 @@ func runMCPStdioBridge(endpoint string, in io.Reader, out io.Writer, errOut io.W
 		// A confirmed remote upgrade may spend minutes fetching a signed archive.
 		// Never replay it after a lost receipt.
 		var req struct {
-			Method string `json:"method"`
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
 			Params struct {
 				Name      string `json:"name"`
 				Arguments struct {
@@ -67,26 +71,47 @@ func runMCPStdioBridge(endpoint string, in io.Reader, out io.Writer, errOut io.W
 		}
 		transport := client
 		if json.Unmarshal(line, &req) == nil && req.Method == "tools/call" && req.Params.Name == "remote_upgrade" && req.Params.Arguments.Confirm {
-			transport = &http.Client{Timeout: 320 * time.Second}
+			long := *client
+			long.Timeout = 320 * time.Second
+			transport = &long
+		}
+		notification := len(req.ID) == 0 && req.Method != ""
+		fail := func(message string) {
+			fmt.Fprintln(errOut, message)
+			if !notification {
+				_ = json.NewEncoder(out).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32000, "message": message},
+				})
+			}
 		}
 		resp, err := transport.Post(endpoint, "application/json", bytes.NewReader(line))
 		if err != nil {
-			fmt.Fprintf(errOut, "mynet mcp bridge error: %v\n", err)
-			fmt.Fprintf(out, `{"jsonrpc":"2.0","error":{"code":-32000,"message":%q}}`+"\n", "mynetd local MCP unreachable: "+err.Error())
+			fail("mynetd local MCP unreachable or timed out; verify before retrying")
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		const limit = 4 * 1024 * 1024
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
-		if readErr != nil {
-			fmt.Fprintf(errOut, "mynet mcp read error: %v\n", readErr)
+		if notification {
 			continue
 		}
-		trimmed := bytes.TrimSpace(body)
-		if len(trimmed) == 0 {
+		var envelope struct {
+			Version string          `json:"jsonrpc"`
+			Result  json.RawMessage `json:"result"`
+			Error   json.RawMessage `json:"error"`
+		}
+		var compact bytes.Buffer
+		if readErr != nil || len(body) > limit || json.Unmarshal(body, &envelope) != nil ||
+			envelope.Version != "2.0" || (envelope.Result == nil && envelope.Error == nil) ||
+			json.Compact(&compact, body) != nil {
+			fail(fmt.Sprintf("invalid or incomplete local MCP response (HTTP %d); verify before retrying", resp.StatusCode))
 			continue
 		}
-		_, _ = out.Write(trimmed)
-		_, _ = out.Write([]byte("\n"))
+		compact.WriteByte('\n')
+		if _, err := compact.WriteTo(out); err != nil {
+			return 1
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintf(errOut, "mynet mcp stdin error: %v\n", err)

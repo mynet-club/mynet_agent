@@ -159,17 +159,53 @@ func (s *Server) executeMCPNetworkAuditTool(name string, args map[string]any) (a
 }
 
 func (s *Server) mcpNetworkHealthAudit(args map[string]any) (any, bool) {
-	if async, _ := args["background"].(bool); async {
+	return s.auditWithContext(context.Background(), args)
+}
+
+func (s *Server) auditWithContext(parent context.Context, args netArgs) (any, bool) {
+	if args["background"] == true {
 		return s.startAudit(args)
 	}
-	out, bad := s.runAudit(context.Background(), args, func(string, int) {})
+	n := &s.network
+	n.mu.Lock()
+	active := len(n.syncRuns)
+	for _, t := range n.tasks {
+		if t.end.IsZero() {
+			active++
+		}
+	}
+	if active >= 2 || n.closed {
+		n.mu.Unlock()
+		return netError("巡检任务已达上限或正在停止，请稍后再试")
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
+	id := networkID()
+	if n.syncRuns == nil {
+		n.syncRuns = make(map[string]context.CancelFunc)
+	}
+	n.syncRuns[id] = cancel
+	n.workers.Add(1)
+	n.mu.Unlock()
+	defer func() {
+		cancel()
+		n.mu.Lock()
+		delete(n.syncRuns, id)
+		n.mu.Unlock()
+		n.workers.Done()
+	}()
+	if ctx.Err() != nil {
+		return netError("巡检中断")
+	}
+	out, bad := s.runAudit(ctx, args, func(string, int) {})
+	if ctx.Err() != nil {
+		return netError("巡检中断")
+	}
 	if report, ok := out.(netArgs); ok && !bad {
-		s.network.mu.Lock()
-		s.network.record(report, false)
-		s.network.mu.Unlock()
+		n.record(report, false)
 	}
 	return out, bad
 }
+
 func (s *Server) runAudit(ctx context.Context, args map[string]any, progress func(string, int)) (any, bool) {
 	nodeIDs := toStringSlice(args["node_ids"])
 	nodeNames := toStringSlice(args["node_names"])
