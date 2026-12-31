@@ -12,6 +12,7 @@ import (
 // (fallback/off) — the previous UI only showed the global switch, which made a
 // peer that was never paired look identical to one that was healthy.
 const (
+	PairStateBridge   = "bridge"   // live TCP bridge without a GNB projection
 	PairStateTCP      = "tcp"      // projection mode=2 + bridge up + lease valid
 	PairStateFallback = "fallback" // effective native UDP (projection mode=0)
 	PairStatePending  = "pending"  // user asked for TCP, no pair in the projection yet
@@ -35,7 +36,7 @@ type PairView struct {
 	BridgeUp    bool   `json:"bridge_up"`
 	LeaseValid  bool   `json:"lease_valid"`
 	ExpiresAt   uint64 `json:"expires_at,omitempty"`
-	State       string `json:"state"` // tcp|fallback|pending|degraded|rejected|revoking|off
+	State       string `json:"state"` // tcp|bridge|fallback|pending|degraded|rejected|revoking|off
 	Reason      string `json:"reason,omitempty"`
 	UpdatedAt   uint64 `json:"updated_at,omitempty"`
 }
@@ -200,4 +201,64 @@ func classifyPairView(view PairView, pair PairIntent, hasIntent bool) PairView {
 		view.State = PairStateFallback
 	}
 	return view
+}
+
+// PassiveBridges reports only configured peers missing from the projection and
+// intent list. A bridge alone is not proof that GNB switched the data path.
+func PassiveBridges(stateDir string, local, now uint64, pid int, missing map[uint64]uint64) []PairView {
+	if local == 0 || pid <= 0 || len(missing) == 0 {
+		return nil
+	}
+	leases, err := LoadInstalledPairLeases(stateDir)
+	if err != nil {
+		return nil
+	}
+	// Require the supervised utcd, including on Windows where the generic
+	// process check only validates that the PID is positive.
+	bridges, err := loadBridgeStatusesWithAlive(stateDir, func(candidate int) bool {
+		return candidate == pid && isProcessAlive(candidate)
+	})
+	if err != nil {
+		return nil
+	}
+	var out []PairView
+	for id, lease := range leases {
+		peer := lease.PeerID
+		if peer == local {
+			peer = lease.SourceID
+		} else if lease.SourceID != local {
+			continue
+		}
+		expected, ok := missing[peer]
+		if !ok || peer == 0 || peer == local || (expected != 0 && expected != id) ||
+			lease.Manifest == "" || lease.PairGen == 0 || lease.ExpiresAt <= now {
+			continue
+		}
+		b, ok := bridges[id]
+		if !ok || !b.Alive || !b.BridgeUp || b.PairGen != lease.PairGen || b.ExpiresAt <= now {
+			continue
+		}
+		out = append(out, PairView{LocalID: local, PeerID: peer, PairID: id, PairGen: lease.PairGen,
+			ExpiresAt: min(lease.ExpiresAt, b.ExpiresAt), BridgeUp: true, LeaseValid: true,
+			State: PairStateBridge, Reason: "waiting_projection"})
+	}
+	// During renewals prefer the most recently updated live bridge per peer.
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.PeerID != b.PeerID {
+			return a.PeerID < b.PeerID
+		}
+		if bridges[a.PairID].UpdatedAt != bridges[b.PairID].UpdatedAt {
+			return bridges[a.PairID].UpdatedAt > bridges[b.PairID].UpdatedAt
+		}
+		return a.PairID > b.PairID
+	})
+	n := 0
+	for _, v := range out {
+		if n == 0 || out[n-1].PeerID != v.PeerID {
+			out[n] = v
+			n++
+		}
+	}
+	return out[:n]
 }

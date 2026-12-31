@@ -105,6 +105,8 @@ func (e *responseError) rejected() bool {
 	return e.status == 400 || e.status == 403 || e.status == 409 || e.status == 422
 }
 
+var errPeerNotRegistered = errors.New("对端尚未注册 UTC，请先在对端开启 UTC 后重试")
+
 func (m Client) request(method, path string, body, out any) (result error) {
 	if m.Context != nil && m.Context.Err() != nil {
 		return m.Context.Err()
@@ -132,6 +134,8 @@ func (m Client) request(method, path string, body, out any) (result error) {
 			return ErrAccount
 		}
 		switch env.ErrorCode {
+		case "UTC_PEER_NOT_REGISTERED":
+			return errPeerNotRegistered
 		case "UTC_POLICY_REQUIRED":
 			return errors.New("当前网络区未配置 UTC 默认额度")
 		case "UTC_POLICY_BLOCKED", "UTC_NOT_ENABLED":

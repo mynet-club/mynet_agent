@@ -3,6 +3,7 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,5 +76,19 @@ func relay(s *httptest.Server) func(string, string, any) ([]byte, int, error) {
 			e = fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		return raw, resp.StatusCode, e
+	}
+}
+
+func TestUnregisteredPeer(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(422)
+		fmt.Fprint(w, `{"error_code":"UTC_PEER_NOT_REGISTERED"}`)
+	}))
+	defer s.Close()
+	m := Client{Node: "101", Current: func() bool { return true }, Call: relay(s)}
+	err := m.pair("102")
+	var failure *responseError
+	if !errors.Is(err, errPeerNotRegistered) || !errors.As(err, &failure) || !failure.rejected() {
+		t.Fatal(err)
 	}
 }

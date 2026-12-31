@@ -221,6 +221,29 @@ func (m *utcManager) Pairs() ([]localapi.UTCPairState, error) {
 			})
 		}
 	}
+	// A passive endpoint may already have a live bridge before GNB exports
+	// a row. Never override a projection (including DIRECT) or a local intent.
+	if id, err := strconv.ParseUint(localID, 10, 64); err == nil && id != 0 {
+		st := m.Status()
+		m.mu.Lock()
+		pid := m.childPID
+		m.mu.Unlock()
+		if st.Configured && st.Enabled && st.Running {
+			missing := make(map[uint64]uint64)
+			for _, p := range st.Peers {
+				if !seen[p.TransportID] {
+					missing[p.TransportID] = p.PairID
+				}
+			}
+			for _, v := range endpoint.PassiveBridges(stateDir, id, now, pid, missing) {
+				out = append(out, localapi.UTCPairState{
+					PeerID: v.PeerID, PairID: v.PairID, PairGen: v.PairGen,
+					BridgeUp: true, LeaseValid: true, ExpiresAt: v.ExpiresAt,
+					State: v.State, Reason: v.Reason,
+				})
+			}
+		}
+	}
 	return out, nil
 }
 

@@ -159,6 +159,9 @@ func (m Client) Execute(a Action, h ActionHost) (out Outcome, err error) {
 				var failure *responseError
 				if errors.As(err, &failure) && failure.rejected() {
 					state, reason = "rejected", "cloud_rejected"
+					if errors.Is(err, errPeerNotRegistered) {
+						reason = "peer_not_registered"
+					}
 				}
 			}
 			if e := h.Result(id, state, reason); err == nil && e != nil {

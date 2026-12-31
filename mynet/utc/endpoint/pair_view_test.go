@@ -265,3 +265,39 @@ func TestPairViewReboundUsesExactInstalledLeaseAndLiveBridge(t *testing.T) {
 		})
 	}
 }
+
+func TestPassiveBridges(t *testing.T) {
+	dir := writePairState(t, 11, 5, 1900000000)
+	for _, name := range []string{"lease-a-to-b.json", "lease-b-to-a.json"} {
+		path := filepath.Join(dir, "pairs", "11-b", name)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, append([]byte(`{"source_transport_id":"1000","target_peer_id":2000,`), raw[1:]...), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		local, peer, pair, now uint64
+		want                   int
+	}{
+		{1000, 2000, 0, 1800000000, 1}, {2000, 1000, 11, 1800000000, 1},
+		{3000, 2000, 11, 1800000000, 0}, {1000, 2000, 12, 1800000000, 0},
+		{1000, 2000, 11, 1900000000, 0}, {1000, 3000, 0, 1800000000, 0},
+	} {
+		got := PassiveBridges(dir, tc.local, tc.now, os.Getpid(), map[uint64]uint64{tc.peer: tc.pair})
+		if len(got) != tc.want || len(got) > 0 && (got[0].State != "bridge" || got[0].Mode != 0 || got[0].PeerID != tc.peer || !got[0].LeaseValid || !got[0].BridgeUp) {
+			t.Fatalf("%+v got %+v", tc, got)
+		}
+	}
+	if len(PassiveBridges(dir, 2000, 1800000000, os.Getpid()+1, map[uint64]uint64{1000: 11})) != 0 {
+		t.Fatal("accepted a different utcd process")
+	}
+	if err := os.Remove(filepath.Join(dir, "pairs", "11-b", "bridge.status")); err != nil {
+		t.Fatal(err)
+	}
+	if len(PassiveBridges(dir, 2000, 1800000000, os.Getpid(), map[uint64]uint64{1000: 11})) != 0 {
+		t.Fatal("lease alone reported as live")
+	}
+}
