@@ -73,6 +73,9 @@ func (c *backClient) confirmFriendLAN(ctx context.Context, node, dir, stamp, sna
 		return false, fmt.Errorf("invalid policy identity")
 	}
 	payload := map[string]string{"stamp": stamp}
+	if friendLANHostReady(dir, stamp) {
+		payload["host_routes"] = "1"
+	}
 	proofPath := snapshot + ".legacy-lan"
 	proof, _ := os.ReadFile(proofPath)
 	var old bundle.LegacyReceipt
@@ -111,4 +114,25 @@ func (c *backClient) confirmFriendLAN(ctx context.Context, node, dir, stamp, sna
 		}
 	}
 	return false, bundle.WriteAtomic(path, []byte(fmt.Sprintf("%s %d\n", stamp, receipt.Expires)), 0600)
+}
+
+// A downgraded driver or CLI can replace the legacy receipt without updating
+// the exact-host receipt. Require both for this generation and both roles.
+func friendLANHostReady(dir, stamp string) bool {
+	for _, role := range []string{"ready", "applied"} {
+		base, err := os.Stat(filepath.Join(dir, "friend-lan."+role))
+		if err != nil {
+			return false
+		}
+		path := filepath.Join(dir, "friend-lan.host-"+role)
+		info, err := os.Stat(path)
+		if err != nil || info.ModTime().Before(base.ModTime()) {
+			return false
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || strings.TrimSpace(string(raw)) != stamp {
+			return false
+		}
+	}
+	return true
 }

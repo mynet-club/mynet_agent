@@ -124,3 +124,17 @@ func TestFriendLANJSONRoundTripKeepsPolicyAbsentWhenNoFriends(t *testing.T) {
 		t.Fatalf("no-friend bundle should produce no guard, got %q err=%v", rendered, err)
 	}
 }
+
+func TestFriendLANHostRoutePreservesTunnel(t *testing.T) {
+	g := friendLANFixture()
+	g.FriendLAN.Peers[0].Receive = []string{"192.168.41.53/32"}
+	g.Routes = append(g.Routes, domain.GnbRoute{NodeID: "2002", Prefix: "192.168.41.53/32"})
+	got := RenderGNBRouteConf(g)
+	if !strings.Contains(got, "2002|10.92.0.2|255.255.255.255\n2002|192.168.41.53|255.255.255.255\n") || strings.Contains(got, "192.168.41.0|") {
+		t.Fatal(got)
+	}
+	g.FriendLAN.Peers[0].Receive = nil
+	if strings.Contains(RenderGNBRouteConf(g), "192.168.41.53") {
+		t.Fatal("stale host grant")
+	}
+}

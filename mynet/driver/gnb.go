@@ -1101,6 +1101,28 @@ func RenderGNBRouteConf(g *domain.GnbIntent) string {
 		}
 	}
 
+	// A granted LAN host is a second /32 behind the peer. GNB uses the
+	// first /32 as its tunnel address, so never emit a grant without it.
+	if g.FriendLAN != nil {
+		for _, peer := range g.FriendLAN.Peers {
+			h, ok := hostOf[peer.NodeID]
+			if !ok || h.ip+"/32" != peer.Host {
+				continue
+			}
+			for _, cidr := range peer.Receive {
+				ip, mask, valid := splitCIDR(cidr)
+				if !valid || mask != "255.255.255.255" || ip == h.ip {
+					continue
+				}
+				key := netKey{peer.NodeID, ip, mask}
+				if !netSeen[key] {
+					netSeen[key] = true
+					nets = append(nets, hostLine{nodeID: peer.NodeID, ip: ip, mask: mask})
+				}
+			}
+		}
+	}
+
 	// ③ 先按 nodeid 分组（同节点主机行+网段行相邻，主机行在前），
 	//    再按 overlay IP 排序：本机置顶，其余同 /24 按 IP 升序、其它网段最后。
 	local := g.Identity.NodeID

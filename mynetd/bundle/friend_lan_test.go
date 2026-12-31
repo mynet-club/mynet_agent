@@ -119,3 +119,26 @@ func TestRememberRetiredLANSwitchNodeKeepsExistingQueueUntouched(t *testing.T) {
 		t.Fatalf("node switch changed old queue: %s err=%v", after, err)
 	}
 }
+
+func TestRetireFriendLANHostOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bundle.json")
+	var prev domain.BundleEnvelope
+	if err := json.Unmarshal(friendLANEnvelope("1001", "rev-20261228120004-1001-001", true, false), &prev); err != nil {
+		t.Fatal(err)
+	}
+	const dst = "192.168.41.53/32"
+	prev.Gnb.FriendLAN.Peers[0].Receive = []string{dst}
+	prev.Network.Routes = append(prev.Network.Routes, domain.OsRoute{Prefix: dst, Dev: prev.Node.Interface})
+	raw, _ := json.Marshal(prev)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rememberRetiredLAN(path, friendLANEnvelope("1001", "rev-20261228120005-1001-001", true, false)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path + ".retired-lan")
+	var got RetiredLAN
+	if err != nil || json.Unmarshal(data, &got) != nil || !reflect.DeepEqual(got.Prefixes, []string{dst}) {
+		t.Fatalf("%s %v", data, err)
+	}
+}

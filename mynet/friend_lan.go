@@ -40,7 +40,7 @@ func retireFriendRoutes(snap *shared.SystemSnapshot, env *domain.BundleEnvelope)
 	for _, dst := range old.Prefixes {
 		prefix, err := netip.ParsePrefix(dst)
 		if err != nil || !prefix.Addr().Is4() || prefix.Masked() != prefix ||
-			(prefix.Bits() != 8 && prefix.Bits() != 16 && prefix.Bits() != 24) {
+			(prefix.Bits() != 8 && prefix.Bits() != 16 && prefix.Bits() != 24 && !(prefix.Bits() == 32 && prefix.Addr().IsPrivate())) {
 			return fmt.Errorf("invalid retired LAN prefix")
 		}
 		if keep[dst] || lookupRouteOwner(dst).dev != dev {
@@ -82,5 +82,9 @@ func recordFriendRoutes(env *domain.BundleEnvelope, applied []RouteOp) error {
 			}
 		}
 	}
-	return bundle.WriteAtomic(path, []byte(env.Gnb.FriendLAN.Stamp+"\n"), 0600)
+	stamp := []byte(env.Gnb.FriendLAN.Stamp + "\n")
+	if err := bundle.WriteAtomic(path, stamp, 0600); err != nil {
+		return err
+	}
+	return bundle.WriteAtomic(filepath.Join(dir, "friend-lan.host-applied"), stamp, 0600)
 }

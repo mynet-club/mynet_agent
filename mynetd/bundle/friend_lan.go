@@ -84,6 +84,17 @@ func rememberRetiredLAN(path string, body []byte) error {
 		}
 	}
 	candidates := make(map[string]bool)
+	// Only retire explicitly received host grants, never the peer tunnel /32.
+	if prev.Gnb.FriendLAN != nil {
+		for _, peer := range prev.Gnb.FriendLAN.Peers {
+			for _, dst := range peer.Receive {
+				p, err := netip.ParsePrefix(dst)
+				if err == nil && p.Bits() == 32 && p.Addr().Is4() && p.Addr().IsPrivate() && dst != peer.Host {
+					candidates[dst] = true
+				}
+			}
+		}
+	}
 	for _, r := range prev.Gnb.Routes {
 		prefix, e := netip.ParsePrefix(r.Prefix)
 		if e == nil && peers[r.NodeID] && prefix.Addr().Is4() && prefix.Masked() == prefix &&

@@ -53,7 +53,7 @@ func renderFriendLAN(g *domain.GnbIntent) (string, error) {
 			for _, cidr := range scope.nets {
 				n, err := netip.ParsePrefix(cidr)
 				if err != nil || !n.Addr().Is4() || !n.Addr().IsPrivate() || n.Masked() != n ||
-					(n.Bits() != 8 && n.Bits() != 16 && n.Bits() != 24) || addr == "0.0.0.0" ||
+					(n.Bits() != 8 && n.Bits() != 16 && n.Bits() != 24 && n.Bits() != 32) || addr == "0.0.0.0" ||
 					(n.Bits() == 8 && n.Addr().As4()[0] != 10) {
 					return "", fmt.Errorf("invalid friend LAN prefix")
 				}
