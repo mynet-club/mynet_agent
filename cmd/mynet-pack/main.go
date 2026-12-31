@@ -598,6 +598,18 @@ func copyShellPayload(s upgrade.PackageBuildSpecV2, root, src string) error {
 		for name, path := range map[string]string{"binary": "MacOS/" + exe, "info": "Info.plist", "icon": "Resources/AppIcon.icns", "seal": "_CodeSignature/CodeResources"} {
 			files[name] = filepath.Join(src, "Contents", path)
 		}
+		optional := map[string]string{
+			"assets_car": "Resources/Assets.car",
+		}
+		if s.Package == "mynet-desktop" {
+			optional["xfer_panel"] = "MacOS/mynet-xfer-panel"
+		}
+		for name, path := range optional {
+			full := filepath.Join(src, "Contents", path)
+			if st, err := os.Stat(full); err == nil && st.Mode().IsRegular() {
+				files[name] = full
+			}
+		}
 	}
 	for name, p := range files {
 		if err := requireRegular(p); err != nil {

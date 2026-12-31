@@ -144,3 +144,61 @@ func TestShellPayloadRejectsTampering(t *testing.T) {
 		}
 	}
 }
+
+func TestShellPayloadSupportsOptionalDarwinSealedFilesAndRejectsUnknown(t *testing.T) {
+	dir := t.TempDir()
+	m := PackageManifestV2{
+		Package: "mynet-desktop",
+		BuildID: "b",
+		Version: "1.0.0",
+		Target:  PackageTargetV2{OS: "darwin"},
+		Install: InstallDirectiveV2{MinUpdaterVersion: "1.1.8"},
+		Files:   map[string]string{"meta/shell-identity.json": "meta"},
+	}
+	for key := range shellFiles("darwin", "mynet-desktop") {
+		f := filepath.Join(dir, "shell", key)
+		if err := putAtomicV2(f, []byte(key), 0644); err != nil {
+			t.Fatal(err)
+		}
+		m.Files["shell/"+key], _ = fileSHA256Hex(f)
+	}
+	for key := range optionalShellFiles("darwin", "mynet-desktop") {
+		f := filepath.Join(dir, "shell", key)
+		if err := putAtomicV2(f, []byte("opt-"+key), 0644); err != nil {
+			t.Fatal(err)
+		}
+		m.Files["shell/"+key], _ = fileSHA256Hex(f)
+	}
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(dir, "MANIFEST.json"), b, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(dir, "stage")
+	if err := materializeShell(dir, stage, "darwin", "mynet-desktop", ReleaseV2{BuildID: "b", Version: "1.0.0"}); err != nil {
+		t.Fatalf("optional darwin files rejected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, "Contents/Resources/Assets.car")); err != nil {
+		t.Fatalf("missing Assets.car: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(stage, "Contents/MacOS/mynet-xfer-panel"))
+	if err != nil {
+		t.Fatalf("missing mynet-xfer-panel: %v", err)
+	}
+	if info.Mode().Perm()&0111 == 0 {
+		t.Fatalf("mynet-xfer-panel must be executable, got %o", info.Mode().Perm())
+	}
+
+	// Reject unknown extra file in shell/.
+	f := filepath.Join(dir, "shell", "evil")
+	if err := putAtomicV2(f, []byte("evil"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m.Files["shell/evil"], _ = fileSHA256Hex(f)
+	b, _ = json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(dir, "MANIFEST.json"), b, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := materializeShell(dir, filepath.Join(dir, "stage-evil"), "darwin", "mynet-desktop", ReleaseV2{BuildID: "b", Version: "1.0.0"}); err == nil {
+		t.Fatal("accepted unknown shell file")
+	}
+}

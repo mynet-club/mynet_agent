@@ -46,6 +46,20 @@ func shellFiles(platform, product string) map[string]string {
 	}
 	return map[string]string{"binary": "Contents/MacOS/" + exe, "info": "Contents/Info.plist", "icon": "Contents/Resources/AppIcon.icns", "seal": "Contents/_CodeSignature/CodeResources"}
 }
+
+func optionalShellFiles(platform, product string) map[string]string {
+	if platform != "darwin" {
+		return nil
+	}
+	opts := map[string]string{
+		"assets_car": "Contents/Resources/Assets.car",
+	}
+	if product == "mynet-desktop" {
+		opts["xfer_panel"] = "Contents/MacOS/mynet-xfer-panel"
+	}
+	return opts
+}
+
 func shellFile(base, rel string) string {
 	if rel == "" {
 		return base
@@ -61,8 +75,33 @@ func materializeShell(dir, dst, platform, product string, r ReleaseV2) error {
 	if err = json.Unmarshal(raw, &m); err != nil {
 		return err
 	}
-	files := shellFiles(platform, product)
-	if !isShell(product) || m.Package != product || m.BuildID != r.BuildID || m.Version != r.Version || m.Target.OS != platform || m.Install.MinUpdaterVersion != "1.1.8" || len(m.Files) != len(files)+1 || m.Files["meta/shell-identity.json"] == "" {
+	required := shellFiles(platform, product)
+	optional := optionalShellFiles(platform, product)
+	if !isShell(product) || m.Package != product || m.BuildID != r.BuildID || m.Version != r.Version || m.Target.OS != platform || m.Install.MinUpdaterVersion != "1.1.8" || m.Files["meta/shell-identity.json"] == "" {
+		return errors.New("not a full signed shell package")
+	}
+	files := make(map[string]string, len(required)+len(optional))
+	for key, rel := range required {
+		if m.Files["shell/"+key] == "" {
+			return errors.New("not a full signed shell package")
+		}
+		files[key] = rel
+	}
+	for manifestPath := range m.Files {
+		if manifestPath == "meta/shell-identity.json" {
+			continue
+		}
+		if !strings.HasPrefix(manifestPath, "shell/") {
+			return errors.New("not a full signed shell package")
+		}
+		key := strings.TrimPrefix(manifestPath, "shell/")
+		if _, ok := required[key]; ok {
+			continue
+		}
+		if rel, ok := optional[key]; ok {
+			files[key] = rel
+			continue
+		}
 		return errors.New("not a full signed shell package")
 	}
 	for key, rel := range files {
@@ -75,7 +114,7 @@ func materializeShell(dir, dst, platform, product string, r ReleaseV2) error {
 			return err
 		}
 		mode := os.FileMode(0644)
-		if key == "binary" {
+		if key == "binary" || key == "xfer_panel" {
 			mode = 0755
 		}
 		if err = putAtomicV2(target, b, mode); err != nil {
