@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1401,6 +1402,7 @@ func RenderGNBNodeConfFromBundle(b *domain.VPNBundle) string {
 // Link 为兼容字段：direct / relay / local / offline / unknown；
 // ConnectionStatus 为统一双状态模型标准枚举：direct / relay / disconnected / connecting / unknown / local。
 type PeerLink struct {
+	DirectEndpoint4  netip.Addr `json:"-"`
 	ProxyStale       bool
 	ProxyRecovering  bool
 	ProxyIngressOpen *bool
@@ -1419,14 +1421,18 @@ type PeerLink struct {
 
 // GnbPeerLinks returns no links for missing, unreadable or incompatible maps.
 func GnbPeerLinks(confDir string) map[int64]PeerLink {
-	d := NewGNBDriver(0)
-	d.ConfDir = confDir
-	peers, err := d.GetAllPeers()
-	if err != nil || len(peers) == 0 {
+	snap, err := gnbmap.Read(filepath.Join(confDir, "gnb.map"))
+	if err != nil || len(snap.Nodes) == 0 {
 		return nil
 	}
-	m := make(map[int64]PeerLink, len(peers))
-	for _, p := range peers {
+	m := make(map[int64]PeerLink, len(snap.Nodes))
+	now := time.Now().Unix()
+	for _, n := range snap.Nodes {
+		p := mapPeer(n, snap.LocalID, now)
+		var endpoint netip.Addr
+		if p.ConnectionType == "direct_ipv4" && n.LatencyUS > 0 && n.Endpoint4.IsPrivate() && n.Received4 <= now {
+			endpoint = n.Endpoint4
+		}
 		link := linkFromStatus(p)
 		var confirmed *int64
 		if !p.LastSeen.IsZero() {
@@ -1434,6 +1440,7 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 			confirmed = &ts
 		}
 		m[p.NodeID] = PeerLink{
+			DirectEndpoint4:  endpoint,
 			ProxyStale:       p.ProxyStale,
 			ProxyRecovering:  p.ProxyRecovering,
 			ProxyIngressOpen: p.ProxyIngressOpen,

@@ -29,6 +29,7 @@ func fixture(l layout) []byte {
 	put(start+16, 1<<45)
 	copy(b[start+28:], []byte{10, 1, 2, 3})
 	b[start+l.ipv6+15] = 1
+	copy(b[start+90:], []byte{0x23, 0x38, 192, 168, 1, 22})
 	f := start + 2320
 	if l.stride == 3424 {
 		f -= 56
@@ -67,7 +68,7 @@ func TestMapABI(t *testing.T) {
 			t.Fatal(s, err)
 		}
 		p := s.Nodes[0]
-		if p.ID != 7 || p.In != 1<<42 || p.Out != 1<<45 || p.IPv4.String() != "10.1.2.3" || p.IPv6.String() != "::1" || p.Flags != 0x504 || p.LatencyUS != 1500 || p.Received4 != 23 || p.Received6 != 45 || p.RelayReceived != 55 {
+		if p.Endpoint4.String() != "192.168.1.22" || p.ID != 7 || p.In != 1<<42 || p.Out != 1<<45 || p.IPv4.String() != "10.1.2.3" || p.IPv6.String() != "::1" || p.Flags != 0x504 || p.LatencyUS != 1500 || p.Received4 != 23 || p.Received6 != 45 || p.RelayReceived != 55 {
 			t.Fatal(p)
 		}
 	}
@@ -118,5 +119,15 @@ func TestMapChanged(t *testing.T) {
 	b := fixture(l)
 	if _, err := l.read(&changing{bytes.NewReader(b), 0}, uint64(len(b))); err != ErrChanged {
 		t.Fatal(err)
+	}
+}
+
+func TestForcedRelayHidesLANEndpoint(t *testing.T) {
+	l := nativeLayout()
+	b := fixture(l)
+	b[start+441], b[start+437] = 2, 2
+	s, err := l.read(bytes.NewReader(b), uint64(len(b)))
+	if err != nil || s.Nodes[0].Endpoint4.IsValid() {
+		t.Fatalf("forced relay retained a LAN endpoint: %v", err)
 	}
 }

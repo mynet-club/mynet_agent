@@ -74,3 +74,27 @@ func readLANStatus(st *NodeStatus, r io.Reader, now int64, enabled bool) {
 		p.LANEndpoint = net.JoinHostPort(addr.String(), strconv.Itoa(int(port)))
 	}
 }
+
+// A LAN neighbour alone says nothing about the endpoint carrying the link.
+func onConnectedLAN(ip net.IP, nets []*net.IPNet) bool {
+	if ip.To4() == nil || !ip.IsPrivate() {
+		return false
+	}
+	matches := 0
+	for _, network := range nets {
+		ones, bits := network.Mask.Size()
+		if bits != 32 || ones < 8 || ones > 30 || !network.Contains(ip) {
+			continue
+		}
+		base := network.IP.Mask(network.Mask)
+		broadcast := make(net.IP, net.IPv4len)
+		for i := range broadcast {
+			broadcast[i] = base[i] | ^network.Mask[i]
+		}
+		if ip.Equal(network.IP) || ip.Equal(base) || ip.Equal(broadcast) {
+			return false
+		}
+		matches++
+	}
+	return matches == 1
+}

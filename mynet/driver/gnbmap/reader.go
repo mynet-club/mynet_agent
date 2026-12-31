@@ -22,6 +22,7 @@ type Snapshot struct {
 }
 
 type Node struct {
+	Endpoint4                           netip.Addr `json:"-"`
 	ID, In, Out                         uint64
 	IPv4, IPv6                          netip.Addr
 	Flags                               uint32
@@ -130,11 +131,11 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 	if l.stride == 3412 {
 		latency = 12
 	}
-	var buf [60]byte
+	var buf [96]byte
 	seen := make(map[uint64]bool, len(result.Nodes))
 	for i := range result.Nodes {
 		base := int64(h.start) + int64(i*l.stride)
-		if _, err := r.ReadAt(buf[:l.ipv6+16], base); err != nil {
+		if _, err := r.ReadAt(buf[:], base); err != nil {
 			return Snapshot{}, err
 		}
 		p := &result.Nodes[i]
@@ -145,6 +146,24 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 		seen[p.ID] = true
 		p.IPv4 = netip.AddrFrom4([4]byte(buf[28:]))
 		p.IPv6 = netip.AddrFrom16([16]byte(buf[l.ipv6:]))
+		// sockaddr_in follows the aligned sockaddr_in6 on the supported ABIs.
+		// Keep this address local to the status projection, never the peer JSON.
+		if binary.BigEndian.Uint16(buf[90:92]) != 0 {
+			ip := netip.AddrFrom4([4]byte(buf[92:96]))
+			if ip.IsPrivate() {
+				// The packed i386 ABI aligns the route array on four bytes.
+				mode := int64(441)
+				if l.stride == 3412 {
+					mode = 437
+				}
+				if _, err := r.ReadAt(buf[:1], base+mode); err != nil {
+					return Snapshot{}, err
+				}
+				if buf[0]&2 == 0 {
+					p.Endpoint4 = ip
+				} // GNB_NODE_RELAY_FORCE
+			}
+		}
 		flags := base + int64(l.flags)
 		if _, err := r.ReadAt(buf[:latency+24], flags); err != nil {
 			return Snapshot{}, err

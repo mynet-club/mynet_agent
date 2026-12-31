@@ -105,6 +105,7 @@ type IndexNodeRow struct {
 // ConnectionStatus/LocalNodeID/LastConfirmedAt/ObservedAt 为双状态模型标准字段，
 // Link/LatencyMs 保留向后兼容。
 type PeerRow struct {
+	LANDirect     bool   `json:"lan_direct,omitempty"`
 	LANVerifiedAt int64  `json:"lan_verified_at,omitempty"`
 	LANEndpoint   string `json:"lan_endpoint,omitempty"`
 	LANInterface  string `json:"lan_interface,omitempty"`
@@ -169,6 +170,11 @@ func ComputeNodeStatus() NodeStatus {
 	if st.ProcessUp && st.TunUp && st.Driver == "gnb" && st.NodeID != "" {
 		st.TransportObserved = true
 		attachUTCTransport(&st)
+		for i := range st.Peers {
+			if st.Peers[i].Transport != "" {
+				st.Peers[i].LANDirect = false
+			}
+		}
 		attachLANNeighbors(&st)
 	}
 	return st
@@ -194,6 +200,7 @@ func defaultProbe() statusProbe {
 
 // PeerLinkInfo 本地网界面的对端链路态（脱敏后的最小子集）。
 type PeerLinkInfo struct {
+	LANDirect        bool
 	Link             string
 	ConnectionStatus string
 	Overlay          string
@@ -209,8 +216,15 @@ func gnbPeerLinksOf(confDir string) map[int64]PeerLinkInfo {
 		return nil
 	}
 	m := make(map[int64]PeerLinkInfo, len(raw))
+	var nets []*net.IPNet
+	loaded := false
 	for id, p := range raw {
+		if !loaded && p.DirectEndpoint4.IsValid() {
+			nets = localConnectedCIDRs()
+			loaded = true
+		}
 		m[id] = PeerLinkInfo{
+			LANDirect:        onConnectedLAN(net.IP(p.DirectEndpoint4.AsSlice()), nets),
 			Link:             p.Link,
 			ConnectionStatus: p.ConnectionStatus,
 			Overlay:          p.Overlay,
@@ -545,6 +559,7 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 		}
 		if row.ConnectionStatus == "direct" && l.LatencyMs > 0 {
 			row.LatencyMs = int(l.LatencyMs)
+			row.LANDirect = l.LANDirect && !st.ConfigMismatch && st.ProcessUp && st.TunUp
 		} else {
 			row.LatencyMs = 0
 		}

@@ -43,3 +43,16 @@ func TestReadLANStatusEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectedLANEndpoint(t *testing.T) {
+	n := &net.IPNet{IP: net.ParseIP("192.168.1.20"), Mask: net.CIDRMask(24, 32)}
+	for _, ip := range []string{"192.168.1.0", "192.168.1.20", "192.168.1.255", "192.168.2.1", "8.8.8.8", ""} {
+		if onConnectedLAN(net.ParseIP(ip), []*net.IPNet{n}) {
+			t.Fatalf("false LAN match %s", ip)
+		}
+	}
+	ip := net.ParseIP("192.168.1.21")
+	if !onConnectedLAN(ip, []*net.IPNet{n}) || onConnectedLAN(ip, []*net.IPNet{n, n}) {
+		t.Fatal("expected a unique on-link endpoint")
+	}
+}
