@@ -170,6 +170,22 @@ func RenderV3Config(refs Refs, edgeCandidates []string, peers []PeerSummary) (st
 
 // RenderV3ControlConfig keeps each Ctrl endpoint paired with its configured pin.
 func RenderV3ControlConfig(refs Refs, edgeCandidates, pins []string, peers []PeerSummary) (string, error) {
+	return renderControl(refs, edgeCandidates, pins, peers, nil)
+}
+
+// RenderLocalControlConfig skips occupied loopback ports for new peers only.
+// Explicit bindings remain stable across restarts. The child owns the final bind.
+func RenderLocalControlConfig(refs Refs, edgeCandidates, pins []string, peers []PeerSummary) (string, error) {
+	return renderControl(refs, edgeCandidates, pins, peers, func(port int) bool {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		if err != nil {
+			return false
+		}
+		return conn.Close() == nil
+	})
+}
+
+func renderControl(refs Refs, edgeCandidates, pins []string, peers []PeerSummary, available func(int) bool) (string, error) {
 	if err := validateRefs(refs); err != nil {
 		return "", err
 	}
@@ -258,8 +274,11 @@ func RenderV3ControlConfig(refs Refs, edgeCandidates, pins []string, peers []Pee
 
 		bind := strings.TrimSpace(peer.UDPBind)
 		if bind == "" {
-			for reserved[nextPort] {
+			for reserved[nextPort] || (available != nil && !available(nextPort)) {
 				nextPort++
+				if nextPort >= defaultUDPBindBase+4*maxV3Peers {
+					return "", errors.New("UTC 本机 UDP 端口已占用")
+				}
 			}
 			bind = fmt.Sprintf("127.0.0.1:%d", nextPort)
 			nextPort++

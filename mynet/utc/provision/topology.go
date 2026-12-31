@@ -4,10 +4,10 @@ import "strconv"
 
 // ApprovedAdditions plans a background update, never a registration, removal
 // or override of user intent. Existing routes stay in the caller's order.
-// An omitted effective row cannot authorize a new peer. An explicit denial of
+// Cross-account peers need explicit server confirmation. An explicit denial of
 // an existing peer blocks rewriting the snapshot until it is reconciled.
 func (cfg Topology) ApprovedAdditions(existing []uint64, active []Effective, optedOut func(uint64) bool) []Peer {
-	if !validID(cfg.Node) || cfg.Transport != cfg.Node || len(existing) == 0 || optedOut == nil {
+	if !validID(cfg.Node) || cfg.Transport != cfg.Node || optedOut == nil {
 		return nil
 	}
 	self, _ := strconv.ParseUint(cfg.Node, 10, 64)
@@ -42,7 +42,8 @@ func (cfg Topology) ApprovedAdditions(existing []uint64, active []Effective, opt
 			delete(pending, peer.ID)
 			continue
 		}
-		if allowed[strconv.FormatUint(peer.ID, 10)] && !optedOut(peer.ID) {
+		enabled, listed := allowed[strconv.FormatUint(peer.ID, 10)]
+		if (enabled || (!listed && peer.RemoteEnabled)) && !optedOut(peer.ID) {
 			added = append(added, peer)
 		}
 	}

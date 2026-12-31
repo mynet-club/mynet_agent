@@ -123,3 +123,20 @@ func TestPairRejectsLateResponseAfterIdentityChanges(t *testing.T) {
 		t.Fatalf("late response must be discarded after identity change, got %v", err)
 	}
 }
+
+func TestRemotePeerConfirmation(t *testing.T) {
+	cfg := Topology{Node: "101", Transport: "101", Peers: []Peer{{ID: 202}, {ID: 303, RemoteEnabled: true}}}
+	active := []Effective{{ID: "101", Enabled: true}}
+	check := func(rows []Effective, off bool, want int) {
+		t.Helper()
+		got := cfg.ApprovedAdditions([]uint64{202}, rows, func(id uint64) bool { return off && id == 303 })
+		if len(got) != want {
+			t.Fatalf("unexpected additions: %v", got)
+		}
+	}
+	check(active, false, 1)
+	check(active, true, 0)
+	check(append(active, Effective{ID: "303"}), false, 0)
+	cfg.Peers[1].RemoteEnabled = false
+	check(active, false, 0)
+}

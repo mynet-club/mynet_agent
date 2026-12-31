@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynet/utc/provision"
 	"github.com/mynet-club/mynet_agent/mynetd/localapi"
 )
 
@@ -36,6 +37,17 @@ func TestUTCBridgeLaravel(t *testing.T) {
 	}
 	defer os.RemoveAll(home)
 	t.Setenv("MYNET_HOME", home)
+	t.Setenv("MYNET_PREFIX", home)
+	if err := os.MkdirAll(filepath.Join(home, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "bin", "utcd"), exe, 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("MYNET_UTC_CONFIG", "")
 	t.Setenv("MYNET_UTC_REFS", "")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -68,7 +80,8 @@ func TestUTCBridgeLaravel(t *testing.T) {
 	}
 	var payload struct {
 		Bundle localapi.UTCEnrollInstallRequest
-		Sync   localapi.UTCSyncRequest
+		Sync   provision.Topology
+		Active json.RawMessage
 	}
 	if err = json.NewDecoder(response).Decode(&payload); err != nil {
 		t.Fatal(err)
@@ -106,11 +119,33 @@ func TestUTCBridgeLaravel(t *testing.T) {
 		t.Fatal(resp.Status)
 	}
 
-	status, err := mgr.Sync(payload.Sync)
-	if err != nil {
-		t.Fatal(err)
+	defer mgr.Stop()
+	cloud := provision.Client{Node: payload.Sync.Node, Context: ctx, Current: func() bool { return ctx.Err() == nil },
+		Call: func(method, path string, body any) ([]byte, int, error) {
+			if method != "GET" {
+				t.Fatal("unexpected write")
+			}
+			var data any
+			switch path {
+			case "/api/v1/utc/client-config?node_id=" + payload.Sync.Node:
+				data = payload.Sync
+			case "/api/v1/utc/acceleration":
+				data = payload.Active
+			default:
+				t.Fatal("unexpected cloud path")
+			}
+			raw, e := json.Marshal(map[string]any{"success": true, "data": data})
+			return raw, 200, e
+		}}
+	if !mgr.firstProjection() || mgr.Status().Configured {
+		t.Fatal("expected first projection")
 	}
-	if !status.Configured || len(status.Peers) != 1 {
+	mgr.refreshClient(cloud)
+	for deadline := time.Now().Add(4 * time.Second); !mgr.Status().Running && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	status := mgr.Status()
+	if !status.Running || !status.Enabled || !status.Configured || len(status.Peers) != 1 || status.Peers[0].TransportID != 102 {
 		t.Fatal("missing configured peer")
 	}
 	conf, err := os.ReadFile(utcConfigPath())

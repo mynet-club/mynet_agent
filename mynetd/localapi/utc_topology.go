@@ -20,7 +20,10 @@ func (s *Server) UTCClient(ctx context.Context, node string, active func() bool)
 		current, _ := s.mcpRequireCredential()
 		return ctx.Err() == nil && active() && current != nil && current.UserID == cred.UserID && current.TenantID == cred.TenantID
 	}, Call: func(method, path string, body any) ([]byte, int, error) {
-		if method != http.MethodGet || (path != "/api/v1/utc/client-config?node_id="+node && path != "/api/v1/utc/acceleration") {
+		read := method == http.MethodGet && (path == "/api/v1/utc/client-config?node_id="+node || path == "/api/v1/utc/acceleration")
+		fields, _ := body.(map[string]string)
+		renew := method == http.MethodPost && path == "/api/v1/utc/client-enroll" && len(fields) == 2 && fields["node_id"] == node && fields["csr_pem"] != ""
+		if !read && !renew {
 			return nil, 403, provision.ErrAccount
 		}
 		return s.mcpCloudCall(ctx, cred, method, path, body)

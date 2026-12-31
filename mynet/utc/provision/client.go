@@ -31,8 +31,9 @@ type Topology struct {
 }
 
 type Peer struct {
-	Name string `json:"name"`
-	ID   uint64 `json:"transport_id"`
+	RemoteEnabled bool   `json:"remote_enabled,omitempty"`
+	Name          string `json:"name"`
+	ID            uint64 `json:"transport_id"`
 }
 type Effective struct {
 	ID      string `json:"transport_id"`
@@ -165,7 +166,8 @@ type Identity interface {
 	Install(enrollment.UTCEnrollInstallRequest) error
 }
 
-func (m Client) enroll(host Identity) error {
+// EnsureIdentity installs only the local identity. It never changes switches or pairs.
+func (m Client) EnsureIdentity(host Identity) error {
 	ready, e := host.Ready()
 	if e != nil || ready {
 		return e
@@ -222,7 +224,7 @@ func (m Client) Open(host Identity, peer string) (Topology, error) {
 	if !m.current() {
 		return Topology{}, ErrAccount
 	}
-	if e = m.enroll(host); e != nil {
+	if e = m.EnsureIdentity(host); e != nil {
 		return Topology{}, e
 	}
 	if e = m.enableAndPair(peer); e != nil {

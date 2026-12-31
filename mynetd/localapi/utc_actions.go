@@ -15,7 +15,7 @@ import (
 )
 
 // UTCActionClient is only used by the explicit local action handler. Background
-// notifications keep the read-only UTCClient capability.
+// notifications cannot change switches or pair approvals.
 func (s *Server) UTCActionClient(ctx context.Context, node, tenant string, active func() bool) (provision.Client, error) {
 	first, _ := s.mcpRequireCredential()
 	if first == nil || first.UserID == "" || tenant == "" || first.TenantID != tenant || !active() {

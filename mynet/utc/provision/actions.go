@@ -167,7 +167,7 @@ func (m Client) Execute(a Action, h ActionHost) (out Outcome, err error) {
 		}()
 	}
 	if a.Operation != "revoke" {
-		if err = m.enroll(h); err != nil {
+		if err = m.EnsureIdentity(h); err != nil {
 			return out, err
 		}
 		if !m.current() {
