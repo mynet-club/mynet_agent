@@ -43,6 +43,7 @@ type Config struct {
 }
 
 type Server struct {
+	remoteMCP       atomic.Pointer[remoteNode]
 	deviceReads     accelerationDeviceReads
 	bindingRevision atomic.Uint64
 	notifications   notificationCache
@@ -198,7 +199,8 @@ func (s *Server) routes() {
 	s.registerAccelerationRoutes()
 	s.registerUTCRoutes()
 	s.registerUTCRelayRoutes()
-	s.registerKBRoutes()                 // tips-kb 知识库只读透出（/api/v1/kb/tips-kb.json）
+	s.registerKBRoutes() // tips-kb 知识库只读透出（/api/v1/kb/tips-kb.json）
+	s.mux.HandleFunc("/api/v1/remote-mcp", s.remoteBridge)
 	s.registerMCPRoutes()                // 本机 MCP Streamable HTTP（/mcp，复用现有 Web 监听并下沉 BYO 本机工具）
 	s.registerAssistantOperationRoutes() // AS04 可信确认与操作执行面（/api/v1/assistant/operations/*）
 	s.registerShareRoutes()              // M3：本机共享文件夹配置/启停/挂载

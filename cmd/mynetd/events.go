@@ -50,12 +50,13 @@ var eventToOp = map[string]string{
 // （跨驱动路由互相污染）。同一时刻只允许一个在跑，后来的直接丢弃并记日志：
 // 事件语义是「有变化，去刷新」，不是「刷新 N 次」，合并是安全的。
 type eventDispatcher struct {
-	jobs     *lifecycle.Tasks
-	initJobs sync.Once
-	exec     func(argv []string) (string, string, error)
-	nodeID   string
-	inFlight atomic.Bool
-	logf     func(format string, args ...any)
+	remoteMCP func(context.Context, string, string) error
+	jobs      *lifecycle.Tasks
+	initJobs  sync.Once
+	exec      func(argv []string) (string, string, error)
+	nodeID    string
+	inFlight  atomic.Bool
+	logf      func(format string, args ...any)
 
 	// pull / report 构成 command_queued 的完整链路。
 	// 二者可为 nil（未配 gateway 或无节点身份），此时 command_queued 明确记日志说明缺什么，
@@ -570,6 +571,16 @@ func (d *eventDispatcher) executeOne(ctx context.Context, cmd pendingCommand) {
 		return
 	}
 
+	if d.remoteMCP != nil && (cmd.Command == "mynet.mcp.enable" || cmd.Command == "mynet.mcp.disable" || cmd.Command == "mynet.mcp.receipt") {
+		session, _ := cmd.Params["session"].(string)
+		err := d.remoteMCP(ctx, cmd.Command, session)
+		res := commands.Result{ID: id, OK: err == nil}
+		if err != nil {
+			res.Error = "远程调试请求未完成，请检查授权、设备版本和组网状态"
+		}
+		d.reportResult(ctx, res)
+		return
+	}
 	op, ok := commands.OpFromBackCommand(cmd.Command)
 	if !ok {
 		d.logf("command: 后端下发了 agent 不认识的命令 %q（id=%s）—— 按失败回报，不静默忽略",

@@ -593,6 +593,14 @@ func runAgent(ctx context.Context) {
 			hb.ops = boundExec
 			dispatcher := newEventDispatcher(nodeID, boundExec, pull, report)
 			dispatcher.jobs = jobs
+			dispatcher.remoteMCP = api.AttachRemoteMCP(nodeCtx, nodeID, current, remoteCommandsAllowed,
+				func(ctx context.Context, raw []byte) ([]byte, error) {
+					code, body, err := bc.do(ctx, "POST", "/api/v1/node/remote-mcp", raw)
+					if err != nil || code != 200 {
+						return nil, fmt.Errorf("remote MCP authorization unavailable (%d)", code)
+					}
+					return body, nil
+				})
 			if !*flagOnce {
 				dispatcher.syncApprovedUTC = func() { utcMgr.refreshApproved(nodeCtx, api, nodeID) }
 			}
