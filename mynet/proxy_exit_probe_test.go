@@ -348,3 +348,104 @@ func TestExitPriorityAndIngressRecovery(t *testing.T) {
 	peers[11] = p
 	check(1)
 }
+
+func TestExitProbeFastPathZeroFallbackAndSlowPathDeadlockRecovery(t *testing.T) {
+	setupExitProbeHome(t)
+	origLinks := gnbExitPeerLinks
+	origFallback := exitFallbackProbe
+	t.Cleanup(func() {
+		gnbExitPeerLinks = origLinks
+		exitFallbackProbe = origFallback
+		resetExitFallbackCache()
+	})
+
+	now := time.Now()
+	exits := []domain.ProxyExit{
+		{NodeID: "11", Via: "10.182.236.180", Order: 1, Enabled: true},
+		{NodeID: "22", Via: "10.182.236.188", Order: 2, Enabled: true},
+		{NodeID: "33", Via: "10.182.236.193", Order: 3, Enabled: true},
+	}
+
+	// 1. Fast Path：至少 1 个出口在 gnb.map 可达时，必须 0 次调用 fallback，即使主出口 ProxyStale。
+	fallbackCalls := 0
+	exitFallbackProbe = func(ip string, _ time.Duration) (bool, float64) {
+		fallbackCalls++
+		return true, 12.5
+	}
+	peers := map[int64]driver.PeerLink{
+		11: {NodeID: 11, Overlay: "10.182.236.180", Link: "direct", LastPing: now, ProxyStale: true},
+		22: {NodeID: 22, Overlay: "10.182.236.188", Link: "direct", LastPing: now},
+		33: {NodeID: 33, Overlay: "10.182.236.193", Link: "direct", LastPing: now, ProxyStale: true},
+	}
+	gnbExitPeerLinks = func(string) map[int64]driver.PeerLink { return peers }
+	sum := ProbeMultiExits(exits, now)
+	if fallbackCalls != 0 || !sum.HasActiveExit || sum.ActiveOrder != 2 {
+		t.Fatalf("fast path expected 0 fallback calls and active order 2, got calls=%d sum=%+v", fallbackCalls, sum)
+	}
+
+	// 2. 全员不可达（3 台全 ProxyStale/stale，但其中 11 明确 ingress closed，22/33 实际可 ping 通）：
+	//    11 不得被绕过；22/33 通过 Slow Path 恢复，且 15s 内重复探测命中缓存不再调 fallback。
+	closed := false
+	peers = map[int64]driver.PeerLink{
+		11: {NodeID: 11, Overlay: "10.182.236.180", Link: "direct", LastPing: now, ProxyIngressOpen: &closed},
+		22: {NodeID: 22, Overlay: "10.182.236.188", Link: "direct", LastPing: now.Add(-90 * time.Second)},
+		33: {NodeID: 33, Overlay: "10.182.236.193", Link: "direct", LastPing: now, ProxyStale: true},
+	}
+	probedIPs := map[string]int{}
+	exitFallbackProbe = func(ip string, _ time.Duration) (bool, float64) {
+		fallbackCalls++
+		probedIPs[ip]++
+		return true, 24.3
+	}
+	sum = ProbeMultiExits(exits, now)
+	if !sum.HasActiveExit || sum.ActiveOrder != 2 || sum.TotalReachable != 2 {
+		t.Fatalf("slow path recovery failed: %+v", sum)
+	}
+	if probedIPs["10.182.236.180"] != 0 {
+		t.Fatalf("ingress closed exit must not be probed: %+v", probedIPs)
+	}
+	if sum.Entries[1].Method != "gnb_map+ping" || sum.Entries[1].RTTMs != 24.3 {
+		t.Fatalf("expected gnb_map+ping method, got %+v", sum.Entries[1])
+	}
+	callsAfterFirst := fallbackCalls
+	// 10s 内连续探测 5 次必须全部走缓存，0 额外 ping。
+	for i := 1; i <= 5; i++ {
+		s2 := ProbeMultiExits(exits, now.Add(time.Duration(i*2)*time.Second))
+		if !s2.HasActiveExit || s2.ActiveOrder != 2 {
+			t.Fatalf("cached recovery lost at tick %d: %+v", i, s2)
+		}
+	}
+	if fallbackCalls != callsAfterFirst {
+		t.Fatalf("expected cached fallback within TTL, calls grew %d -> %d", callsAfterFirst, fallbackCalls)
+	}
+
+	// 3. 真断网退避节流：全部 ping 不通时，15s 冷却 -> 30s 退避，绝不刷 CPU。
+	resetExitFallbackCache()
+	fallbackCalls = 0
+	exitFallbackProbe = func(ip string, _ time.Duration) (bool, float64) {
+		fallbackCalls++
+		return false, 0
+	}
+	t0 := now.Add(5 * time.Minute)
+	if s := ProbeMultiExits(exits, t0); s.HasActiveExit {
+		t.Fatalf("expected unreachable when all pings fail: %+v", s)
+	}
+	if fallbackCalls != 2 { // 22 和 33（11 是 ingress closed）
+		t.Fatalf("expected 2 initial probes, got %d", fallbackCalls)
+	}
+	// 10s 后仍在 15s 退避期，不能再发包。
+	ProbeMultiExits(exits, t0.Add(10*time.Second))
+	if fallbackCalls != 2 {
+		t.Fatalf("expected throttled within 15s backoff, got %d", fallbackCalls)
+	}
+	// 16s 后允许第 2 轮探测，退避翻倍为 30s。
+	ProbeMultiExits(exits, t0.Add(16*time.Second))
+	if fallbackCalls != 4 {
+		t.Fatalf("expected 2nd probe after 15s, got %d", fallbackCalls)
+	}
+	// 再过 20s（距第 2 轮 < 30s）必须继续节流。
+	ProbeMultiExits(exits, t0.Add(36*time.Second))
+	if fallbackCalls != 4 {
+		t.Fatalf("expected throttled within 30s backoff, got %d", fallbackCalls)
+	}
+}

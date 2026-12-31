@@ -7,8 +7,12 @@ package mynet
 // 读取本地 gnb.map 和 WireGuard 握手记录。仅后台探测循环写入结果。
 
 import (
+	"context"
 	"encoding/json"
+	"math"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -177,6 +181,9 @@ func probeGnbExit(id int64, via string, now time.Time, links map[int64]driver.Pe
 	if !ok {
 		res.Error = "driver peer not found"
 		return res, true // 有 gnb 表但没这个出口
+	}
+	if res.Target == "" && strings.TrimSpace(pl.Overlay) != "" {
+		res.Target = strings.TrimSpace(pl.Overlay)
 	}
 	res.Recovering = pl.ProxyRecovering
 	res.Link = pl.Link
@@ -363,12 +370,119 @@ func LoadExitProbeResult() (ExitProbeResult, bool) {
 	return res, true
 }
 
+const (
+	exitFallbackSuccessTTL = 15 * time.Second
+	exitFallbackMinBackoff = 15 * time.Second
+	exitFallbackMaxBackoff = 60 * time.Second
+	exitFallbackTimeout    = 800 * time.Millisecond
+)
+
+type exitFallbackEntry struct {
+	target    string
+	until     time.Time
+	backoff   time.Duration
+	reachable bool
+	rttMs     float64
+}
+
+var (
+	exitFallbackMu    sync.Mutex
+	exitFallbackCache = map[string]exitFallbackEntry{}
+	// exitFallbackProbe 单包短超时兜底探测，仅在 gnb.map 快路径判定全员不可达时按冷却窗口调用。
+	exitFallbackProbe = defaultExitFallbackPing
+)
+
+func resetExitFallbackCache() {
+	exitFallbackMu.Lock()
+	exitFallbackCache = map[string]exitFallbackEntry{}
+	exitFallbackMu.Unlock()
+}
+
+func clearExitFallbackNode(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	exitFallbackMu.Lock()
+	delete(exitFallbackCache, nodeID)
+	exitFallbackMu.Unlock()
+}
+
+func probeExitFallbackCached(nodeID, target string, now time.Time) (bool, float64) {
+	target = strings.TrimSpace(target)
+	if net.ParseIP(target) == nil {
+		return false, 0
+	}
+	key := strings.TrimSpace(nodeID)
+	if key == "" {
+		key = target
+	}
+	exitFallbackMu.Lock()
+	cached, ok := exitFallbackCache[key]
+	if ok && cached.target == target && now.Before(cached.until) {
+		exitFallbackMu.Unlock()
+		return cached.reachable, cached.rttMs
+	}
+	backoff := cached.backoff
+	if backoff < exitFallbackMinBackoff {
+		backoff = exitFallbackMinBackoff
+	}
+	probeFn := exitFallbackProbe
+	exitFallbackMu.Unlock()
+
+	if probeFn == nil {
+		return false, 0
+	}
+	okPing, rttMs := probeFn(target, exitFallbackTimeout)
+
+	next := exitFallbackEntry{
+		target:    target,
+		reachable: okPing,
+		rttMs:     rttMs,
+	}
+	if okPing {
+		next.until = now.Add(exitFallbackSuccessTTL)
+		next.backoff = exitFallbackMinBackoff
+	} else {
+		next.until = now.Add(backoff)
+		next.backoff = min(backoff*2, exitFallbackMaxBackoff)
+	}
+	exitFallbackMu.Lock()
+	exitFallbackCache[key] = next
+	exitFallbackMu.Unlock()
+	return okPing, rttMs
+}
+
+func defaultExitFallbackPing(ip string, timeout time.Duration) (bool, float64) {
+	if net.ParseIP(ip) == nil {
+		return false, 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+300*time.Millisecond)
+	defer cancel()
+	var cmd *exec.Cmd
+	ms := max(int(timeout.Milliseconds()), 200)
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.CommandContext(ctx, "/sbin/ping", "-n", "-c", "1", "-W", strconv.Itoa(ms), ip)
+	case "windows":
+		cmd = exec.CommandContext(ctx, "ping", "-n", "1", "-w", strconv.Itoa(ms), ip)
+	default:
+		sec := max((ms+999)/1000, 1)
+		cmd = exec.CommandContext(ctx, "ping", "-n", "-c", "1", "-W", strconv.Itoa(sec), ip)
+	}
+	start := time.Now()
+	if err := cmd.Run(); err != nil {
+		return false, 0
+	}
+	return true, math.Round(float64(time.Since(start).Microseconds())/100) / 10
+}
+
 // resetExitProbeMemory 仅测试用：清空进程内探测缓存。
 func resetExitProbeMemory() {
 	exitProbeMu.Lock()
 	exitProbeLatest = ExitProbeResult{}
 	exitProbeCount = 0
 	exitProbeMu.Unlock()
+	resetExitFallbackCache()
 }
 
 // ClearExitProbeResult 停用加速时清空，避免展示过期可达。
@@ -522,6 +636,40 @@ func ProbeMultiExits(exits []domain.ProxyExit, now time.Time) MultiExitProbeSumm
 			}
 		}
 		summary.Entries = append(summary.Entries, entry)
+	}
+	// Fast Path：只要 gnb.map 已有至少 1 个可达出口，直接走 0 开销快路径并清空对应退避缓存。
+	if summary.HasActiveExit {
+		for _, e := range summary.Entries {
+			if e.Reachable {
+				clearExitFallbackNode(e.NodeID)
+			}
+		}
+	} else {
+		// Slow Path：仅当所有已启用出口在 gnb.map 均被判不可达（即将陷入全员死锁）时，
+		// 按节点冷却窗口做单包短超时兜底探测（尊重明确的 ingress closed）。
+		for i := range summary.Entries {
+			e := &summary.Entries[i]
+			if !e.Enabled || e.Reachable || e.Error == "ingress closed" {
+				continue
+			}
+			target := strings.TrimSpace(e.Target)
+			if target == "" {
+				continue
+			}
+			if okPing, rttMs := probeExitFallbackCached(e.NodeID, target, now); okPing {
+				e.Reachable = true
+				e.Method = "gnb_map+ping"
+				if rttMs > 0 {
+					e.RTTMs = rttMs
+				}
+				e.Error = ""
+				summary.TotalReachable++
+				if !summary.HasActiveExit || e.Order < summary.ActiveOrder {
+					summary.HasActiveExit = true
+					summary.ActiveOrder = e.Order
+				}
+			}
+		}
 	}
 	if !summary.HasActiveExit {
 		return summary

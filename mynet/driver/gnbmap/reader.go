@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"time"
 )
 
 var ErrLayout = errors.New("invalid or unsupported gnb.map layout")
@@ -22,6 +23,7 @@ type Snapshot struct {
 }
 
 type Node struct {
+	EndpointPort4                       uint16     `json:"-"`
 	Endpoint4                           netip.Addr `json:"-"`
 	ID, In, Out                         uint64
 	IPv4, IPv6                          netip.Addr
@@ -161,6 +163,7 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 				}
 				if buf[0]&2 == 0 {
 					p.Endpoint4 = ip
+					p.EndpointPort4 = binary.BigEndian.Uint16(buf[90:92])
 				} // GNB_NODE_RELAY_FORCE
 			}
 		}
@@ -195,7 +198,26 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 
 // Read opens a fresh handle per sample. A replaced file, unsupported ABI or
 // failed read yields no partial peers and never causes a CLI fallback.
+// Transient ErrChanged races while gnb updates the map are retried briefly.
 func Read(path string) (Snapshot, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		snap, err := readOnce(path)
+		if err == nil {
+			return snap, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrChanged) {
+			return Snapshot{}, err
+		}
+	}
+	return Snapshot{}, lastErr
+}
+
+func readOnce(path string) (Snapshot, error) {
 	before, err := os.Stat(path)
 	if err != nil {
 		return Snapshot{}, err
