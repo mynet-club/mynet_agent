@@ -1311,10 +1311,20 @@ func (a *App) toggleAccel() {
 	}
 	cfg := env.Data.Config
 	loggedIn := env.Data.CloudLoggedIn != nil && *env.Data.CloudLoggedIn
+	// 本地已开启但运行态未生效（挂死/暂停/被外部覆盖）：直接走本地重启，不依赖云端权限校验，避免自锁。
+	if cfg.Enabled && !env.Data.Runtime.Active {
+		if err := apiErr(a.postJSON("/api/v1/acceleration/restart", map[string]any{})); err != nil {
+			a.notice("重启加速失败：" + safeText(err.Error(), MaxMenuRunes))
+			return
+		}
+		a.accelDirectory.until = time.Time{}
+		a.notice("加速已重启")
+		a.syncAccelMenu()
+		return
+	}
 	// 菜单动作与运行态对齐：
-	//   运行中（active）→ 关闭（关偏好）
-	//   已暂停（enabled 但未 active）→ 启动（重试拉起，不关偏好）
-	//   未开启 → 开启
+	//   运行中（active）→ 关闭（关偏好，离线可用）
+	//   未开启 → 开启（需云端校验）
 	wantStart := !cfg.Enabled || !env.Data.Runtime.Active
 	if wantStart && !loggedIn {
 		a.notice("请先登录云端账号后再开启 AI 加速")
@@ -1514,6 +1524,7 @@ func (a *App) syncAccelMenu() {
 	nodeText := "加速设备：—"
 	title, action, dns := "加速：状态未知", "加速状态不可用", "DNS：状态未知"
 	loggedIn := false
+	enabled := false
 	active := false
 	activeExitID := ""
 	session := ""
@@ -1538,6 +1549,7 @@ func (a *App) syncAccelMenu() {
 		}
 		if json.Unmarshal(body, &env) == nil && env.Success {
 			loggedIn = env.Data.CloudLoggedIn != nil && *env.Data.CloudLoggedIn
+			enabled = env.Data.Config.Enabled
 			session = env.Data.Session
 			activeExitID = strings.TrimSpace(env.Data.ActiveExitNodeID)
 			r := env.Data.Runtime
@@ -1606,10 +1618,11 @@ func (a *App) syncAccelMenu() {
 		a.mAccel.SetTitle(title)
 	}
 	if a.mAccelOn != nil {
-		if !loggedIn && !active {
+		// 本机已开启（无论是运行中要关闭，还是已暂停/中断要本地重启）均不因云端不可校验而锁死。
+		if !loggedIn && !active && !enabled {
 			a.mAccelOn.SetTitle("请先登录云端账号")
 			a.mAccelOn.Disable()
-		} else if blockedReason != "" && !active {
+		} else if blockedReason != "" && !active && !enabled {
 			a.mAccelOn.SetTitle(safeText(blockedReason, MaxMenuRunes))
 			a.mAccelOn.Disable()
 		} else {

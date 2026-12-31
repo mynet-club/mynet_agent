@@ -21,6 +21,7 @@ const desktopAccelerationUnsupported = "DESKTOP_FIELD_UNSUPPORTED"
 func (s *Server) registerAccelerationRoutes() {
 	s.mux.HandleFunc("/api/v1/acceleration", s.withConfigMutation(s.handleAcceleration))
 	s.mux.HandleFunc("/api/v1/acceleration/apply", s.withConfigMutation(s.handleAccelerationApply))
+	s.mux.HandleFunc("/api/v1/acceleration/restart", s.withConfigMutation(s.handleAccelerationRestart))
 	s.mux.HandleFunc("/api/v1/acceleration/install", s.withConfigMutation(s.handleAccelerationInstall))
 	s.mux.HandleFunc("/api/v1/acceleration/status", getOnly(s.handleAccelerationStatus))
 	s.mux.HandleFunc("/api/v1/acceleration/devices", getOnly(s.handleAccelerationDevices))
@@ -350,6 +351,50 @@ func (s *Server) handleAccelerationApply(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": st.Desktop})
 }
 
+// handleAccelerationRestart —— 纯本地重启/恢复已开启的桌面 AI 加速，不依赖云端权限校验。
+//
+// 当 dns-hook 僵死、被外部覆盖、跑在旧 generation 或因本机加速自身异常导致无法访问云端时，
+// 允许用户直接重启本机加速或停止加速，避免控制面依赖数据面造成自锁。
+func (s *Server) handleAccelerationRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "POST only"})
+		return
+	}
+	if s.BeginLegacyGatewayWrite != nil {
+		release, err := s.BeginLegacyGatewayWrite()
+		if err != nil {
+			writeJSON(w, 409, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		defer release()
+	}
+	st, _, err := s.loadProxyState()
+	if err != nil || st.Desktop == nil || !st.Desktop.Enabled {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"success":     false,
+			"reason_code": "NOT_ENABLED",
+			"message":     "桌面加速未开启，无法重启",
+		})
+		return
+	}
+	if !s.syncDesktopExits(w, st) {
+		return
+	}
+	if s.Ops != nil {
+		wanted := st.Desktop.DNSEnabled || st.Desktop.GlobalMode
+		if err := s.restartDesktopHook(wanted); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"success":     false,
+				"reason_code": "DNS_HOOK_RESTART_FAILED",
+				"retryable":   true,
+				"message":     err.Error(),
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": st.Desktop})
+}
+
 // Process-local change marker for tray cache invalidation.
 var accelerationSessionSeed = maphash.MakeSeed()
 
@@ -551,6 +596,29 @@ func (s *Server) applyDesktopHook(wanted, routesOnly, enabled bool) error {
 		command = []string{"proxy", "dns-hook", "start"}
 	}
 	_, err := s.Ops(command)
+	return err
+}
+
+func (s *Server) restartDesktopHook(wanted bool) error {
+	current := false
+	if out, err := s.Ops([]string{"proxy", "dns-hook", "status"}); err == nil {
+		if envelope, ok := out.(map[string]any); ok {
+			stdout, _ := envelope["stdout"].(string)
+			current = strings.Contains(stdout, "routes_only=true") ||
+				strings.Contains(stdout, "alive=true") ||
+				strings.Contains(stdout, "state=running") ||
+				strings.Contains(stdout, "active=true")
+		}
+	}
+	if current {
+		if _, err := s.Ops([]string{"proxy", "dns-hook", "stop", "--preserve-intent"}); err != nil {
+			return err
+		}
+	}
+	if !wanted {
+		return nil
+	}
+	_, err := s.Ops([]string{"proxy", "dns-hook", "start"})
 	return err
 }
 
