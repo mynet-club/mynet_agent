@@ -115,6 +115,10 @@ func pack(spec upgrade.PackageBuildSpecV2, payload, out, channel, keyFile, sums,
 		defer os.RemoveAll(genPayload)
 		payload = genPayload
 	}
+	// Fail before signing, even for packages built outside gnb-dist.
+	if err := checkFriendLANPayload(spec.Package, spec.Target.OS, payload); err != nil {
+		return err
+	}
 	online := spec.Install.MinUpdaterVersion == "1.1.8"
 	if err := setContract(&spec, payload, sums, guiCommit, shellSource, rescueOnly); err != nil {
 		return err
