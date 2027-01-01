@@ -382,10 +382,18 @@ func (s *Server) wizardStateData() map[string]any {
 			st["user_email"] = em
 		}
 	}
-	// 从 credential.json 只取**非敏感**字段
+	// 只返回非敏感字段。续期已被拒绝时，磁盘文件仍可能存在。
 	if b, err := os.ReadFile(filepath.Join(conf, "credential.json")); err == nil {
 		var c map[string]any
 		if json.Unmarshal(b, &c) == nil {
+			if refresh, _ := c["refresh_token"].(string); creds.DefaultSessionManager().RefreshDenied(refresh) {
+				st["logged_in"] = false
+				delete(st, "user_email")
+				if identity, ok := st["identity"].(map[string]any); ok {
+					delete(identity, "user_email")
+				}
+				return st
+			}
 			st["user_email"] = c["user_email"]
 			st["user_id"] = c["user_id"]
 			st["tenant_id"] = c["tenant_id"]

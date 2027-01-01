@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,6 +124,8 @@ type SessionManager struct {
 	rejected       [sha256.Size]byte
 	retryAt        time.Time
 	rejectedStatus int
+	// Wizard reads must not block on a network exchange under mu.
+	denied atomic.Pointer[[sha256.Size]byte]
 }
 
 var defaultSessionManager SessionManager
@@ -130,6 +133,13 @@ var defaultSessionManager SessionManager
 // DefaultSessionManager 返回进程级默认会话管理器（CLI 与无自定义锁场景复用）。
 func DefaultSessionManager() *SessionManager {
 	return &defaultSessionManager
+}
+
+// RefreshDenied reports a definitive refresh 401 for this session only.
+// Expiry of the retry backoff is not evidence that the session recovered.
+func (m *SessionManager) RefreshDenied(refreshToken string) bool {
+	denied := m.denied.Load()
+	return denied != nil && refreshToken != "" && *denied == sha256.Sum256([]byte(refreshToken))
 }
 
 // RefreshOptions 描述一次单飞续期所需的加载、交换与持久化钩子。
@@ -214,6 +224,9 @@ func (m *SessionManager) Refresh(ctx context.Context, opts RefreshOptions) (*Cre
 		return nil, fmt.Errorf("%w: %v", ErrSessionExpired, err)
 	}
 	if code < 200 || code >= 300 {
+		if code == 401 {
+			m.denied.Store(&key)
+		}
 		if code == 401 || code == 429 {
 			m.rejected, m.retryAt, m.rejectedStatus = key, time.Now().Add(time.Minute), code
 		}
@@ -243,5 +256,6 @@ func (m *SessionManager) Refresh(ctx context.Context, opts RefreshOptions) (*Cre
 	if err != nil {
 		return nil, fmt.Errorf("%w: 续期成功但落盘失败（下次会撞重用检测）: %v", ErrPersistFailed, err)
 	}
+	m.denied.Store(nil)
 	return updated, nil
 }
