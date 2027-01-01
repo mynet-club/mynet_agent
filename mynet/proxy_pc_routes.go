@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,42 +12,6 @@ import (
 
 // 一次读取 FIB，供一轮对账复用，避免每个 IP 都起 route 子进程。
 type pcRouteView map[string]string // prefix → interface
-
-func readPCRoutes() (pcRouteView, error) {
-	if runtime.GOOS == "linux" {
-		out, err := exec.Command("ip", "-j", "-4", "route", "show", "table", "main").Output()
-		if err != nil {
-			return nil, err
-		}
-		return parseLinuxPCRoutes(out)
-	}
-	if runtime.GOOS == "windows" {
-		out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"ConvertTo-Json -Compress -InputObject @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object DestinationPrefix,InterfaceIndex)").Output()
-		if err != nil {
-			return nil, err
-		}
-		var rows []struct {
-			DestinationPrefix string
-			InterfaceIndex    int
-		}
-		if err := json.Unmarshal(out, &rows); err != nil {
-			return nil, err
-		}
-		view := pcRouteView{}
-		for _, row := range rows {
-			if _, exists := view[row.DestinationPrefix]; !exists {
-				view[row.DestinationPrefix] = strconv.Itoa(row.InterfaceIndex)
-			}
-		}
-		return view, nil
-	}
-	out, err := exec.Command("netstat", "-rn", "-f", "inet").Output()
-	if err != nil {
-		return nil, err
-	}
-	return parsePCNetstat(string(out))
-}
 
 func parsePCNetstat(out string) (pcRouteView, error) {
 	view := pcRouteView{}

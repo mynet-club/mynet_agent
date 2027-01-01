@@ -9,3 +9,10 @@ const unsigned layout[] = {
  O(addr6_update_ts_sec), O(last_relay_nodeid), O(last_relay_node_ts_sec), O(relay_receive_ts_sec),
  O(udp_sockaddr4.sin_port), O(udp_sockaddr4.sin_addr), O(node_relay_mode)
 };
+
+const unsigned transport_layout[] = {
+ O(static_address_block), O(dynamic_address_block), O(resolv_address_block),
+ O(push_address_block), O(available_address6_list3_block), O(available_address4_list3_block),
+ O(detect_address4_block), sizeof(gnb_address_list_t), offsetof(gnb_address_list_t, num),
+ sizeof(gnb_address_t), offsetof(gnb_address_t, address), offsetof(gnb_address_t, port)
+};

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mynet/driver"
+	"github.com/mynet-club/mynet_agent/mynet/driver/gnbmap"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -104,26 +106,15 @@ func livePCGlobalPrefixes() ([]string, error) {
 		if iface, err := hookInterface(dev); err == nil {
 			dev = iface.Name
 		}
-		out, err := exec.CommandContext(ctx, resolveBin("wg"), "show", dev, "endpoints").Output()
+		except, err = pcWireGuardEndpoints(ctx, dev)
 		if err != nil {
-			return nil, fmt.Errorf("无法确认 WireGuard 传输地址")
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			f := strings.Fields(line)
-			if len(f) == 2 {
-				except = append(except, pcTransportIPs("address "+f[1])...)
-			}
+			return nil, err
 		}
 	} else {
-		subj, err := utils.ResolveSubject(utils.ResolveOpts{})
-		if err != nil || subj == nil || subj.GnbCtl == "" || subj.MapPath == "" {
-			return nil, fmt.Errorf("无法确认运行中的隧道地址")
-		}
-		out, err := exec.CommandContext(ctx, subj.GnbCtl, "-b", subj.MapPath, "-s").Output()
+		except, err = pcGNBTransportIPs(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("无法读取隧道传输地址")
+			return nil, err
 		}
-		except = pcTransportIPs(string(out))
 		if env != nil && env.Gnb != nil && env.Gnb.Discovery != nil {
 			d := env.Gnb.Discovery
 			for _, v := range d.IndexServers {
@@ -206,4 +197,61 @@ func runPCGlobalWorker(done <-chan struct{}) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// Use the same public peer projection as the status page. Retain the
+// original deadline and CLI fallback for unsupported userspace devices.
+func pcWireGuardEndpoints(ctx context.Context, dev string) ([]string, error) {
+	done := make(chan []string, 1)
+	go func() {
+		peers, err := driver.NewWireGuardDriver(dev, 0).GetAllPeers()
+		var endpoints []string
+		if err == nil {
+			for _, p := range peers {
+				endpoints = append(endpoints, pcTransportIPs("address "+p.Endpoint)...)
+			}
+		}
+		done <- endpoints
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case ips := <-done:
+		if len(ips) > 0 {
+			return ips, nil
+		}
+	}
+	out, err := exec.CommandContext(ctx, resolveBin("wg"), "show", dev, "endpoints").Output()
+	if err != nil {
+		return nil, fmt.Errorf("无法确认 WireGuard 传输地址")
+	}
+	var ips []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 2 {
+			ips = append(ips, pcTransportIPs("address "+f[1])...)
+		}
+	}
+	return ips, nil
+}
+
+func pcGNBTransportIPs(ctx context.Context) ([]string, error) {
+	path, err := utils.ResolveGNBMapPath()
+	if err != nil {
+		return nil, fmt.Errorf("无法确认运行中的隧道地址: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ips, err := gnbmap.ReadTransportIPv4(path)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取隧道传输地址: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		result = append(result, ip.String())
+	}
+	return result, nil
 }

@@ -1,6 +1,8 @@
 package mynet
 
 import (
+	"context"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -54,4 +56,31 @@ func TestPCGlobalTransport(t *testing.T) {
 	if !reflect.DeepEqual(got, []string{"1.2.3.4", "5.6.7.8"}) {
 		t.Fatal(got)
 	}
+}
+
+func TestPCGlobalNativeLive(t *testing.T) {
+	if os.Getenv("MYNET_TEST_GNB_GLOBAL") == "" {
+		t.Skip("requires running GNB with IPv4 candidates")
+	}
+	t.Setenv("PATH", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := pcGNBTransportIPs(ctx)
+	if err != nil || len(ips) == 0 {
+		t.Fatal("native map lookup", err)
+	}
+	prefixes, err := pcGlobalPrefixes(ips)
+	if err != nil {
+		t.Fatal("route generation failed")
+	}
+	view := pcRouteView{}
+	for _, prefix := range prefixes {
+		view[prefix] = "tun"
+	}
+	for _, ip := range ips {
+		if view.routed(ip, "tun") {
+			t.Fatal("transport would enter tunnel")
+		}
+	}
+	t.Logf("excluded %d transport IPs", len(ips))
 }

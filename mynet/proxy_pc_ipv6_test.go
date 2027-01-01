@@ -63,3 +63,18 @@ func TestPCIPv6PlatformCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestPCPFGuardDrift(t *testing.T) {
+	const rule = "block drop quick on ! lo0 inet6 all"
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"No ALTQ support in kernel\nALTQ related functions disabled\n" + rule, true},
+		{"", false}, {rule + "\npass all", false}, {"block drop quick inet6 all", false},
+	} {
+		if pfOnlyGuard(tc.text, rule) != tc.want {
+			t.Fatal(tc.text)
+		}
+	}
+}

@@ -3,7 +3,6 @@ package mynet
 import (
 	"fmt"
 	"regexp"
-	"runtime"
 	"strings"
 )
 
@@ -11,10 +10,6 @@ import (
 // Keep ::1 and the user's adapter addresses, DNS and prefix settings intact.
 type pcIPv6Guard struct {
 	PFRef string `json:"pf_ref,omitempty"`
-}
-
-func applyPCIPv6Guard(g *pcIPv6Guard, enable bool) error {
-	return g.apply(runtime.GOOS, enable, func(argv []string, in string) (string, error) { return runProxyFirewall(false, argv, in) })
 }
 
 const pcIPv6NFT = `add table ip6 mynet_pc_v6
@@ -92,8 +87,12 @@ func (g *pcIPv6Guard) apply(platform string, enable bool, run proxyFirewallRun) 
 			}
 			g.PFRef = m[1]
 		}
-		if _, err := run(append(anchor, "-f", "-"), "block drop quick on ! lo0 inet6 all\n"); err != nil {
-			return err
+		const rule = "block drop quick on ! lo0 inet6 all"
+		current, readErr := run(append(anchor, "-sr"), "")
+		if readErr != nil || !pfOnlyGuard(current, rule) {
+			if _, err := run(append(anchor, "-f", "-"), rule+"\n"); err != nil {
+				return err
+			}
 		}
 		info, err := run([]string{"pfctl", "-si"}, "")
 		if err != nil || !strings.Contains(info, "Status: Enabled") {
@@ -103,4 +102,24 @@ func (g *pcIPv6Guard) apply(platform string, enable bool, run proxyFirewallRun) 
 	default:
 		return fmt.Errorf("此平台暂不支持全局模式 IPv6 阻断")
 	}
+}
+
+// pfctl writes ALTQ diagnostics to stderr even on successful reads.
+func pfOnlyGuard(output, expected string) bool {
+	seen := false
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		switch line {
+		case "", "No ALTQ support in kernel", "ALTQ related functions disabled":
+			continue
+		case expected:
+			if seen {
+				return false
+			}
+			seen = true
+		default:
+			return false
+		}
+	}
+	return seen
 }

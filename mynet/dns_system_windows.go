@@ -3,45 +3,79 @@
 package mynet
 
 // Windows 系统 DNS 读写（D4）。
-// 用 Get-DnsClientServerAddress / Set-DnsClientServerAddress（PowerShell），
-// 或 netsh 回退。servers 空 = ResetServerAddresses（跟随 DHCP）。
-
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 func runtimeOS() string { return runtime.GOOS }
 
-// listNetworkServices 返回可用物理接口，隧道虚拟接口不接管。
+func adapterRow(idx int) (*windows.MibIfRow2, error) {
+	if idx <= 0 || uint64(idx) > 1<<32-1 {
+		return nil, fmt.Errorf("invalid interface index %d", idx)
+	}
+	row := &windows.MibIfRow2{InterfaceIndex: uint32(idx)}
+	if err := windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, row); err != nil {
+		return nil, fmt.Errorf("interface %d: %w", idx, err)
+	}
+	return row, nil
+}
+
+// HardwareInterface is bit 0 of MIB_IF_ROW2.InterfaceAndOperStatusFlags.
 func listNetworkServices() ([]string, error) {
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		"Get-NetAdapter -Physical | Where-Object {$_.Status -eq 'Up'} | ForEach-Object {$_.InterfaceIndex}").Output()
+	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
-	return strings.Fields(string(out)), nil
+	var services []string
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		row, err := adapterRow(iface.Index)
+		if err != nil {
+			return nil, err
+		}
+		if row.OperStatus == windows.IfOperStatusUp && row.InterfaceAndOperStatusFlags&1 != 0 {
+			services = append(services, strconv.Itoa(iface.Index))
+		}
+	}
+	return services, nil
 }
 
-// readSystemDNS Windows：按接口（名或索引）读 DNS。
+// Read only static NameServer. Effective DNS may include DHCP servers that
+// must never be restored as static configuration.
 func readSystemDNS(iface string) ([]string, string, error) {
 	idx, err := resolveWindowsIfIndex(iface)
 	if err != nil {
 		return nil, "", err
 	}
-	out, err := exec.Command("powershell", "-NoProfile", "-Command",
-		fmt.Sprintf(`$guid=(Get-NetAdapter | Where-Object {$_.InterfaceIndex -eq %d}).InterfaceGuid; (Get-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\'+$guid)).NameServer`, idx)).Output()
+	id := strconv.Itoa(idx)
+	row, err := adapterRow(idx)
 	if err != nil {
-		return nil, fmt.Sprintf("%d", idx), fmt.Errorf("Get-DnsClientServerAddress: %w", err)
+		return nil, id, err
 	}
-	s := strings.TrimSpace(string(out))
-	if s == "" {
-		return nil, fmt.Sprintf("%d", idx), nil // DHCP
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\`+row.InterfaceGuid.String(), registry.QUERY_VALUE)
+	if err != nil {
+		return nil, id, err
 	}
-	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' }), fmt.Sprintf("%d", idx), nil
+	defer key.Close()
+	value, _, err := key.GetStringValue("NameServer")
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil, id, nil
+	}
+	if err != nil {
+		return nil, id, err
+	}
+	return strings.Fields(strings.ReplaceAll(value, ",", " ")), id, nil
 }
 
 // writeSystemDNS Windows：设置或 Reset。
@@ -64,32 +98,21 @@ func writeSystemDNS(iface string, servers []string) error {
 	return nil
 }
 
-// resolveWindowsIfIndex iface 可为索引或接口名；空则取第一个 Up 的以太网/Wi-Fi。
 func resolveWindowsIfIndex(iface string) (int, error) {
-	if iface != "" {
-		// 纯数字当索引
-		if n, err := strconv.Atoi(iface); err == nil {
-			return n, nil
-		}
-		out, err := exec.Command("powershell", "-NoProfile", "-Command",
-			fmt.Sprintf("(Get-NetAdapter -Name '%s').InterfaceIndex", iface)).Output()
-		if err != nil {
-			return 0, fmt.Errorf("找不到接口 %s: %w", iface, err)
-		}
-		n, err := strconv.Atoi(strings.TrimSpace(string(out)))
-		if err != nil {
-			return 0, fmt.Errorf("接口索引解析失败: %q", strings.TrimSpace(string(out)))
-		}
+	if n, err := strconv.Atoi(iface); err == nil && n > 0 {
 		return n, nil
 	}
-	out, err := exec.Command("powershell", "-NoProfile", "-Command",
-		"(Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | Select-Object -First 1).InterfaceIndex").Output()
+	interfaces, err := net.Interfaces()
 	if err != nil {
-		return 0, fmt.Errorf("探测接口失败: %w", err)
+		return 0, err
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil || n == 0 {
-		return 0, fmt.Errorf("找不到 Up 状态的网络接口")
+	for _, i := range interfaces {
+		if iface != "" && strings.EqualFold(i.Name, iface) {
+			return i.Index, nil
+		}
+		if iface == "" && i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 {
+			return i.Index, nil
+		}
 	}
-	return n, nil
+	return 0, fmt.Errorf("找不到网络接口 %q", iface)
 }

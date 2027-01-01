@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // LinuxRoutingDetector Linux 路由检测器
@@ -60,7 +61,10 @@ func (d *LinuxRoutingDetector) IsSupported() bool {
 
 // detectInterfaces 检测网络接口
 func (d *LinuxRoutingDetector) detectInterfaces(info *RoutingInfo) error {
-	// 使用 ip 命令获取接口信息
+	if ifs, err := nativeInterfaces(d.guessInterfaceType); err == nil {
+		info.Interfaces = ifs
+		return nil
+	}
 	if output, err := sysExec("ip", "addr", "show").Output(); err == nil {
 		interfaces := d.parseIPAddrOutput(string(output))
 		info.Interfaces = interfaces
@@ -259,7 +263,17 @@ func (d *LinuxRoutingDetector) guessInterfaceType(name string) string {
 
 // detectRoutes 检测路由表
 func (d *LinuxRoutingDetector) detectRoutes(info *RoutingInfo) error {
-	// 使用 ip route 命令
+	if rows, err := NativeIPv4Routes(); err == nil {
+		if disabled, e := os.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6"); e == nil && strings.TrimSpace(string(disabled)) != "1" {
+			var v6 []RouteEntry
+			v6, err = linuxRoutes(syscall.AF_INET6)
+			rows = append(rows, v6...)
+		}
+		if err == nil {
+			info.Routes = rows
+			return nil
+		}
+	}
 	if output, err := sysExec("ip", "route", "show").Output(); err == nil {
 		routes := d.parseIPRouteOutput(string(output))
 		info.Routes = routes

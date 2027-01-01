@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // safeExecCommand 安全执行命令
@@ -218,13 +220,11 @@ func (d *LinuxSystemDetector) fallbackDistributionDetection(info *SystemInfo) {
 
 // detectKernel 检测内核版本
 func (d *LinuxSystemDetector) detectKernel(info *SystemInfo) {
-	// 使用安全的命令执行
-	if output, err := safeExecCommand("uname", "-r"); err == nil {
-		info.Kernel = strings.TrimSpace(string(output))
+	var u unix.Utsname
+	if unix.Uname(&u) == nil {
+		info.Kernel = unix.ByteSliceToString(u.Release[:])
 		return
 	}
-
-	// 如果 uname 不存在,尝试从 /proc/version 读取
 	if content, err := os.ReadFile("/proc/version"); err == nil {
 		// 提取内核版本 (通常格式: Linux version 5.10.x ...)
 		if fields := strings.Fields(string(content)); len(fields) >= 3 {
@@ -355,14 +355,9 @@ func (d *LinuxSystemDetector) detectContainerType() string {
 
 // detectVirtualization 检测虚拟化环境
 func (d *LinuxSystemDetector) detectVirtualization() string {
-	// 尝试 systemd-detect-virt (使用安全执行)
-	if output, err := safeExecCommand("systemd-detect-virt"); err == nil {
-		virt := strings.TrimSpace(string(output))
-		if virt != "none" {
-			return virt
-		}
+	if container := d.detectContainerType(); container != "" {
+		return container
 	}
-
 	// 检查 DMI 信息
 	dmiPaths := []string{
 		"/sys/class/dmi/id/product_name",
@@ -387,6 +382,14 @@ func (d *LinuxSystemDetector) detectVirtualization() string {
 			case strings.Contains(vendor, "microsoft") && strings.Contains(vendor, "virtual"):
 				return "hyperv"
 			}
+		}
+	}
+
+	// 尝试 systemd-detect-virt (使用安全执行)
+	if output, err := safeExecCommand("systemd-detect-virt"); err == nil {
+		virt := strings.TrimSpace(string(output))
+		if virt != "none" {
+			return virt
 		}
 	}
 
