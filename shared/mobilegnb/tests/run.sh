@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-g=${MYNET_GNB_ROOT:-../../../../mynet_gnb}
+g=${MYNET_GNB_ROOT:-../../../../mynet_gnb_main}
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \

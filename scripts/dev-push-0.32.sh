@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
 done
 
 REPO_AGENT="$(cd "$(dirname "$0")/.." && pwd)"
-REPO_GNB="$(cd "$REPO_AGENT/../mynet_gnb" 2>/dev/null && pwd || echo "")"
+REPO_GNB="$(cd "$REPO_AGENT/../mynet_gnb_main" 2>/dev/null && pwd || echo "")"
 
 echo "▸ dev-push → ${USER_NAME}@${HOST}:${TARGET}"
 
@@ -57,7 +57,7 @@ if [ -z "$GNB_DIST" ] && [ -n "$REPO_GNB" ]; then
     GNB_DIST=$(ls -d "$REPO_GNB"/dist/gnb-*-darwin-* 2>/dev/null | tail -1)
 fi
 if [ -z "$GNB_DIST" ] || [ ! -d "$GNB_DIST" ]; then
-    echo "✗ 找不到 gnb 套件目录。先: cd mynet_gnb && make gnb-dist" >&2
+    echo "✗ 找不到 gnb 套件目录。先: cd mynet_gnb_main && make gnb-dist" >&2
     exit 1
 fi
 
