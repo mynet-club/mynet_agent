@@ -23,7 +23,7 @@ func ScanGnbProcs() ([]GnbProc, error) {
 		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), "gnb.exe") {
 			continue
 		}
-		cmd, err := gnbCommandLine(entry.ProcessID)
+		cmd, err := ProcessCommandLine(entry.ProcessID)
 		if err != nil {
 			continue
 		} // exited or inaccessible
@@ -37,7 +37,8 @@ func ScanGnbProcs() ([]GnbProc, error) {
 	return procs, nil
 }
 
-func gnbCommandLine(pid uint32) (string, error) {
+// ProcessCommandLine reads a single process command line with limited query rights.
+func ProcessCommandLine(pid uint32) (string, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		return "", err

@@ -3,11 +3,14 @@
 package mynet
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func hookDetachedAttr() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setsid: true} }
@@ -28,6 +31,18 @@ func hookWorkerOwned(pid int) bool {
 	if err != nil {
 		return false
 	}
-	out, err := exec.Command("ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	return err == nil && strings.Contains(string(out), exe) && strings.Contains(string(out), "proxy dns-hook start")
+	out, err := hookCommand(pid)
+	return err == nil && strings.Contains(out, exe) && strings.Contains(out, "proxy dns-hook start")
+}
+
+func hookCommand(pid int) (string, error) {
+	id := strconv.Itoa(pid)
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile("/proc/" + id + "/cmdline")
+		return strings.ReplaceAll(strings.TrimRight(string(data), "\x00"), "\x00", " "), err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-ww", "-p", id, "-o", "command=").Output()
+	return string(out), err
 }

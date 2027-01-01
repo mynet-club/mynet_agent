@@ -29,7 +29,7 @@ func runConfirmedUpdate(action string, req upgrade.ExecuteRequestV2) (json.RawMe
 	}
 	root := upgrade.InstallRootV2()
 	home := utils.GetMyNetHome()
-	e := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2WithOptions(upgrade.RuntimeOptionsV2{Root: root, TunReady: func() bool { return UpgradeTunnelReady(home) }, PostStartGNB: func() error { return UpgradeReplayRoutes(home) }, CheckUTC: func(unit string) error { return UpgradeUTCHealthy(home, unit) }})}
+	e := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2WithOptions(upgrade.RuntimeOptionsV2{Root: root, DNSHook: UpgradeDNSHook, TunReady: func() bool { return UpgradeTunnelReady(home) }, PostStartGNB: func() error { return UpgradeReplayRoutes(home) }, CheckUTC: func(unit string) error { return UpgradeUTCHealthy(home, unit) }})}
 	tx, err := RunOnlinePlanV2(e, req)
 	if err != nil && tx.ID == "" {
 		return nil, err

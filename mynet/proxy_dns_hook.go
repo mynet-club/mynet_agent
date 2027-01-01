@@ -1505,6 +1505,14 @@ func cmdProxyDNSHookUnlocked(args []string) int {
 			fmt.Fprintln(os.Stderr, "dns-hook requires pc runtime mode")
 			return 1
 		}
+		// An automatic upgrade must never act as explicit permission to
+		// reclaim DNS or rewrite a concurrent user preference.
+		if len(args) > 1 && args[1] == "--resume" {
+			if !DNSHookWanted() || hookDNSInterrupted() {
+				return 0
+			}
+			return startPCAcceleration(listen, ApplyFromActive, dnsHookStartUnlocked)
+		}
 		// 先保存统一偏好，watcher 在首次退出时也能读到用户选择。
 		// 外部改写只允许用户显式重新接管；先收掉旧 worker 再清中断标记。
 		if hookDNSInterrupted() {

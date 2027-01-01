@@ -208,6 +208,9 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 	}
 	switch spec.Package {
 	case "mynet-agent":
+		if spec.Target.OS != "openwrt" {
+			spec.Install.MinUpdaterVersion = upgrade.UpdaterVersionV2
+		}
 		programs = []string{"mynet", "mynetd"}
 		spec.Install.Restart = []string{"mynetd"}
 		spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0"}

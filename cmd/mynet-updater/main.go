@@ -58,7 +58,7 @@ func execute(args []string) (upgrade.TransactionV2, error) {
 		Target: upgrade.HostTargetV2(),
 		Keys:   upgrade.TrustedReleasePublicKeys,
 		Runtime: upgrade.NewRuntimeV2WithOptions(upgrade.RuntimeOptionsV2{
-			Root:         root,
+			Root: root, DNSHook: mynet.UpgradeDNSHook,
 			TunReady:     func() bool { return mynet.UpgradeTunnelReady(home) },
 			PostStartGNB: func() error { return mynet.UpgradeReplayRoutes(home) },
 			CheckUTC:     func(unit string) error { return mynet.UpgradeUTCHealthy(home, unit) },

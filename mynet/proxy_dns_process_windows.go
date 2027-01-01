@@ -4,11 +4,10 @@ package mynet
 
 import (
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/mynet-club/mynet_agent/shared/utils"
 	"golang.org/x/sys/windows"
 )
 
@@ -37,7 +36,9 @@ func hookWorkerOwned(pid int) bool {
 	if err != nil {
 		return false
 	}
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_Process -Filter 'ProcessId = "+strconv.Itoa(pid)+"').CommandLine").Output()
-	cmd := strings.ToLower(string(out))
+	out, err := hookCommand(pid)
+	cmd := strings.ToLower(out)
 	return err == nil && strings.Contains(cmd, strings.ToLower(exe)) && strings.Contains(cmd, "proxy dns-hook start")
 }
+
+func hookCommand(pid int) (string, error) { return utils.ProcessCommandLine(uint32(pid)) }

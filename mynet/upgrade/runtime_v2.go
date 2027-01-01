@@ -17,9 +17,11 @@ import (
 
 // RuntimeOptionsV2 configures platform service supervision and health checks.
 type RuntimeOptionsV2 struct {
-	Root          string
-	ManagedRoot   string
-	Control       func(action, unit string) error
+	Root        string
+	ManagedRoot string
+	Control     func(action, unit string) error
+	// DNSHook supervises the detached Agent sidecar, not an OS service.
+	DNSHook       func(action, executable, listen string) (string, error)
 	StatusURL     string
 	HTTPClient    *http.Client
 	AgentTimeout  time.Duration
@@ -117,6 +119,25 @@ func (r systemRuntime) Running(names []string) ([]string, error) {
 		}
 		return nil, fmt.Errorf("cannot inspect %s: %w", name, err)
 	}
+	// Stop after mynetd but before transport providers. Persist the
+	// listener in the transaction so rollback can restore custom ports.
+	if slices.Contains(names, "mynet-agent") && r.opts.DNSHook != nil {
+		if _, err := os.Stat(filepath.Join(r.opts.Root, "active")); err == nil {
+			addr, err := r.opts.DNSHook("inspect", "", "")
+			if err != nil {
+				return nil, err
+			}
+			if addr != "" {
+				pos := 0
+				if slices.Contains(out, "mynetd") {
+					pos = 1
+				}
+				out = slices.Insert(out, pos, hookPrefix+addr)
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 
@@ -124,9 +145,23 @@ func (r systemRuntime) Running(names []string) ([]string, error) {
 // unit is inactive or not installed.
 var ErrUnitInactiveV2 = errors.New("service unit inactive")
 
+const hookPrefix = "dns-hook@"
+
+func (r systemRuntime) control(action, unit string) error {
+	if !strings.HasPrefix(unit, hookPrefix) {
+		return r.opts.Control(action, unit)
+	}
+	if r.opts.Root != r.opts.ManagedRoot || r.opts.DNSHook == nil {
+		return errors.New("unmanaged DNS hook")
+	}
+	bin := filepath.Join(r.opts.Root, "current", "bin", platformExecutableNameV2("mynet"))
+	_, err := r.opts.DNSHook(action, bin, strings.TrimPrefix(unit, hookPrefix))
+	return err
+}
+
 func (r systemRuntime) Stop(names []string) error {
 	for _, name := range names {
-		if err := r.opts.Control("stop", name); err != nil {
+		if err := r.control("stop", name); err != nil {
 			return err
 		}
 	}
@@ -138,7 +173,7 @@ func (r systemRuntime) Stop(names []string) error {
 func (r systemRuntime) StartOnly(names []string) error {
 	var firstErr error
 	for i := len(names) - 1; i >= 0; i-- {
-		if err := r.opts.Control("start", names[i]); err != nil && firstErr == nil {
+		if err := r.control("start", names[i]); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -151,9 +186,12 @@ func (r systemRuntime) StartAndCheck(g GenerationV2, names []string) error {
 	// as utc-edge are never inadvertently enabled.
 	for i := len(names) - 1; i >= 0; i-- {
 		name := names[i]
-		if err := r.opts.Control("start", name); err != nil {
+		if err := r.control("start", name); err != nil {
 			return err
 		}
+		if strings.HasPrefix(name, hookPrefix) {
+			continue
+		} // synchronous readiness probe in DNSHook
 		timeout := r.opts.AgentTimeout
 		switch name {
 		case "mynet_gnb":
