@@ -85,6 +85,7 @@ func (c *backClient) confirmFriendLAN(ctx context.Context, node, dir, stamp, sna
 	}
 	body, _ := json.Marshal(payload)
 	ctx = context.WithValue(ctx, bundleSignerKey{}, id)
+	started := time.Now()
 	code, raw, err := c.do(ctx, http.MethodPost, "/api/v1/node/friend-lan", body)
 	if err != nil {
 		return false, err
@@ -101,11 +102,8 @@ func (c *backClient) confirmFriendLAN(ctx context.Context, node, dir, stamp, sna
 		}
 		return true, nil
 	}
-	var receipt struct {
-		Expires int64 `json:"expires_at"`
-	}
-	now := time.Now().Unix()
-	if code != http.StatusOK || json.Unmarshal(raw, &receipt) != nil || receipt.Expires <= now || receipt.Expires > now+180 {
+	deadline, ok := friendLANDeadline(raw, started, time.Now())
+	if code != http.StatusOK || !ok {
 		return false, fmt.Errorf("invalid lease response (HTTP %d)", code)
 	}
 	if payload["legacy_generation"] != "" {
@@ -113,7 +111,7 @@ func (c *backClient) confirmFriendLAN(ctx context.Context, node, dir, stamp, sna
 			_ = os.Remove(proofPath)
 		}
 	}
-	return false, bundle.WriteAtomic(path, []byte(fmt.Sprintf("%s %d\n", stamp, receipt.Expires)), 0600)
+	return false, bundle.WriteAtomic(path, []byte(fmt.Sprintf("%s %d\n", stamp, deadline)), 0600)
 }
 
 // A downgraded driver or CLI can replace the legacy receipt without updating
@@ -135,4 +133,27 @@ func friendLANHostReady(dir, stamp string) bool {
 		}
 	}
 	return true
+}
+
+// Anchor the remaining server lifetime at request start, not response arrival.
+// This charges the entire round trip and rounds down to GNB's whole seconds.
+// Old servers provide only an absolute timestamp; retain their existing bound.
+func friendLANDeadline(raw []byte, started, now time.Time) (int64, bool) {
+	var r struct {
+		Expires  int64  `json:"expires_at"`
+		ServerMS *int64 `json:"server_time_ms"`
+	}
+	if json.Unmarshal(raw, &r) != nil || r.Expires <= 0 {
+		return 0, false
+	}
+	end := r.Expires
+	if r.ServerMS != nil {
+		ms := *r.ServerMS
+		if ms <= 0 || end <= ms/1000 || end > ms/1000+180 {
+			return 0, false
+		}
+		remaining := (end-ms/1000)*1000 - ms%1000
+		end = started.Add(time.Duration(remaining) * time.Millisecond).Unix()
+	}
+	return end, end > now.Unix() && end <= now.Unix()+180
 }

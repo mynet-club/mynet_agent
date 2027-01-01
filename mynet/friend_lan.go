@@ -67,24 +67,34 @@ func recordFriendRoutes(env *domain.BundleEnvelope, applied []RouteOp) error {
 	if err != nil {
 		return err
 	}
+	return writeFriendReceipts(dir, env.Gnb.FriendLAN, applied)
+}
+
+func writeFriendReceipts(dir string, policy *domain.FriendLANPolicy, applied []RouteOp) (err error) {
 	path := filepath.Join(dir, "friend-lan.applied")
+	host := filepath.Join(dir, "friend-lan.host-applied")
+	defer func() {
+		if err != nil {
+			_ = os.Remove(path)
+			_ = os.Remove(host)
+		}
+	}()
 	installed := make(map[string]bool)
 	for _, r := range applied {
 		if r.Action != "del" {
 			installed[r.Destination] = true
 		}
 	}
-	for _, peer := range env.Gnb.FriendLAN.Peers {
+	for _, peer := range policy.Peers {
 		for _, cidr := range peer.Receive {
 			if !installed[cidr] {
-				_ = os.Remove(path)
 				return fmt.Errorf("好友网段 %s 未安装，请检查路由冲突", cidr)
 			}
 		}
 	}
-	stamp := []byte(env.Gnb.FriendLAN.Stamp + "\n")
+	stamp := []byte(policy.Stamp + "\n")
 	if err := bundle.WriteAtomic(path, stamp, 0600); err != nil {
 		return err
 	}
-	return bundle.WriteAtomic(filepath.Join(dir, "friend-lan.host-applied"), stamp, 0600)
+	return bundle.WriteAtomic(host, stamp, 0600)
 }
