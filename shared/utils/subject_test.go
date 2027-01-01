@@ -359,8 +359,32 @@ func TestFallbackUsesV2NodeDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "node.conf"), []byte("nodeid 3001\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, _ := fallbackNoProcess(nil, ResolveOpts{Home: home}, nil)
+	s, _ := resolveFallback(nil, ResolveOpts{Home: home}, nil, false)
 	if filepath.Clean(s.ConfDir) != filepath.Clean(dir) {
 		t.Fatalf("conf_dir=%q want %q", s.ConfDir, dir)
+	}
+}
+
+func TestResolveGNBMapPathWithoutTools(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MYNET_HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	conf := filepath.Join(home, "conf", "local", "123")
+	if err := os.MkdirAll(conf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(conf, "gnb.map")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	stubScan(t, []GnbProc{{PID: 10, Index: true}, {PID: 11, ConfDir: conf}}, nil)
+	if got, err := ResolveGNBMapPath(); err != nil || got != path {
+		t.Fatal(got, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveGNBMapPath(); err == nil {
+		t.Fatal("stale path")
 	}
 }

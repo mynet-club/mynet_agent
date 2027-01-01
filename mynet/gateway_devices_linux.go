@@ -30,6 +30,24 @@ type gatewayLANPrefixes map[string][]netip.Prefix
 func gatewayIPRead(ctx context.Context, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	var kind uint16
+	var af byte
+	switch strings.Join(args, " ") {
+	case "-4 route show default":
+		kind, af = syscall.RTM_GETROUTE, syscall.AF_INET
+	case "-6 route show default":
+		kind, af = syscall.RTM_GETROUTE, syscall.AF_INET6
+	case "-4 neigh show":
+		kind, af = syscall.RTM_GETNEIGH, syscall.AF_INET
+	}
+	if kind != 0 {
+		if raw, err := gatewayNetlink(ctx, kind, af); err == nil {
+			return raw, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	cmd := exec.CommandContext(ctx, resolveBin("ip"), args...)
 	r, err := cmd.StdoutPipe()
 	if err != nil {

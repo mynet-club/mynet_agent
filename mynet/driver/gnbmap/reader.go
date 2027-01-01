@@ -1,4 +1,4 @@
-// Package gnbmap reads only the public runtime counters of an OpenGNB map.
+// Package gnbmap reads only public runtime counters and transport addresses of an OpenGNB map.
 // It never maps mutable pages into the daemon or reads the key fields.
 package gnbmap
 
@@ -190,7 +190,7 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if after.table != h.table || after.local != h.local || after.count != h.count || after.start != h.start || after.heartbeat < h.heartbeat {
+	if !h.consistent(after) {
 		return Snapshot{}, ErrChanged
 	}
 	return result, nil
@@ -200,53 +200,63 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 // failed read yields no partial peers and never causes a CLI fallback.
 // Transient ErrChanged races while gnb updates the map are retried briefly.
 func Read(path string) (Snapshot, error) {
+	return sample(path, nativeLayout().read)
+}
+
+func sample[T any](path string, decode func(io.ReaderAt, uint64) (T, error)) (T, error) {
+	var zero T
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(2 * time.Millisecond)
 		}
-		snap, err := readOnce(path)
+		snap, err := readOnce(path, decode)
 		if err == nil {
 			return snap, nil
 		}
 		lastErr = err
 		if !errors.Is(err, ErrChanged) {
-			return Snapshot{}, err
+			return zero, err
 		}
 	}
-	return Snapshot{}, lastErr
+	return zero, lastErr
 }
 
-func readOnce(path string) (Snapshot, error) {
+func readOnce[T any](path string, decode func(io.ReaderAt, uint64) (T, error)) (T, error) {
+	var zero T
 	before, err := os.Stat(path)
 	if err != nil {
-		return Snapshot{}, err
+		return zero, err
 	}
 	if !before.Mode().IsRegular() {
-		return Snapshot{}, ErrLayout
+		return zero, ErrLayout
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return Snapshot{}, err
+		return zero, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return Snapshot{}, err
+		return zero, err
 	}
 	if !os.SameFile(before, info) {
-		return Snapshot{}, ErrChanged
+		return zero, ErrChanged
 	}
-	result, err := nativeLayout().read(f, uint64(info.Size()))
+	result, err := decode(f, uint64(info.Size()))
 	if err != nil {
-		return Snapshot{}, err
+		return zero, err
 	}
 	after, err := os.Stat(path)
 	if err != nil {
-		return Snapshot{}, err
+		return zero, err
 	}
 	if !os.SameFile(info, after) || info.Size() != after.Size() {
-		return Snapshot{}, ErrChanged
+		return zero, ErrChanged
 	}
 	return result, nil
+}
+
+func (h header) consistent(after header) bool {
+	return after.table == h.table && after.local == h.local && after.count == h.count && after.start == h.start && after.heartbeat >= h.heartbeat
 }

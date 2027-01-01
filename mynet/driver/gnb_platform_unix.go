@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/shared/utils"
 	"golang.org/x/sys/unix"
 )
 
@@ -159,4 +161,35 @@ func (d *GNBDriver) sameConfdirPidsViaProc(exes ...string) []int {
 		}
 	}
 	return pids
+}
+
+// Keep injected executors working for remote/test drivers. The local driver
+// answers its two frequent read-only requests without starting utilities.
+func gnbExec(name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && (runtime.GOOS == "darwin" || platformServiceOwnerFn() != "" && runtime.GOOS == "linux") {
+		if _, err := os.Stat("/run/systemd/system"); os.IsNotExist(err) {
+			return nil, os.ErrNotExist
+		}
+	}
+	if name == "kill" && len(args) == 2 && args[0] == "-0" {
+		pid, err := strconv.Atoi(args[1])
+		if err == nil && pid > 0 {
+			return nil, unix.Kill(pid, 0)
+		}
+		return nil, unix.EINVAL
+	}
+	if name == "ps" && len(args) == 2 && args[0] == "-Ao" && args[1] == "pid=,args=" {
+		if procs, err := utils.NativeGNBProcesses(true); err == nil {
+			var out strings.Builder
+			for _, p := range procs {
+				if strings.ContainsAny(p.RawCmd, "\r\n") {
+					continue
+				}
+				_, rest, _ := strings.Cut(p.RawCmd, " ")
+				fmt.Fprintf(&out, "%d %s %s\n", p.PID, filepath.Base(p.Exe), rest)
+			}
+			return []byte(out.String()), nil
+		}
+	}
+	return execCombined(name, args...)
 }

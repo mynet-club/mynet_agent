@@ -10,7 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/shared/utils"
+	"golang.org/x/sys/windows"
 )
+
+func gnbExec(name string, args ...string) ([]byte, error) { return execCombined(name, args...) }
 
 // gnbExeName Windows 可执行文件带 .exe。
 func gnbExeName() string { return "gnb.exe" }
@@ -23,13 +28,17 @@ func gnbPlatformConfKeys() string { return "if-drv wintun\n" }
 // 无 fork，由 spawnDetached 不 Wait 托住。
 func gnbDaemonLine() string { return "daemon off\n" }
 
-// pidAliveOS Windows 无 kill -0；tasklist 有该 PID 即活。
 func (d *GNBDriver) pidAliveOS(pid int) bool {
-	out, err := d.Exec("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/NH")
+	if pid <= 0 {
+		return false
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(out), strconv.Itoa(pid))
+	defer windows.CloseHandle(h)
+	status, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && status == uint32(windows.WAIT_TIMEOUT)
 }
 
 // pidKillOS Windows 无信号语义；按 PID taskkill（仍不按名字杀）。
@@ -102,14 +111,21 @@ func (d *GNBDriver) lockLifecycleCtx(ctx context.Context) (func(), error) {
 	}
 }
 
-// sameConfdirPidsOS 用 WMI 取 gnb.exe 的命令行（tasklist 不给命令行）。
 func (d *GNBDriver) sameConfdirPidsOS() []int {
-	out, err := d.Exec("powershell", "-NoProfile", "-Command",
-		`Get-CimInstance Win32_Process -Filter "name='gnb.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`)
+	if d.ConfDir == "" {
+		return nil
+	}
+	procs, err := utils.ScanGnbProcs()
 	if err != nil {
 		return nil
 	}
-	return parseSameConfdirPids(string(out), d.ConfDir, gnbExeName())
+	var ids []int
+	for _, p := range procs {
+		if p.ConfDir != "" && strings.EqualFold(filepath.Clean(p.ConfDir), filepath.Clean(d.ConfDir)) {
+			ids = append(ids, p.PID)
+		}
+	}
+	return ids
 }
 
 func (d *GNBDriver) sameConfdirPidsWithESOS(includeES bool) []int {

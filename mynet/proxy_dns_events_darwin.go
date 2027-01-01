@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"sort"
 	"strings"
 )
 
@@ -50,6 +51,9 @@ func hookDNSChangeEvents(ctx context.Context) <-chan struct{} {
 }
 
 func effectiveHookDNSServers() ([]string, error) {
+	if current, err := macGlobalDNS(); err == nil && len(current) > 0 {
+		return current, nil
+	}
 	out, err := exec.Command("scutil", "--dns").Output()
 	if err != nil {
 		return nil, err
@@ -85,6 +89,13 @@ func parseMacPrimaryDNS(text string) ([]string, error) {
 // 只核对实际联网的服务；未连接的 Wi-Fi 或备用网卡不决定当前加速状态。
 func hookSystemDNSOps() systemDNSOps {
 	ops := nativeSystemDNSOps()
+	var snapshot map[string][]string
+	ops.read = func(name string) ([]string, string, error) {
+		if values, ok := snapshot[name]; ok {
+			return values, name, nil
+		}
+		return readSystemDNS(name)
+	}
 	ops.list = func() ([]string, error) {
 		active := map[string]bool{}
 		ifaces, err := net.Interfaces()
@@ -105,6 +116,15 @@ func hookSystemDNSOps() systemDNSOps {
 					active[iface.Name] = true
 				}
 			}
+		}
+		snapshot, err = macActiveDNS(active)
+		if err == nil && len(snapshot) > 0 {
+			names := make([]string, 0, len(snapshot))
+			for name := range snapshot {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			return names, nil
 		}
 		raw, err := exec.Command("networksetup", "-listnetworkserviceorder").Output()
 		if err != nil {

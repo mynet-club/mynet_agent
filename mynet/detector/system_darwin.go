@@ -4,15 +4,13 @@ package detector
 
 import (
 	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
-	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // DarwinSystemDetector —— 与 LinuxSystemDetector 能力面对齐。
-// sw_vers / uname / sysctl.boottime，不依赖 gopsutil。
 type DarwinSystemDetector struct{}
 
 func NewDarwinSystemDetector() *DarwinSystemDetector { return &DarwinSystemDetector{} }
@@ -30,32 +28,11 @@ func (d *DarwinSystemDetector) DetectSystem(ctx DetectionContext) (*SystemInfo, 
 	if h, err := os.Hostname(); err == nil {
 		info.Hostname = h
 	}
-	if out, err := exec.Command("sw_vers", "-productVersion").Output(); err == nil {
-		info.Version = strings.TrimSpace(string(out))
-	}
-	if out, err := exec.Command("sw_vers", "-buildVersion").Output(); err == nil {
-		info.Properties["build"] = strings.TrimSpace(string(out))
-	}
-	if out, err := exec.Command("uname", "-r").Output(); err == nil {
-		info.Kernel = strings.TrimSpace(string(out))
-	}
-	// sysctl -n kern.boottime → { sec = 1712345678, usec = 0 } ...
-	if out, err := exec.Command("sysctl", "-n", "kern.boottime").Output(); err == nil {
-		s := string(out)
-		if i := strings.Index(s, "sec = "); i >= 0 {
-			rest := s[i+len("sec = "):]
-			num := ""
-			for _, c := range rest {
-				if c >= '0' && c <= '9' {
-					num += string(c)
-				} else {
-					break
-				}
-			}
-			if sec, err := strconv.ParseInt(num, 10, 64); err == nil && sec > 0 {
-				info.Uptime = time.Since(time.Unix(sec, 0))
-			}
-		}
+	info.Version, _ = unix.Sysctl("kern.osproductversion")
+	info.Properties["build"], _ = unix.Sysctl("kern.osversion")
+	info.Kernel, _ = unix.Sysctl("kern.osrelease")
+	if tv, err := unix.SysctlTimeval("kern.boottime"); err == nil {
+		info.Uptime = time.Since(time.Unix(tv.Sec, 0))
 	}
 	info.Properties["platform"] = "macos"
 	return info, nil

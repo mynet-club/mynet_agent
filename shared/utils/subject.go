@@ -78,14 +78,6 @@ type ResolveOpts struct {
 // 可注入（测试打桩）：scanGnbProcsFunc。
 var scanGnbProcsFunc = ScanGnbProcs
 
-// ScanGnbProcs 列出本机 gnb 节点相关进程。
-func ScanGnbProcs() ([]GnbProc, error) {
-	if runtime.GOOS == "windows" {
-		return scanGnbProcsWindows()
-	}
-	return scanGnbProcsUnix()
-}
-
 func scanGnbProcsUnix() ([]GnbProc, error) {
 	// Linux 直接扫 /proc：BusyBox `ps` 不认 -ax/-o（OpenWrt 上必然 exit 1），
 	// 而 /proc/<pid>/cmdline 是同一真相源且零依赖。
@@ -175,7 +167,10 @@ func looksLikeGnbCmd(cmd string) bool {
 
 // parseGnbCmd 抽 exe / -c conf / --systemd / index。
 func parseGnbCmd(cmd string) (exe, confDir string, systemd, index bool) {
-	fields := strings.Fields(cmd)
+	return parseGnbArgs(strings.Fields(cmd))
+}
+
+func parseGnbArgs(fields []string) (exe, confDir string, systemd, index bool) {
 	if len(fields) > 0 {
 		exe = fields[0]
 	}
@@ -194,40 +189,40 @@ func parseGnbCmd(cmd string) (exe, confDir string, systemd, index bool) {
 	return
 }
 
-func scanGnbProcsWindows() ([]GnbProc, error) {
-	out, err := exec.Command("powershell", "-NoProfile", "-Command",
-		`Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'gnb.exe' } | ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }`).Output()
-	if err != nil {
-		return nil, fmt.Errorf("powershell 扫 gnb: %w", err)
-	}
-	var procs []GnbProc
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || !strings.Contains(line, "|") {
-			continue
-		}
-		parts := strings.SplitN(line, "|", 2)
-		pid, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-		if err != nil {
-			continue
-		}
-		cmd := parts[1]
-		exe, confDir, systemd, index := parseGnbCmd(cmd)
-		procs = append(procs, GnbProc{PID: pid, Exe: exe, ConfDir: confDir, Systemd: systemd, Index: index, RawCmd: cmd})
-	}
-	return procs, nil
-}
-
 // ── 主体解析 ─────────────────────────────────────────────────
 
 // ResolveSubject 解析主主体。进程锚优先（R1）。
 func ResolveSubject(opts ResolveOpts) (*Subject, error) {
+	return resolveSubject(opts, false)
+}
+
+// ResolveGNBMapPath uses the same node selection and systemd map precedence
+// as diagnostics. Native readers validate the map ABI themselves and do not
+// need to open tool binaries, enumerate residual trees or write a subject cache.
+func ResolveGNBMapPath() (string, error) {
+	s, err := resolveSubject(ResolveOpts{Home: GetMyNetHome()}, true)
+	if err != nil {
+		return "", err
+	}
+	if s == nil || s.MapPath == "" {
+		return "", fmt.Errorf("找不到当前节点的 gnb.map")
+	}
+	return s.MapPath, nil
+}
+
+func resolveSubject(opts ResolveOpts, mapOnly bool) (*Subject, error) {
 	procs, scanErr := scanGnbProcsFunc()
+	selected := func(p GnbProc) (*Subject, error) {
+		if mapOnly {
+			return &Subject{MapPath: resolveMapPath(p)}, nil
+		}
+		return finalize(p, procs, opts)
+	}
 
 	if opts.PID > 0 {
 		for _, p := range procs {
 			if p.PID == opts.PID {
-				return finalize(p, procs, opts)
+				return selected(p)
 			}
 		}
 		return nil, fmt.Errorf("subject: pid %d 不是 gnb 进程", opts.PID)
@@ -262,11 +257,11 @@ func ResolveSubject(opts ResolveOpts) (*Subject, error) {
 	}
 
 	if len(nodes) == 1 {
-		return finalize(nodes[0], procs, opts)
+		return selected(nodes[0])
 	}
 	if len(nodes) > 1 {
 		if chosen := pickByMode(nodes, opts); chosen != nil {
-			return finalize(*chosen, procs, opts)
+			return selected(*chosen)
 		}
 		s := &Subject{Source: "process", Why: "多个 gnb 节点进程并存，需 --pid 或 --conf 指定"}
 		for _, p := range nodes {
@@ -275,7 +270,7 @@ func ResolveSubject(opts ResolveOpts) (*Subject, error) {
 		return s, fmt.Errorf("subject: 发现 %d 个 gnb 节点进程，请用 --pid/--conf 指定", len(nodes))
 	}
 
-	return fallbackNoProcess(procs, opts, scanErr)
+	return resolveFallback(procs, opts, scanErr, mapOnly)
 }
 
 func finalize(p GnbProc, all []GnbProc, opts ResolveOpts) (*Subject, error) {
@@ -383,7 +378,7 @@ func gnbBinDirs(home string) []string {
 	return dirs
 }
 
-func fallbackNoProcess(all []GnbProc, opts ResolveOpts, scanErr error) (*Subject, error) {
+func resolveFallback(all []GnbProc, opts ResolveOpts, scanErr error, mapOnly bool) (*Subject, error) {
 	home := opts.Home
 	if home == "" {
 		home = GetMyNetHome()
@@ -421,6 +416,16 @@ func fallbackNoProcess(all []GnbProc, opts ResolveOpts, scanErr error) (*Subject
 	s.ConfDir = confDir
 	s.Why = "无进程，按 mode.json / 默认树推断"
 
+	if confDir != "" {
+		mp := filepath.Join(confDir, "gnb.map")
+		if fileExists(mp) {
+			s.MapPath = mp
+		}
+	}
+	if mapOnly {
+		return s, nil
+	}
+
 	// 二进制统一装 <prefix>/bin（D4-E；OpenWrt=/usr/bin）；旧内置位只作回退。
 	// 只在该 home 就是系统默认 home 时才认「按 exe 反推的 prefix」——
 	// MYNET_HOME 被指向临时树时，宿主机自身的 /opt/mynet 不属于这棵树。
@@ -450,12 +455,6 @@ func fallbackNoProcess(all []GnbProc, opts ResolveOpts, scanErr error) (*Subject
 		s.ToolsMissing = append(s.ToolsMissing, "suite-mismatch")
 		s.Warnings = append(s.Warnings, err.Error())
 		suiteErr = err
-	}
-	if confDir != "" {
-		mp := filepath.Join(confDir, "gnb.map")
-		if fileExists(mp) {
-			s.MapPath = mp
-		}
 	}
 	for _, tree := range discoverConfTrees(home) {
 		if filepath.Clean(tree) == filepath.Clean(confDir) {

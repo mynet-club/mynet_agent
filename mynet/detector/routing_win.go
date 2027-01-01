@@ -3,23 +3,14 @@
 package detector
 
 import (
-	"encoding/csv"
 	"net"
-	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
+
+	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
-// WindowsRoutingDetector — F-4 / V5-2。
-//
-// 接口走 Go 标准库（net.Interfaces 与平台无关、不依赖本地化文案）；
-// 路由走 PowerShell `Get-NetRoute` 的 CSV 输出。
-//
-// 为什么不解析 `route print` / `netstat -rn`：这两条命令的表头与
-// 「在链路上」（on-link）都是**按系统 UI 语言本地化**的。真机实测（zh-CN）
-// 里网关列叫「网关」、on-link 叫「在链路上」，按英文关键字匹配会整表落空。
-// PowerShell 的属性名是稳定的英文标识符，CSV 也不受 UI 语言影响。
 type WindowsRoutingDetector struct{}
 
 func (d *WindowsRoutingDetector) DetectRouting(ctx DetectionContext) (*RoutingInfo, error) {
@@ -112,11 +103,6 @@ func winIfaceType(ifi net.Interface) string {
 	}
 }
 
-// winRoutes 用 Get-NetRoute 取 IPv4 路由表。字段名是稳定的英文标识符，
-// 不受系统显示语言影响。
-//
-// CSV 而不是 JSON：PS 5.1 的 ConvertTo-Json 对单对象不包数组括号，
-// 解析要分情况；CSV 永远是一行一条。
 func winRoutes(info *RoutingInfo) error {
 	// ifIndex → 接口名，路由表只给索引
 	idxName := map[int]string{}
@@ -127,34 +113,16 @@ func winRoutes(info *RoutingInfo) error {
 		}
 	}
 
-	ps := `Get-NetRoute -AddressFamily IPv4 | Select-Object DestinationPrefix,NextHop,ifIndex,RouteMetric | ConvertTo-Csv -NoTypeInformation`
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Output()
+	rows, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
 	if err != nil {
 		return err
 	}
-	r := csv.NewReader(strings.NewReader(string(out)))
-	rows, err := r.ReadAll()
-	if err != nil || len(rows) < 2 {
-		return err
-	}
-	// rows[0] = 表头
-	for _, row := range rows[1:] {
-		if len(row) < 4 {
-			continue
-		}
-		ifIndex, _ := strconv.Atoi(strings.TrimSpace(row[2]))
-		metric, _ := strconv.Atoi(strings.TrimSpace(row[3]))
-		gw := strings.TrimSpace(row[1])
+	for _, row := range rows {
+		gw := row.NextHop.Addr().String()
 		if gw == "0.0.0.0" {
 			gw = "on-link"
 		}
-		info.Routes = append(info.Routes, RouteEntry{
-			Destination: strings.TrimSpace(row[0]),
-			Gateway:     gw,
-			Interface:   idxName[ifIndex],
-			Metric:      metric,
-			IsActive:    true,
-		})
+		info.Routes = append(info.Routes, RouteEntry{Destination: row.DestinationPrefix.Prefix().String(), Gateway: gw, Interface: idxName[int(row.InterfaceIndex)], Metric: int(row.Metric), IsActive: true})
 	}
 	return nil
 }

@@ -61,7 +61,7 @@ func NewGNBDriver(nodeID int64) *GNBDriver {
 	return &GNBDriver{
 		NodeID:          nodeID,
 		ConfDir:         defaultGnbConfDir(nodeID),
-		Exec:            execCombined,
+		Exec:            gnbExec,
 		Spawn:           spawnDetached,
 		StartProbes:     defaultStartProbes,
 		StartProbeDelay: defaultStartProbeDelay,
