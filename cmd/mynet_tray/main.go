@@ -18,7 +18,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
+
+const releaseBuild = utils.ReleaseBuild
 
 var version = "dev" // -ldflags 注入
 
@@ -29,7 +33,9 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
+		prepareVersionOutput()
 		fmt.Printf("mynet_tray %s\n", version)
+		fmt.Println("build:", utils.ReleaseBuild)
 		return
 	}
 

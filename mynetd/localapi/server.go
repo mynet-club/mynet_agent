@@ -554,10 +554,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
-		"daemon":  "mynetd",
-		"version": utils.AppVersion,
-		"listen":  s.Addr(),
-		"role":    "transport-only",
+		"daemon":        "mynetd",
+		"version":       utils.AppVersion,
+		"release_build": utils.ReleaseBuild,
+		"listen":        s.Addr(),
+		"role":          "transport-only",
 	}
 	if s.GatewayStatus != nil {
 		data["gateway"] = s.GatewayStatus()

@@ -4,15 +4,22 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/mynet-club/mynet_agent/mynetd/localapi"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("mynet-xfer-panel")
+		fmt.Println("build:", utils.ReleaseBuild)
+		return
+	}
 	if os.Geteuid() == 0 {
 		log.Fatal("请以普通用户运行")
 	}

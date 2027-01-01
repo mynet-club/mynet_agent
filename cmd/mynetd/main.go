@@ -70,6 +70,7 @@ func main() {
 			}
 		}
 		fmt.Printf("mynetd %s (%s)\n", utils.AppVersion, commit)
+		fmt.Println("build:", utils.ReleaseBuild)
 		return
 	}
 

@@ -300,6 +300,7 @@ func (m *upgradeManager) Status() localapi.UpgradeStatusResponse {
 		installedProdVer = utils.AppVersion
 	}
 	return localapi.UpgradeStatusResponse{
+		ReleaseBuild:            utils.ReleaseBuild,
 		Enabled:                 pol.Enabled,
 		Channel:                 pol.Channel,
 		Mode:                    pol.Mode,

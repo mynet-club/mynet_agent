@@ -56,6 +56,7 @@ func main() {
 
 	if *version {
 		fmt.Printf("mynet_gateway %s\n", utils.AppVersion)
+		fmt.Println("build:", utils.ReleaseBuild)
 		return
 	}
 

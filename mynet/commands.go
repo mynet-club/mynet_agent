@@ -100,6 +100,7 @@ func Run(args []string) int {
 		fmt.Printf("baseline: %s\n", utils.GnbBaseline)
 		fmt.Printf("patches:  %s\n", utils.GnbPatchStack)
 		fmt.Printf("builder:  %s\n", utils.BuildStamp)
+		fmt.Println("build:", utils.ReleaseBuild)
 		return 0
 	}
 	switch strings.SplitN(cmd, "-", 2)[0] {

@@ -41,6 +41,7 @@ type UpgradeClientHelloRequest struct {
 
 // UpgradeStatusResponse /api/v1/upgrade/status 返回结构（由组合根注入，localapi 不反向 import mynet）。
 type UpgradeStatusResponse struct {
+	ReleaseBuild            string                            `json:"release_build,omitempty"`
 	Enabled                 bool                              `json:"enabled"`
 	Channel                 string                            `json:"channel"`
 	Mode                    string                            `json:"mode"`

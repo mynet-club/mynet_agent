@@ -302,6 +302,7 @@ func (a *App) onReady() {
 	a.mAuto = systray.AddMenuItem(autoTitleUnknown, "登录后自动拉起托盘")
 	systray.AddSeparator()
 	// 「退出应用」= 断隧道 + 停本机服务（2026-10-28 用户裁定：普通用户退出=退出应用）。
+	systray.AddMenuItem("MyNet · "+releaseBuild, "发行构建号").Disable()
 	a.mQuit = systray.AddMenuItem("退出应用", "断开隧道并退出本机服务（mynetd）")
 	a.applyUIModeMenu(initLayout)
 

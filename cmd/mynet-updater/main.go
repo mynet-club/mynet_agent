@@ -19,6 +19,7 @@ func main() {
 	args := os.Args[1:]
 	if len(args) == 1 && (args[0] == "--version" || args[0] == "version") {
 		fmt.Println("mynet-updater " + upgrade.UpdaterVersionV2)
+		fmt.Println("build:", utils.ReleaseBuild)
 		return
 	}
 	tx, err := execute(args)

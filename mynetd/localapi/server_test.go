@@ -109,7 +109,7 @@ func TestStatusEndpoint(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 	body, _ := io.ReadAll(rec.Body)
-	if !strings.Contains(string(body), "transport-only") {
+	if !strings.Contains(string(body), "transport-only") || !strings.Contains(string(body), `"release_build"`) {
 		t.Fatalf("body=%s", body)
 	}
 	var payload map[string]any
