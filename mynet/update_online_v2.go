@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -19,7 +21,49 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
-// Keep planning and execution on the same version of the signed transaction engine.
+// A standalone updater upgrade leaves the CLI and daemon on their previous
+// generation of code. Never lend the old engine the new binary's capabilities.
+// Verify the installed entry against the active signed release before executing it.
+func newerUpdater(root, embedded string) (bool, error) {
+	g, err := upgrade.LoadGenerationV2(root)
+	if err != nil {
+		return false, err
+	}
+	const name = "mynet-updater"
+	rel, ok := g.Packages[name]
+	if !ok {
+		return false, nil // legacy bootstrap
+	}
+	cmp, err := upgrade.CompareVersionsV2(rel.Version, embedded)
+	if err != nil || cmp <= 0 {
+		return false, err
+	}
+	local := checkInstalledPlanPackage(root, name, rel)
+	if local.Problem != "" {
+		return false, errors.New(local.Problem)
+	}
+	entry := "bin/" + name
+	if runtime.GOOS == "windows" {
+		entry += ".exe"
+	}
+	path := filepath.Join(root, filepath.FromSlash(entry))
+	sum, err := planFileSHA256(path)
+	if err != nil || sum != local.Manifest.Files[entry] {
+		return false, errors.New("installed updater differs from active signed package")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, path, "--version").Output()
+	if err != nil {
+		return false, fmt.Errorf("check installed updater version: %w", err)
+	}
+	line, _, _ := strings.Cut(string(raw), "\n")
+	if strings.TrimSpace(line) != name+" "+rel.Version {
+		return false, errors.New("installed updater version differs from active signed package")
+	}
+	return true, nil
+}
+
 func runConfirmedUpdate(action string, req upgrade.ExecuteRequestV2) (json.RawMessage, error) {
 	if action != "run" {
 		return upgrade.RunUpdaterCommandV2(context.Background(), action, req)
@@ -28,6 +72,16 @@ func runConfirmedUpdate(action string, req upgrade.ExecuteRequestV2) (json.RawMe
 		return nil, err
 	}
 	root := upgrade.InstallRootV2()
+	// Delegate before reserving the download lock. The independent updater
+	// revalidates the exact plan, generation and key and calls RunOnlinePlanV2
+	// directly, without recursing through this CLI entry point.
+	newer, err := newerUpdater(root, upgrade.UpdaterVersionV2)
+	if err != nil {
+		return nil, err
+	}
+	if newer {
+		return upgrade.RunUpdaterCommandV2(context.Background(), action, req)
+	}
 	home := utils.GetMyNetHome()
 	e := upgrade.ExecutorV2{Root: root, State: utils.StateDir(), Target: upgrade.HostTargetV2(), Keys: upgrade.TrustedReleasePublicKeys, Runtime: upgrade.NewRuntimeV2WithOptions(upgrade.RuntimeOptionsV2{Root: root, DNSHook: UpgradeDNSHook, TunReady: func() bool { return UpgradeTunnelReady(home) }, PostStartGNB: func() error { return UpgradeReplayRoutes(home) }, CheckUTC: func(unit string) error { return UpgradeUTCHealthy(home, unit) }})}
 	tx, err := RunOnlinePlanV2(e, req)
