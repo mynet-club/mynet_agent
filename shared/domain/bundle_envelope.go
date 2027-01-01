@@ -175,8 +175,10 @@ type GnbRoute struct {
 
 // OrdinaryDiscovery is a positive list for mixed signed and ordinary discovery.
 type OrdinaryDiscovery struct {
-	Servers []string `json:"servers"`
-	Peers   []string `json:"peers"`
+	// Only a server explicitly configured for automatic per-frame dispatch may share the signed endpoint.
+	SharedEndpoint bool     `json:"shared_endpoint,omitempty"`
+	Servers        []string `json:"servers"`
+	Peers          []string `json:"peers"`
 }
 
 // GnbDiscovery index / 静态 endpoint / forward 候选。

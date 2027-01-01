@@ -103,3 +103,20 @@ func TestOrdinaryWriteIntentRevokesFile(t *testing.T) {
 		t.Fatalf("ordinary mode retained file: %v", err)
 	}
 }
+
+func TestSharedIndexRequiresExplicitOptIn(t *testing.T) {
+	g := ordinaryFixture()
+	d := g.Discovery.Ordinary
+	d.Servers = []string{g.Discovery.StaticNodes[0].Endpoint}
+	if _, err := renderOrdinary(g); err == nil {
+		t.Fatal("implicit shared endpoint")
+	}
+	d.SharedEndpoint = true
+	if got, err := renderOrdinary(g); err != nil || got != "index 198.51.100.9 9016\npeer 2\npeer 3\n" {
+		t.Fatalf("shared endpoint: %q %v", got, err)
+	}
+	d.Servers = append(d.Servers, d.Servers[0])
+	if _, err := renderOrdinary(g); err == nil {
+		t.Fatal("duplicate shared endpoint")
+	}
+}
