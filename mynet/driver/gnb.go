@@ -269,6 +269,10 @@ func (d *GNBDriver) WriteIntent(g *domain.GnbIntent) error {
 		return err
 	}
 
+	stale, err := d.staleIndexKeys(g)
+	if err != nil {
+		return err
+	}
 	guard, err := renderFriendLAN(g)
 	if err != nil {
 		return err
@@ -301,7 +305,15 @@ func (d *GNBDriver) WriteIntent(g *domain.GnbIntent) error {
 		return err
 	}
 
-	return d.writeGnbKeys(g)
+	if err := d.writeGnbKeys(g); err != nil {
+		return err
+	}
+	for _, path := range stale {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove retired index member: %w", err)
+		}
+	}
+	return nil
 }
 
 // checkGnbIfname 挡掉会被静默截断或拼坏命令的接口名（规则在 domain.ValidateTunDevice，
@@ -980,7 +992,7 @@ func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	b.WriteString(gnbDaemonLine())
 	b.WriteString(gnbPlatformConfKeys())
 	worker := onOff(g.Options != nil && g.Options.IndexServiceWorker)
-	dedicated := g.Options != nil && g.Options.IndexServiceWorker && g.Options.SafeIndex && (g.Options.IndexServiceMode == "auto" || g.Options.IndexServiceMode == "secure")
+	dedicated := dedicatedIndex(g)
 	if dedicated && g.Options.IndexServiceMode == "auto" {
 		worker = "auto"
 	}
@@ -1548,4 +1560,56 @@ func linkFromStatus(p *domain.VPNPeer) string {
 	default:
 		return "offline"
 	}
+}
+
+func dedicatedIndex(g *domain.GnbIntent) bool {
+	return g.Options != nil && g.Options.IndexServiceWorker && g.Options.SafeIndex && (g.Options.IndexServiceMode == "auto" || g.Options.IndexServiceMode == "secure")
+}
+
+// Only dedicated indexes own the complete set of numbered peer files.
+// Reject incomplete projections before modifying any configuration.
+func (d *GNBDriver) staleIndexKeys(g *domain.GnbIntent) ([]string, error) {
+	if !dedicatedIndex(g) {
+		return nil, nil
+	}
+	keys := g.Identity.PeerPublicKeys
+	seen := make(map[string]bool, len(g.Nodes))
+	for _, n := range g.Nodes {
+		id := n.NodeID
+		if !indexNodeID(id) || seen[id] || (id != g.Identity.NodeID && strings.TrimSpace(keys[id]) == "") {
+			return nil, fmt.Errorf("gnb: inconsistent index member list")
+		}
+		seen[id] = true
+	}
+	if !seen[g.Identity.NodeID] || len(seen) != len(keys)+1 {
+		return nil, fmt.Errorf("gnb: incomplete index member list")
+	}
+	dir := filepath.Join(d.ConfDir, "ed25519")
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("gnb: expected real ed25519 directory")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var stale []string
+	for _, file := range files {
+		id, ok := strings.CutSuffix(file.Name(), ".public")
+		if ok && indexNodeID(id) && !seen[id] && file.Type().IsRegular() {
+			stale = append(stale, filepath.Join(dir, file.Name()))
+		}
+	}
+	return stale, nil
+}
+
+func indexNodeID(id string) bool {
+	n, err := strconv.ParseUint(id, 10, 64)
+	return err == nil && n > 0 && strconv.FormatUint(n, 10) == id
 }

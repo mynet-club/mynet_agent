@@ -919,3 +919,56 @@ func TestIndexServiceOptIn(t *testing.T) {
 		t.Fatal("auto enabled client worker")
 	}
 }
+
+func TestDedicatedIndexRetiresKeys(t *testing.T) {
+	d := &GNBDriver{ConfDir: t.TempDir()}
+	dir := filepath.Join(d.ConfDir, "ed25519")
+	file := func(name string) string { return filepath.Join(dir, name) }
+	g := &domain.GnbIntent{Options: &domain.GnbOptions{IndexServiceWorker: true, SafeIndex: true, IndexServiceMode: "auto"}, Identity: domain.GnbIdentity{NodeID: "1", PeerPublicKeys: map[string]string{"2": strings.Repeat("b", 64)}}, Nodes: []domain.GnbNode{{NodeID: "1", TunAddress: "10.0.0.1/32"}, {NodeID: "2", TunAddress: "10.0.0.2/32"}}}
+	apply := func() {
+		t.Helper()
+		if err := d.WriteIntent(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+	for _, name := range []string{"1.public", "3.public", "notes.public", "2.public.bak"} {
+		if err := os.WriteFile(file(name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.Options.IndexServiceMode = ""
+	apply()
+	if _, err := os.Stat(file("3.public")); err != nil {
+		t.Fatal(err)
+	}
+	g.Options.IndexServiceMode = "secure"
+	g.Identity.PeerPublicKeys = nil
+	if d.WriteIntent(g) == nil {
+		t.Fatal("accepted incomplete roster")
+	}
+	if _, err := os.Stat(file("3.public")); err != nil {
+		t.Fatal(err)
+	}
+	g.Identity.PeerPublicKeys = map[string]string{"2": strings.Repeat("c", 64)}
+	apply()
+	if b, err := os.ReadFile(file("2.public")); err != nil || string(b) != g.Identity.PeerPublicKeys["2"] {
+		t.Fatal("rotation failed")
+	}
+	if _, err := os.Stat(file("3.public")); !os.IsNotExist(err) {
+		t.Fatal("retired key retained")
+	}
+	g.Nodes = g.Nodes[:1]
+	g.Identity.PeerPublicKeys = map[string]string{}
+	g.Options.IndexServiceMode = "auto"
+	apply()
+	apply()
+	if _, err := os.Stat(file("2.public")); !os.IsNotExist(err) {
+		t.Fatal("last key retained")
+	}
+	for _, name := range []string{"1.public", "notes.public", "2.public.bak"} {
+		if _, err := os.Stat(file(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

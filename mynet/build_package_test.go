@@ -12,6 +12,17 @@ import (
 
 func TestBuildSourcesFingerprintTracksAssets(t *testing.T) {
 	root := t.TempDir()
+	// Release tests also run from git archive, without checkout metadata.
+	source := filepath.Join(root, "source")
+	for _, args := range [][]string{
+		{"init", "-q", source},
+		{"-C", source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+			"-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("fixture git: %v %s", err, out)
+		}
+	}
 	assets, output := filepath.Join(root, "spa"), filepath.Join(root, "SOURCES.txt")
 	if err := os.Mkdir(assets, 0o700); err != nil {
 		t.Fatal(err)
@@ -24,7 +35,7 @@ func TestBuildSourcesFingerprintTracksAssets(t *testing.T) {
 	}
 	run := func(repo string, wantOK bool) string {
 		t.Helper()
-		out, err := exec.Command("sh", "../scripts/build-sources.sh", repo, "..", assets, "-", output).CombinedOutput()
+		out, err := exec.Command("sh", "../scripts/build-sources.sh", repo, source, assets, "-", output).CombinedOutput()
 		if (err == nil) != wantOK {
 			t.Fatalf("sources err=%v output=%s", err, out)
 		}
@@ -38,12 +49,12 @@ func TestBuildSourcesFingerprintTracksAssets(t *testing.T) {
 		return string(data)
 	}
 	writeIndex("first build")
-	first := run("..", true)
-	if again := run("..", true); again != first {
+	first := run(source, true)
+	if again := run(source, true); again != first {
 		t.Fatal("same inputs produced different provenance")
 	}
 	writeIndex("second build")
-	if changed := run("..", true); changed == first {
+	if changed := run(source, true); changed == first {
 		t.Fatal("changed GUI content retained old fingerprint")
 	}
 	if err := os.Remove(output); err != nil {
