@@ -215,6 +215,7 @@ type GnbRelayRoute struct {
 type GnbOptions struct {
 	LimitedProbe       bool   `json:"limited_probe,omitempty"`
 	RelayOnly          bool   `json:"relay_only,omitempty"` // 移动端需显式允许静默，独立于端口探测范围
+	IndexServiceMode   string `json:"index_service_mode,omitempty"`
 	IndexServiceWorker bool   `json:"index_service_worker,omitempty"`
 	MultiSocket        bool   `json:"multi_socket,omitempty"`
 	SafeIndex          bool   `json:"safe_index,omitempty"`

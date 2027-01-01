@@ -979,7 +979,12 @@ func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	}
 	b.WriteString(gnbDaemonLine())
 	b.WriteString(gnbPlatformConfKeys())
-	fmt.Fprintf(&b, "index-service-worker %s\n", onOff(g.Options != nil && g.Options.IndexServiceWorker))
+	worker := onOff(g.Options != nil && g.Options.IndexServiceWorker)
+	dedicated := g.Options != nil && g.Options.IndexServiceWorker && g.Options.SafeIndex && (g.Options.IndexServiceMode == "auto" || g.Options.IndexServiceMode == "secure")
+	if dedicated && g.Options.IndexServiceMode == "auto" {
+		worker = "auto"
+	}
+	fmt.Fprintf(&b, "index-service-worker %s\n", worker)
 
 	if g.Options != nil {
 		if g.Options.MTU > 0 {
@@ -991,7 +996,11 @@ func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 			fmt.Fprintf(&b, "passcode %s\n", p)
 		}
 	}
-	if mobile {
+	if dedicated {
+		// Index membership is not a forwarding or peer-discovery grant.
+		b.WriteString("node-worker off\nindex-worker off\nnode-detect-worker off\n")
+		b.WriteString("direct-forwarding off\nstandard-forwarding off\nunified-forwarding off\nforward off\n")
+	} else if mobile {
 		// 统一转发同时控制使用和公告，移动端关闭它，保留直连及显式指定的转发节点。
 		b.WriteString("node-detect-worker off\n")
 		b.WriteString("direct-forwarding on\nstandard-forwarding off\nunified-forwarding off\nforward off\n")
@@ -1010,7 +1019,7 @@ func renderGNBNodeConf(g *domain.GnbIntent, platform string) string {
 	// zip-level -1 = 默认级别；memory tiny = 小内存机型默认（gnb 历史包同款）。
 	b.WriteString("zip auto\n")
 	b.WriteString("zip-level -1\n")
-	if !mobile {
+	if !mobile && !dedicated {
 		b.WriteString("forward on\n")
 	}
 	b.WriteString("keepalive 25\n")

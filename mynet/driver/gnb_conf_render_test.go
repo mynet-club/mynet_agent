@@ -902,4 +902,20 @@ func TestIndexServiceOptIn(t *testing.T) {
 	if !strings.Contains(RenderGNBNodeConf(g), "index-service-worker on\n") {
 		t.Fatal("explicit opt-in ignored")
 	}
+	g.Options.IndexServiceMode = "auto"
+	if strings.Contains(RenderGNBNodeConf(g), "index-service-worker auto") {
+		t.Fatal("auto requires safe index")
+	}
+	g.Options.SafeIndex = true
+	if !strings.Contains(RenderGNBNodeConf(g), "index-service-worker auto\n") {
+		t.Fatal("missing auto worker")
+	}
+	g.Options.IndexServiceMode = "secure"
+	if conf := RenderGNBNodeConf(g); !strings.Contains(conf, "index-service-worker on\n") || strings.Contains(conf, "forward on\n") || !strings.Contains(conf, "node-worker off\n") {
+		t.Fatal("dedicated index must not forward")
+	}
+	g.Options.IndexServiceWorker = false
+	if !strings.Contains(RenderGNBNodeConf(g), "index-service-worker off\n") {
+		t.Fatal("auto enabled client worker")
+	}
 }
