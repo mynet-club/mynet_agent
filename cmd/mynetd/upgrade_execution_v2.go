@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,7 +31,7 @@ func (m *upgradeManager) ExecuteV2(_ context.Context, action string, req upgrade
 
 func (m *upgradeManager) StatusV2(_ context.Context) (any, bool, error) {
 	result, err := m.updaterResult([]string{"update", "--v2-status"})
-	return result, string(result) != "null", err
+	return result, !bytes.Equal(bytes.TrimSpace(result), []byte("null")), err
 }
 
 func (m *upgradeManager) updaterResult(args []string) (json.RawMessage, error) {

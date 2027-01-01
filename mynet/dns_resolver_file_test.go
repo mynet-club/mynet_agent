@@ -17,6 +17,10 @@ func resolverFixture(t *testing.T) (string, string) {
 	if err := os.WriteFile(path, []byte(original), 0640); err != nil {
 		t.Fatal(err)
 	}
+	// Set the exact pre-takeover mode even when the runner uses umask 077.
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
 	return path, original
 }
 func TestResolverFileRestoresFullContentAndPermissions(t *testing.T) {
