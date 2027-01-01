@@ -374,8 +374,16 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 }
 
 // Only the managed Beta is active until the upstream Release is integrated.
+func approvedGNBReleaseCandidate(version string) bool {
+	switch version {
+	case "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3":
+		return true
+	}
+	return false
+}
+
 func checkGNB17Channel(version, channel string) error {
-	if channel == "beta" && (version == "1.7.0-beta" || version == "1.7.0-beta-rc.1" || version == "1.7.0-beta-rc.2") {
+	if channel == "beta" && (version == "1.7.0-beta" || approvedGNBReleaseCandidate(version)) {
 		return nil
 	}
 	return fmt.Errorf("unapproved GNB 1.7 version %q for channel %q", version, channel)
@@ -428,7 +436,7 @@ func verifyGNBBuild(payload, sums, ext string, programs []string, sourceVersion 
 			// A Dev snapshot and a managed revision can share the same upstream
 			// protocol. Require the binary's own revision before signing.
 			label := "Dev " + sourceVersion
-			if sourceVersion == "1.7.0-beta-rc.1" || sourceVersion == "1.7.0-beta-rc.2" {
+			if approvedGNBReleaseCandidate(sourceVersion) {
 				label = sourceVersion
 			}
 			banner := "GNB version " + label + "  protocol version 1.7.0\x00"

@@ -216,6 +216,8 @@ func TestManagedGNBReleaseIdentity(t *testing.T) {
 	}{
 		{"historical binary inspection only", "1.7.0.1", "1.7.0.1", markers, true},
 		{"beta", "1.7.0", "1.7.0", markers, true},
+		{"rc3 candidate", "1.7.0-beta-rc.3", "1.7.0-beta-rc.3", markers, true},
+		{"rc2 relabelled rc3", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3", markers, false},
 		{"LAN candidate", "1.7.0-beta-rc.2", "1.7.0-beta-rc.2", markers, true},
 		{"wrong LAN candidate", "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", markers, false},
 		{"integrated beta", "1.7.0-beta-rc.1", "1.7.0-beta-rc.1", markers, true},
@@ -228,7 +230,7 @@ func TestManagedGNBReleaseIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			label := "Dev " + tc.binaryVersion
-			if tc.binaryVersion == "1.7.0-beta-rc.1" || tc.binaryVersion == "1.7.0-beta-rc.2" {
+			if tc.binaryVersion == "1.7.0-beta-rc.1" || tc.binaryVersion == "1.7.0-beta-rc.2" || tc.binaryVersion == "1.7.0-beta-rc.3" {
 				label = tc.binaryVersion
 			}
 			data := []byte(tc.features + "GNB version " + label + "  protocol version 1.7.0\x00")
@@ -261,7 +263,10 @@ func TestGNB17ApprovedChannels(t *testing.T) {
 		{"1.7.0-beta-rc.2", "beta", true},
 		{"1.7.0-beta-rc.2", "stable", false},
 		{"1.7.0-beta-rc.2", "dev", false},
-		{"1.7.0-beta-rc.3", "beta", false},
+		{"1.7.0-beta-rc.3", "beta", true},
+		{"1.7.0-beta-rc.3", "stable", false},
+		{"1.7.0-beta-rc.3", "dev", false},
+		{"1.7.0-beta-rc.4", "beta", false},
 		{"1.7.1-beta", "beta", false},
 		{"1.7.0-beta-rc.1", "stable", false},
 		{"1.7.0-beta-rc.1", "dev", false},
