@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 const start = 2168
@@ -129,5 +130,28 @@ func TestForcedRelayHidesLANEndpoint(t *testing.T) {
 	s, err := l.read(bytes.NewReader(b), uint64(len(b)))
 	if err != nil || s.Nodes[0].Endpoint4.IsValid() {
 		t.Fatalf("forced relay retained a LAN endpoint: %v", err)
+	}
+}
+
+func TestRunningCore(t *testing.T) {
+	l := nativeLayout()
+	path := filepath.Join(t.TempDir(), "gnb.map")
+	now := uint64(time.Now().Unix())
+	for _, tc := range []struct {
+		flag     uint32
+		id, beat uint64
+		want     bool
+	}{
+		{1, 7, now, true}, {0, 7, now, false}, {1, 8, now, false}, {1, 7, now - 20, false},
+	} {
+		b := fixture(l)
+		l.order.PutUint32(b[2112:], tc.flag)
+		l.order.PutUint64(b[2136:], tc.beat)
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := RunningCore(path, tc.id); err != nil || got != tc.want {
+			t.Fatalf("%+v got %v err %v", tc, got, err)
+		}
 	}
 }

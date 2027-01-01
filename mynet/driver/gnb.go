@@ -114,9 +114,9 @@ func (d *GNBDriver) IsProcessAlive() bool {
 }
 
 func (d *GNBDriver) Capabilities() domain.DriverCaps {
-	// HotReload：gnb_ctl -w core.flag=2 未验证 → 如实 false
+	// 只有当前实例能安全接收 SIGHUP 且能核验新核心时才报告热重载。
 	return domain.DriverCaps{
-		HotReload:       false,
+		HotReload:       d.canSignalReload(),
 		Discovery:       true,
 		Proxy:           true,
 		CustomKeyUpload: true,
@@ -434,13 +434,20 @@ func (d *GNBDriver) Start() error {
 	return d.withLifecycle(d.startLocked)
 }
 
-func (d *GNBDriver) startLocked() error {
-	log := logger.Comp("driver")
+func (d *GNBDriver) checkProbeMarker() error {
 	if _, err := os.Stat(filepath.Join(d.ConfDir, "probe.enabled")); err == nil {
 		if err = d.checkFeatures("Probe", "probe-v1"); err != nil {
 			return err
 		}
 	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (d *GNBDriver) startLocked() error {
+	log := logger.Comp("driver")
+	if err := d.checkProbeMarker(); err != nil {
 		return err
 	}
 	managed, utcErr := d.utcManaged()
@@ -651,11 +658,13 @@ func (d *GNBDriver) readPidFile() (int, error) {
 	return pid, nil
 }
 
-// Reload 退化为 Stop+Start（热重启未验证）。
-//
-// ⚠️ 两步必须在**同一把生命周期锁内**：分别调 Start/Stop 会各自取锁 —— 既可能自锁死，
-// 也把「停完再起」这个原子语义拆开（那正是重叠 reload 留下两个 gnb 的形态）。
-func (d *GNBDriver) Reload() error {
+// Reload serializes native HUP and the compatibility restart under one lifecycle lock.
+func (d *GNBDriver) Reload() error { return d.reload(true) }
+
+// Restart explicitly replaces the process, including after a binary upgrade.
+func (d *GNBDriver) Restart() error { return d.reload(false) }
+
+func (d *GNBDriver) reload(allowSignal bool) error {
 	// R2 死限：异构建/混批拒起（同 Start）。
 	if err := utils.CheckGNBSuite(d.gnbBinary()); err != nil {
 		return err
@@ -674,8 +683,16 @@ func (d *GNBDriver) Reload() error {
 		if handled, err := delegatePlatformService(d.Exec, "restart"); handled {
 			return err
 		}
-		logger.Comp("driver").Info("gnb reload", "conf", d.ConfDir)
-		_ = d.stopLocked()
+		if err := d.checkProbeMarker(); err != nil {
+			return err
+		}
+		if allowSignal && !managed {
+			if handled, err := d.signalReload(); handled {
+				return err
+			}
+		}
+		logger.Comp("driver").Info("gnb restart", "conf", d.ConfDir)
+		_ = d.stopLocked() // 兼容首次 reload 时尚无 pid 文件，startLocked 会收敛残留进程。
 		return d.startLocked()
 	})
 }

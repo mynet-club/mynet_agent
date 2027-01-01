@@ -45,16 +45,35 @@ func NativeGNBProcesses(includeES bool) ([]GnbProc, error) {
 			continue
 		}
 		pid := int(kp.Proc.P_pid)
-		raw, err := unix.SysctlRaw("kern.procargs2", pid)
+		p, err := nativeGNBProc(pid)
 		if err != nil {
 			return nil, err
 		}
-		args, err := darwinArgs(raw)
-		if err != nil {
-			return nil, err
-		}
-		exe, dir, systemd, index := parseGnbArgs(args)
-		found = append(found, GnbProc{PID: pid, Exe: exe, ConfDir: dir, Systemd: systemd, Index: index, RawCmd: strings.Join(args, " ")})
+		found = append(found, p)
 	}
 	return found, nil
+}
+
+// NativeGNBProcess checks one owner without querying unrelated users' argv.
+func NativeGNBProcess(pid int) (GnbProc, error) {
+	kp, e := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if e != nil {
+		return GnbProc{}, e
+	}
+	if unix.ByteSliceToString(kp.Proc.P_comm[:]) != "gnb" {
+		return GnbProc{}, fmt.Errorf("pid %d is not gnb", pid)
+	}
+	return nativeGNBProc(pid)
+}
+func nativeGNBProc(pid int) (GnbProc, error) {
+	raw, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil {
+		return GnbProc{}, err
+	}
+	args, err := darwinArgs(raw)
+	if err != nil {
+		return GnbProc{}, err
+	}
+	exe, dir, systemd, index := parseGnbArgs(args)
+	return GnbProc{PID: pid, Exe: exe, ConfDir: dir, Systemd: systemd, Index: index, RawCmd: strings.Join(args, " ")}, nil
 }

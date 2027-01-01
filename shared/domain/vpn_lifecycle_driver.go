@@ -5,8 +5,7 @@ package domain
 // 存在的意义：各驱动能力并不对齐（gnb 有 P2P 索引发现与内建 proxy 标志，
 // wireguard 没有等价物）。调用方必须按本结构分支，而不是假设「换了驱动功能一样」。
 type DriverCaps struct {
-	// HotReload 支持配置热生效（无需冷启）。gnb 侧依赖 gnb_ctl -w core.flag=2，
-	// 该能力在目标 gnb 版本上尚未验证，故实现时应如实返回 false。
+	// HotReload indicates support for an in-process reload of the current instance.
 	HotReload bool `json:"hot_reload"`
 
 	// Discovery 支持索引/发现服务（对应 VPNBundle.Discovery）。
@@ -48,11 +47,7 @@ type VPNLifecycleDriver interface {
 	// Stop 停止当前节点。
 	Stop() error
 
-	// Reload 重载配置：优先热重启，失败回落冷启。
-	//
-	// 注意：gnb 的热重启机制（gnb_ctl -b gnb.map -w core.flag=2）在仓库中
-	// 尚无任何实现，实现本接口时应退化为 Stop + Start，并且 Capabilities().HotReload
-	// 必须如实返回 false（见 spec/driver-abstraction.md §5 的 R5）。
+	// Reload prefers native reload when available. An unconfirmed reload can return an error.
 	Reload() error
 
 	// Status 返回运行时状态。

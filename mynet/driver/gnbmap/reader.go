@@ -99,6 +99,9 @@ func (l layout) header(r io.ReaderAt, size uint64) (header, error) {
 				return h, ErrLayout
 			}
 		case 4:
+			if length < 20 {
+				return h, ErrLayout
+			}
 			h.local = u(buf[16:])
 		case 5:
 			if length != 8 {
@@ -205,6 +208,28 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 // Transient ErrChanged races while gnb updates the map are retried briefly.
 func Read(path string) (Snapshot, error) {
 	return sample(path, nativeLayout().read)
+}
+
+// RunningCore reads only the public core flag after the name and local UUID.
+// During a hot restart a new map exists before its workers have started.
+func RunningCore(path string, nodeID uint64) (bool, error) {
+	return readOnce(path, func(r io.ReaderAt, size uint64) (bool, error) {
+		l := nativeLayout()
+		h, err := l.header(r, size)
+		if err != nil {
+			return false, err
+		}
+		if nodeID == 0 || h.local != nodeID || h.count == 0 {
+			return false, nil
+		}
+		off := l.order.Uint64(h.table[4*8:])
+		var b [4]byte
+		if _, err := r.ReadAt(b[:], int64(off+8+16)); err != nil {
+			return false, err
+		}
+		now := uint64(time.Now().Unix())
+		return l.order.Uint32(b[:]) == 1 && h.heartbeat <= now && now-h.heartbeat < 15, nil
+	})
 }
 
 func sample[T any](path string, decode func(io.ReaderAt, uint64) (T, error)) (T, error) {

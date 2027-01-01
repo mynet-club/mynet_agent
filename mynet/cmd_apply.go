@@ -364,7 +364,7 @@ func cmdService(args []string) int {
 		fmt.Printf("stopped %s\n", name)
 		return 0
 	case "reload", "restart":
-		// UI 用语是「重启」；CLI 历史名是 reload。两者同一动作。
+		// 显式 restart 保留换进程语义，配置刷新优先原生 reload。
 		// 先投影再重启：refresh-config 只写原生配置，运行投影在 ApplyFromActive
 		// 里生成 —— 旧序「先 Reload 后 applyAfterStart」让 gnb 重启读的是旧投影，
 		// 配置永远差一代。
@@ -376,7 +376,11 @@ func cmdService(args []string) int {
 		_ = applyCommand([]string{"--clear"}, true)
 		_ = os.Setenv("MYNET_SKIP_POST_START_APPLY", "1")
 		defer os.Unsetenv("MYNET_SKIP_POST_START_APPLY")
-		if err := d.Reload(); err != nil {
+		reload := d.Reload
+		if r, ok := d.(interface{ Restart() error }); ok && action == "restart" {
+			reload = r.Restart
+		}
+		if err := reload(); err != nil {
 			fmt.Fprintf(os.Stderr, "reload %s: %v\n", name, err)
 			return 1
 		}
