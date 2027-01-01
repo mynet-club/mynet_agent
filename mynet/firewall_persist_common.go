@@ -465,8 +465,12 @@ var ErrNoPersistenceSurface = errors.New(
 // WriteFirewallNftArtifact 写 nft 产物到 $MYNET_HOME/scripts/（共享，平台无关）。
 // dev 为空时清掉旧文件，免得留着上一版接口名的规则。
 func WriteFirewallNftArtifact(home, tunDev string) error {
+	return writeFirewallNftForWAN(home, tunDev, firewallResolvedWAN())
+}
+
+func writeFirewallNftForWAN(home, tunDev, wan string) error {
 	path := FirewallNftPath(home)
-	body, err := FirewallNftRules(tunDev)
+	body, err := firewallNftRules(tunDev, wan, firewallListenPortResolver())
 	if err != nil {
 		return err
 	}

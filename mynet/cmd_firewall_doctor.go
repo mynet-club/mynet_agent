@@ -89,6 +89,12 @@ func cmdFirewallDoctor(args []string) int {
 
 	// 存活态：产物 ↔ 内核 一致性（被 reset 了要看得见）
 	rep.Alive = checkRulesAlive()
+	if runtime.GOOS == "linux" && currentFirewallBackend() != FirewallBackendFw4 {
+		if reason := forwardWarning(currentTunHealth(utils.GetMyNetHome()).TunIface, firewallResolvedWAN()); reason != "" {
+			rep.ForwardError = reason
+			rep.Warnings = append(rep.Warnings, reason)
+		}
+	}
 
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -103,20 +109,21 @@ func cmdFirewallDoctor(args []string) int {
 	if !rep.Machine.Accepted && (rep.Machine.Backend == "nft" || rep.Machine.Backend == "iptables") {
 		return 1
 	}
-	if rep.Alive != nil && rep.Alive.Lost {
+	if rep.ForwardError != "" || (rep.Alive != nil && rep.Alive.Lost) {
 		return 1
 	}
 	return 0
 }
 
 type firewallDoctorReport struct {
-	Subject     *utils.Subject   `json:"subject,omitempty"`
-	UDPPort     int              `json:"udp_port"`
-	Machine     machinePortCheck `json:"machine"`
-	Cloud       cloudPortCheck   `json:"cloud"`
-	Persistence *persistCheck    `json:"persistence,omitempty"`
-	Alive       *aliveCheck      `json:"alive,omitempty"`
-	Warnings    []string         `json:"warnings,omitempty"`
+	ForwardError string           `json:"forward_error,omitempty"`
+	Subject      *utils.Subject   `json:"subject,omitempty"`
+	UDPPort      int              `json:"udp_port"`
+	Machine      machinePortCheck `json:"machine"`
+	Cloud        cloudPortCheck   `json:"cloud"`
+	Persistence  *persistCheck    `json:"persistence,omitempty"`
+	Alive        *aliveCheck      `json:"alive,omitempty"`
+	Warnings     []string         `json:"warnings,omitempty"`
 }
 
 // aliveCheck 存活态 —— 你第 4 条「不追求 100% 恢复，但必须可感知」的那半。

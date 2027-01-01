@@ -30,10 +30,17 @@ import (
 //
 // tunDev 可为空（bundle 未就绪）：产物只出骨架，等 sync 按实际接口名重写。
 func WriteFirewallInclude(home, tunDev string) error {
+	if tunDev != "" {
+		h := currentTunHealth(home)
+		if h.VpnIPAttached && h.TunIface != tunDev {
+			return fmt.Errorf("拒绝写入错误防火墙接口，配置 %q，当前节点地址实际位于 %q", tunDev, h.TunIface)
+		}
+	}
 	if err := ensureProxyExitReplay(home, tunDev); err != nil {
 		return err
 	}
-	body, err := FirewallIncludeScript(tunDev)
+	wan := firewallResolvedWAN()
+	body, err := firewallIncludeScript(tunDev, wan)
 	if err != nil {
 		return err
 	}
@@ -45,7 +52,10 @@ func WriteFirewallInclude(home, tunDev string) error {
 		return fmt.Errorf("写 include: %w", err)
 	}
 	// nft 产物是**系统原生加载器** `nft -f` 的输入（规则本体不进 Go，见 LoadFirewallRules）。
-	if err := WriteFirewallNftArtifact(home, tunDev); err != nil {
+	if err := syncForwardArtifact(home, tunDev, wan); err != nil {
+		return err
+	}
+	if err := writeFirewallNftForWAN(home, tunDev, wan); err != nil {
 		return fmt.Errorf("写 nft 产物: %w", err)
 	}
 
@@ -94,7 +104,13 @@ func LoadFirewallRules(home string) error {
 func SyncFirewallTunDevice(tunDev string) (bool, error) {
 	// WriteFirewallInclude 已写当前接口产物，LoadFirewallRules 已加载它。
 	// 不重载整套系统防火墙，避免再次 flush 其他刚应用的规则。
-	return false, validateTunDeviceName(tunDev)
+	if err := validateTunDeviceName(tunDev); err != nil {
+		return false, err
+	}
+	if reason := forwardWarning(tunDev, firewallResolvedWAN()); reason != "" {
+		return false, fmt.Errorf("%s", reason)
+	}
+	return false, nil
 }
 
 func writeNetfilterReplayPlugin(home string) error {
