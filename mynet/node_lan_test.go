@@ -44,6 +44,20 @@ func TestReadLANStatusEvidence(t *testing.T) {
 	}
 }
 
+func TestLANBadgeRequiresCurrentEndpoint(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil || len(ifaces) == 0 {
+		t.Fatal("need one local interface")
+	}
+	for _, ep := range []string{"192.168.1.2:9016", "192.168.1.2:9017", "192.168.1.3:9016", ""} {
+		st := NodeStatus{NodeID: "100", ProcessPID: 42, Peers: []PeerRow{{NodeID: "200", LocalNodeID: "100", ConnectionStatus: "direct", directEndpoint: ep}}}
+		readLANStatus(&st, strings.NewReader(fmt.Sprintf("lan2 42 100 100\n200 3232235778 9016 %d 99\n", ifaces[0].Index)), 100, true)
+		if st.Peers[0].LANDirect != (ep == "192.168.1.2:9016") {
+			t.Fatalf("incorrect LAN label for endpoint %q", ep)
+		}
+	}
+}
+
 func TestConnectedLANEndpoint(t *testing.T) {
 	n := &net.IPNet{IP: net.ParseIP("192.168.1.20"), Mask: net.CIDRMask(24, 32)}
 	for _, ip := range []string{"192.168.1.0", "192.168.1.20", "192.168.1.255", "192.168.2.1", "8.8.8.8", ""} {

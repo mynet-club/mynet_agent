@@ -537,7 +537,9 @@ func runAgent(ctx context.Context) {
 						if !current() {
 							return context.Canceled
 						}
-						if changed, prev := egressCache.Update(obsIP); changed {
+						if obsIP = utils.PublicObservation(obsIP); obsIP == "" {
+							egressCache.reset()
+						} else if changed, prev := egressCache.Update(obsIP); changed {
 							logger.Info("观测到节点出网 IP 变化", "node_id", nodeID, "old_ip", prev, "new_ip", obsIP)
 						}
 						return nil
@@ -551,7 +553,7 @@ func runAgent(ctx context.Context) {
 						if !current() {
 							return context.Canceled
 						}
-						if obsIP != "" {
+						if obsIP = utils.PublicObservation(obsIP); obsIP != "" {
 							_, _ = egressCache.Update(obsIP)
 						}
 						return nil

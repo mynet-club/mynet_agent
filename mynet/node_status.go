@@ -105,16 +105,18 @@ type IndexNodeRow struct {
 // ConnectionStatus/LocalNodeID/LastConfirmedAt/ObservedAt 为双状态模型标准字段，
 // Link/LatencyMs 保留向后兼容。
 type PeerRow struct {
-	LANDirect     bool   `json:"lan_direct,omitempty"`
-	LANVerifiedAt int64  `json:"lan_verified_at,omitempty"`
-	LANEndpoint   string `json:"lan_endpoint,omitempty"`
-	LANInterface  string `json:"lan_interface,omitempty"`
-	Transport     string `json:"transport,omitempty"`
-	LocalNodeID   string `json:"local_node_id,omitempty"`
-	NodeID        string `json:"node_id"`
-	Overlay       string `json:"overlay,omitempty"`
-	IsSelf        bool   `json:"is_self"`
-	Routed        bool   `json:"routed"`
+	directEndpoint      string
+	LANDirect           bool   `json:"lan_direct,omitempty"`
+	LANEndpointVerified bool   `json:"lan_endpoint_verified,omitempty"`
+	LANVerifiedAt       int64  `json:"lan_verified_at,omitempty"`
+	LANEndpoint         string `json:"lan_endpoint,omitempty"`
+	LANInterface        string `json:"lan_interface,omitempty"`
+	Transport           string `json:"transport,omitempty"`
+	LocalNodeID         string `json:"local_node_id,omitempty"`
+	NodeID              string `json:"node_id"`
+	Overlay             string `json:"overlay,omitempty"`
+	IsSelf              bool   `json:"is_self"`
+	Routed              bool   `json:"routed"`
 	// Link 兼容链路态：direct / relay / offline / unknown / local
 	Link string `json:"link,omitempty"`
 	// ConnectionStatus 统一连接状态：direct / relay / disconnected / connecting / unknown / local
@@ -200,6 +202,7 @@ func defaultProbe() statusProbe {
 
 // PeerLinkInfo 本地网界面的对端链路态（脱敏后的最小子集）。
 type PeerLinkInfo struct {
+	directEndpoint   string
 	LANDirect        bool
 	Link             string
 	ConnectionStatus string
@@ -224,6 +227,7 @@ func gnbPeerLinksOf(confDir string) map[int64]PeerLinkInfo {
 			loaded = true
 		}
 		m[id] = PeerLinkInfo{
+			directEndpoint:   net.JoinHostPort(p.DirectEndpoint4.String(), strconv.Itoa(int(p.DirectPort4))),
 			LANDirect:        onConnectedLAN(net.IP(p.DirectEndpoint4.AsSlice()), nets),
 			Link:             p.Link,
 			ConnectionStatus: p.ConnectionStatus,
@@ -537,6 +541,9 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 				}
 			}
 		}
+		if mobile := utils.MobileMapDir(gnbConf); mobile != "" {
+			mapDir = mobile
+		}
 		links = p.gnbPeerLinks(mapDir)
 	}
 	// 本机行在最前（与 route.conf 约定同形：第一条 = 本机）
@@ -559,7 +566,9 @@ func computeNodeStatus(p statusProbe) NodeStatus {
 		}
 		if row.ConnectionStatus == "direct" && l.LatencyMs > 0 {
 			row.LatencyMs = int(l.LatencyMs)
-			row.LANDirect = l.LANDirect && !st.ConfigMismatch && st.ProcessUp && st.TunUp
+			if l.LANDirect && !st.ConfigMismatch && st.ProcessUp && st.TunUp {
+				row.directEndpoint = l.directEndpoint
+			}
 		} else {
 			row.LatencyMs = 0
 		}

@@ -33,12 +33,18 @@ func TestAllCloudNodesFollowsEveryPage(t *testing.T) {
 	}
 }
 
+func TestMobileDeviceMetadata(t *testing.T) {
+	if !mobileDeviceMetadata("ios") || !mobileDeviceMetadata("android") || mobileDeviceMetadata("darwin") {
+		t.Fatal("unexpected device metadata platform")
+	}
+}
+
 func TestDeviceHints(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.URL.Path != "/api/v1/nodes/deviceinfo" {
 			t.Errorf("unexpected request %s", r.URL.Path)
 		}
-		fmt.Fprint(w, `{"success":true,"data":{"devices":[{"node_id":"12345678901234567","device_info":{"os_name":"Linux","public_ip":"unused","local_ips":["192.168.1.2","127.0.0.1","8.8.8.8","fe80::1","invalid"]}},{"node_id":23,"device_info":{"os_name":"Windows"}},{"node_id":42,"device_info":null}]}}`)
+		fmt.Fprint(w, `{"success":true,"data":{"devices":[{"node_id":"12345678901234567","device_info":{"os_name":"Linux","hardware_model":"OpenWrt","wifi_capable":false,"device_model":"EdgeRouter","public_ip":"unused","local_ips":["192.168.1.2","127.0.0.1","8.8.8.8","fe80::1","invalid"]}},{"node_id":23,"device_info":{"os_name":"Windows"}},{"node_id":42,"device_info":null}]}}`)
 	}))
 	defer srv.Close()
 	first := map[string]any{"node_id": "12345678901234567"}
@@ -47,7 +53,7 @@ func TestDeviceHints(t *testing.T) {
 	if got := hints["12345678901234567"]; len(got) != 1 || got[0] != "192.168.1.2" || first["local_ips"] != nil {
 		t.Fatal("unsafe LAN projection")
 	}
-	if first["os_name"] != "Linux" || second["os_name"] != "Windows" || first["public_ip"] != nil {
+	if first["os_name"] != "Linux" || first["hardware_model"] != "OpenWrt" || first["wifi_capable"] != false || first["device_model"] != "EdgeRouter" || second["os_name"] != "Windows" || first["public_ip"] != nil {
 		t.Fatal("incorrect platform projection")
 	}
 }

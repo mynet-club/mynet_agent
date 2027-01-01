@@ -1424,6 +1424,7 @@ func RenderGNBNodeConfFromBundle(b *domain.VPNBundle) string {
 // Link 为兼容字段：direct / relay / local / offline / unknown；
 // ConnectionStatus 为统一双状态模型标准枚举：direct / relay / disconnected / connecting / unknown / local。
 type PeerLink struct {
+	DirectPort4      uint16     `json:"-"`
 	DirectEndpoint4  netip.Addr `json:"-"`
 	ProxyStale       bool
 	ProxyRecovering  bool
@@ -1463,6 +1464,7 @@ func GnbPeerLinks(confDir string) map[int64]PeerLink {
 		}
 		m[p.NodeID] = PeerLink{
 			DirectEndpoint4:  endpoint,
+			DirectPort4:      n.EndpointPort4,
 			ProxyStale:       p.ProxyStale,
 			ProxyRecovering:  p.ProxyRecovering,
 			ProxyIngressOpen: p.ProxyIngressOpen,

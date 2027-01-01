@@ -195,6 +195,11 @@ func (c *nodeHTTPClient) reportDeviceInfo(ctx context.Context, id *nodeIdentity,
 		"arch":          runtime.GOARCH,
 		"agent_version": platform + "-" + utils.AppVersion,
 	}
+	// Android supplies Build.MANUFACTURER and Build.MODEL, not a user label.
+	// Never project the iOS user-assigned device name as a hardware model.
+	if platform == "android" && len(deviceName) <= 255 {
+		payload["device_model"] = deviceName
+	}
 	body, err := encodeNoEscape(payload)
 	if err != nil {
 		return err

@@ -68,7 +68,7 @@ func TestMapABI(t *testing.T) {
 			t.Fatal(s, err)
 		}
 		p := s.Nodes[0]
-		if p.Endpoint4.String() != "192.168.1.22" || p.ID != 7 || p.In != 1<<42 || p.Out != 1<<45 || p.IPv4.String() != "10.1.2.3" || p.IPv6.String() != "::1" || p.Flags != 0x504 || p.LatencyUS != 1500 || p.Received4 != 23 || p.Received6 != 45 || p.RelayReceived != 55 {
+		if p.EndpointPort4 != 9016 || p.Endpoint4.String() != "192.168.1.22" || p.ID != 7 || p.In != 1<<42 || p.Out != 1<<45 || p.IPv4.String() != "10.1.2.3" || p.IPv6.String() != "::1" || p.Flags != 0x504 || p.LatencyUS != 1500 || p.Received4 != 23 || p.Received6 != 45 || p.RelayReceived != 55 {
 			t.Fatal(p)
 		}
 	}

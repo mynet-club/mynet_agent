@@ -72,6 +72,8 @@ func readLANStatus(st *NodeStatus, r io.Reader, now int64, enabled bool) {
 		p.LANVerifiedAt = confirmed
 		p.LANInterface = iface.Name
 		p.LANEndpoint = net.JoinHostPort(addr.String(), strconv.Itoa(int(port)))
+		p.LANDirect = p.ConnectionStatus == "direct" && p.directEndpoint == p.LANEndpoint
+		p.LANEndpointVerified = p.LANDirect
 	}
 }
 

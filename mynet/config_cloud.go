@@ -48,14 +48,21 @@ func configFaceCloud() int {
 	if err != nil {
 		return printJSON(map[string]any{"error": err.Error()})
 	}
-	if runtime.GOOS == "android" && len(rows) > 0 {
-		form, self := utils.ActiveNodeInfo()
+	if mobileDeviceMetadata(runtime.GOOS) && len(rows) > 0 {
 		ips := addDeviceHints(newBackClientQuick(c), rows)
-		if dir, e := utils.NodeRuntimePath(form, self); e == nil && ips != nil {
-			saveLANHints(filepath.Dir(dir), self, ips)
+		// Only Android consumes the private candidate file.
+		if runtime.GOOS == "android" && ips != nil {
+			form, self := utils.ActiveNodeInfo()
+			if dir, e := utils.NodeRuntimePath(form, self); e == nil {
+				saveLANHints(filepath.Dir(dir), self, ips)
+			}
 		}
 	}
 	return printJSON(map[string]any{"nodes": rows, "total": len(rows)})
+}
+
+func mobileDeviceMetadata(platform string) bool {
+	return platform == "android" || platform == "ios"
 }
 
 // Match desktop device classification without forwarding the full hardware or
@@ -110,7 +117,10 @@ func addDeviceHints(c *backClient, rows []any) map[string][]string {
 					}
 				}
 			}
-			for _, key := range []string{"os_name", "hardware_model", "device_model", "device_type", "kernel_version", "virtualization", "cloud_provider"} {
+			if wifi, ok := device.Info["wifi_capable"].(bool); ok {
+				row["wifi_capable"] = wifi
+			}
+			for _, key := range []string{"os_name", "manufacturer", "brand", "model", "hardware_model", "device_model", "device_type", "kernel_version", "virtualization", "cloud_provider"} {
 				if value, ok := device.Info[key].(string); ok && value != "" {
 					row[key] = value
 				}

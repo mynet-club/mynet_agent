@@ -17,9 +17,10 @@ var ErrLayout = errors.New("invalid or unsupported gnb.map layout")
 var ErrChanged = errors.New("gnb.map changed during sample")
 
 type Snapshot struct {
-	LocalID   uint64
-	KeepAlive uint64
-	Nodes     []Node
+	LocalEndpoint4 netip.Addr `json:"-"`
+	LocalID        uint64
+	KeepAlive      uint64
+	Nodes          []Node
 }
 
 type Node struct {
@@ -152,6 +153,9 @@ func (l layout) read(r io.ReaderAt, size uint64) (Snapshot, error) {
 		// Keep this address local to the status projection, never the peer JSON.
 		if binary.BigEndian.Uint16(buf[90:92]) != 0 {
 			ip := netip.AddrFrom4([4]byte(buf[92:96]))
+			if p.ID == h.local {
+				result.LocalEndpoint4 = ip
+			}
 			if ip.IsPrivate() {
 				// The packed i386 ABI aligns the route array on four bytes.
 				mode := int64(441)

@@ -489,9 +489,7 @@ func (s *session) heartbeat(parent context.Context) {
 	} else {
 		s.state.LastHeartbeatAt = time.Now().Unix()
 		s.state.LastError = ""
-		if obs != "" {
-			s.state.ObservedIP = obs
-		}
+		s.state.ObservedIP = utils.PublicObservation(obs)
 	}
 }
 

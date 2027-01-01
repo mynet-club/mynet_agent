@@ -101,6 +101,12 @@ func ActiveNode() string { _, _, node := activeMode(); return node }
 // State preserves the native wire format without exposing credentials.
 // Resolve the directory from the same snapshot, never re-read an empty node.
 func (r *Runtime) State(started bool) map[string]any {
+	return r.StateWithObservation(started, nil)
+}
+
+// StateWithObservation lets the mobile host augment the validated session
+// without making the control plane read driver state.
+func (r *Runtime) StateWithObservation(started bool, observe func(node, conf, fallback string) string) map[string]any {
 	mode, tenantID, nodeID := activeMode()
 	confDir, _ := utils.NodeRuntimePath(utils.NodeFormOnline, nodeID)
 	cred := creds.LoadCredential()
@@ -113,6 +119,9 @@ func (r *Runtime) State(started bool) map[string]any {
 	st := r.Status()
 	if st.Node != nodeID || st.Tenant != tenantID || (cred != nil && cred.UserID != st.Account) || (cred == nil && st.Account != "") {
 		st = Status{}
+	}
+	if observe != nil && st.Node != "" {
+		st.ObservedIP = observe(st.Node, confDir, st.ObservedIP)
 	}
 	email := ""
 	loggedIn := false

@@ -282,6 +282,9 @@ func probeWGPeerLive(nodeID int64) (wgPeerLive, bool) {
 // gnbProbeMapDir 与 node_status 同口径：优先运行投影里的 gnb.map，否则 conf。
 func gnbProbeMapDir() string {
 	conf := gnbConfDir()
+	if dir := utils.MobileMapDir(conf); dir != "" {
+		return dir
+	}
 	if run, err := utils.ActiveRunProjectionPath(); err == nil && run != "" {
 		if _, serr := os.Stat(filepath.Join(run, "gnb.map")); serr == nil {
 			return run

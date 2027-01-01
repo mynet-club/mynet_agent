@@ -31,6 +31,14 @@ func buildStartupDeviceInfo(snap *shared.SystemSnapshot) map[string]any {
 		p["machine_id"] = mid
 	}
 
+	// A registered PHY proves radio capability even when the uplink is wired.
+	// Missing drivers or hidden sysfs do not prove a wired-only device.
+	if runtime.GOOS == "linux" {
+		if radios, err := os.ReadDir("/sys/class/ieee80211"); err == nil && len(radios) > 0 {
+			p["wifi_capable"] = true
+		}
+	}
+
 	// 1. OS / Kernel / Arch / NICs
 	if snap != nil {
 		if snap.Distribution != "" {
