@@ -216,6 +216,8 @@ func TestManagedGNBReleaseIdentity(t *testing.T) {
 	}{
 		{"historical binary inspection only", "1.7.0.1", "1.7.0.1", markers, true},
 		{"beta", "1.7.0", "1.7.0", markers, true},
+		{"rc4 candidate", "1.7.0-beta-rc.4", "1.7.0-beta-rc.4", markers, true},
+		{"rc3 relabelled rc4", "1.7.0-beta-rc.3", "1.7.0-beta-rc.4", markers, false},
 		{"rc3 candidate", "1.7.0-beta-rc.3", "1.7.0-beta-rc.3", markers, true},
 		{"rc2 relabelled rc3", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3", markers, false},
 		{"LAN candidate", "1.7.0-beta-rc.2", "1.7.0-beta-rc.2", markers, true},
@@ -230,7 +232,7 @@ func TestManagedGNBReleaseIdentity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			label := "Dev " + tc.binaryVersion
-			if tc.binaryVersion == "1.7.0-beta-rc.1" || tc.binaryVersion == "1.7.0-beta-rc.2" || tc.binaryVersion == "1.7.0-beta-rc.3" {
+			if tc.binaryVersion == "1.7.0-beta-rc.1" || tc.binaryVersion == "1.7.0-beta-rc.2" || tc.binaryVersion == "1.7.0-beta-rc.3" || tc.binaryVersion == "1.7.0-beta-rc.4" {
 				label = tc.binaryVersion
 			}
 			data := []byte(tc.features + "GNB version " + label + "  protocol version 1.7.0\x00")
@@ -266,7 +268,10 @@ func TestGNB17ApprovedChannels(t *testing.T) {
 		{"1.7.0-beta-rc.3", "beta", true},
 		{"1.7.0-beta-rc.3", "stable", false},
 		{"1.7.0-beta-rc.3", "dev", false},
-		{"1.7.0-beta-rc.4", "beta", false},
+		{"1.7.0-beta-rc.4", "beta", true},
+		{"1.7.0-beta-rc.4", "stable", false},
+		{"1.7.0-beta-rc.4", "dev", false},
+		{"1.7.0-beta-rc.5", "beta", false},
 		{"1.7.1-beta", "beta", false},
 		{"1.7.0-beta-rc.1", "stable", false},
 		{"1.7.0-beta-rc.1", "dev", false},
@@ -278,5 +283,30 @@ func TestGNB17ApprovedChannels(t *testing.T) {
 		if err := checkGNB17Channel(tc.version, tc.channel); (err == nil) != tc.ok {
 			t.Errorf("%s %s: %v", tc.version, tc.channel, err)
 		}
+	}
+}
+
+func TestManagedGUIRequiresFriendLANAgent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "gui"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gui", "index.html"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gui := upgrade.PackageBuildSpecV2{Package: "mynet-gui", Version: "2.2.0-rc.35"}
+	if err := setContract(&gui, dir, "", "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]upgrade.PackageManifestV2{
+		"mynet-gui":   {Requires: gui.Requires},
+		"mynet-agent": {Provides: map[string]upgrade.ProvidedInterfaceV2{"localapi": {Version: "1.5.0", Features: []string{"shell_update", "xfer"}}}},
+	}
+	if upgrade.ValidateSetV2(set) == nil {
+		t.Fatal("old API capability set accepted")
+	}
+	set["mynet-agent"].Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0", Features: []string{"shell_update", "xfer", "friend_lan"}}
+	if err := upgrade.ValidateSetV2(set); err != nil {
+		t.Fatal(err)
 	}
 }

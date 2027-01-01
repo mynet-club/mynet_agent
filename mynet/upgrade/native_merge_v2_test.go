@@ -13,7 +13,7 @@ func buildSingleSignedPkgV2(t *testing.T, priv string, target PackageTargetV2, n
 	spec := defaultAgentSpecPU02(target)
 	spec.Package = name
 	spec.Version = version
-	spec.BuildID = "nat-" + name + "-" + version
+	spec.BuildID = "nat-" + name + "-" + strings.ReplaceAll(version, "+", "-")
 	spec.Requires = map[string]map[string]any{}
 	if name == "mynet-updater" {
 		spec.Install.Restart = []string{}
@@ -185,5 +185,54 @@ func TestNativePreserveAndOnlineReceiptV2(t *testing.T) {
 	}
 	if tx, err := e.ApplyNativeBundle(older, "corrupt", NativeApplyOptionsV2{}); err == nil || !errors.Is(err, os.ErrNotExist) || tx.Phase != "FAILED" {
 		t.Fatalf("corrupt preserve: %+v %v", tx, err)
+	}
+}
+
+func TestRC35NativeAndOnlinePreserveHigherAndEqualBuilds(t *testing.T) {
+	pub, priv, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}
+	e := ExecutorV2{Root: t.TempDir(), State: t.TempDir(), Target: target, Keys: []string{pub}, Runtime: &testRuntimeV2{}}
+	build := func(n, v string) string { return buildSingleSignedPkgV2(t, priv, target, n, v) }
+	old := []string{build("mynet-agent", "0.5.0-rc.34"), build("gnb", "1.7.0-beta-rc.2")}
+	current := []string{build("mynet-agent", "0.5.0-rc.35"), build("gnb", "1.7.0-beta-rc.4")}
+	opts := NativeApplyOptionsV2{Edition: "mynet", NativeVersion: "0.5.0-rc.35"}
+	if _, err = e.ApplyNativeBundle(current, "clean", opts); err != nil {
+		t.Fatal(err)
+	}
+	before, err := LoadGenerationV2(e.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.Apply(old, nil, nil, "old-online"); err == nil {
+		t.Fatal("online downgrade accepted")
+	}
+	if _, err = e.ApplyNativeBundle(old, "old-native", NativeApplyOptionsV2{NativeVersion: "0.5.0-rc.34"}); err != nil {
+		t.Fatal(err)
+	}
+	same := buildSingleSignedPkgV2(t, priv, target, "mynet-agent", "0.5.0-rc.35+other")
+	if _, err = e.ApplyNativeBundle([]string{same}, "same-native", opts); err != nil {
+		t.Fatal(err)
+	}
+	after, err := LoadGenerationV2(e.Root)
+	if err != nil || after.ID != before.ID {
+		t.Fatalf("changed active generation: %v %v", after, err)
+	}
+}
+
+func TestRC35RequiresJointFriendLANUpgrade(t *testing.T) {
+	target := PackageTargetV2{OS: "darwin", Arch: "arm64", Libc: "darwin"}
+	g := PackageManifestV2{Package: "gnb", Version: "1.7.0-beta-rc.2", Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.7.0", Features: []string{"p2_proxy"}}}}
+	a := PackageManifestV2{Package: "mynet-agent", Version: "0.5.0-rc.34"}
+	c := CandidateV2{BuildID: "agent-rc35", Version: "0.5.0-rc.35", Target: target, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{"mynetd"}}, Requires: map[string]map[string]any{"gnb": {"gnb_proto": map[string]any{"range": ">=1.7.0,<2.0.0", "features": []string{"p2_proxy", "friend_lan"}}}}}
+	in := PlanInputV2{Request: PlanRequestV2{Package: "mynet-agent", Channel: "beta"}, Target: target, UpdaterVersion: "1.1.8", IndexAvailable: true, Installed: map[string]InstalledPackageV2{"gnb": {Version: g.Version, Manifest: &g}, "mynet-agent": {Version: a.Version, Manifest: &a}}, Candidates: map[string][]CandidateV2{"mynet-agent": {c}}}
+	if p := PlanUpgradeV2(in); len(p.Changes) != 0 || p.Strategy != "blocked" {
+		t.Fatalf("old driver accepted: %+v", p)
+	}
+	in.Candidates["gnb"] = []CandidateV2{{BuildID: "gnb-rc4", Version: "1.7.0-beta-rc.4", Target: target, Channel: "beta", Install: InstallDirectiveV2{MinUpdaterVersion: "1.0.0", Restart: []string{"gnb"}}, Provides: map[string]ProvidedInterfaceV2{"gnb_proto": {Version: "1.7.0", Features: []string{"p2_proxy", "friend_lan"}}}}}
+	if p := PlanUpgradeV2(in); len(p.Changes) != 2 || p.Strategy != "components" {
+		t.Fatalf("missing joint upgrade: %+v", p)
 	}
 }

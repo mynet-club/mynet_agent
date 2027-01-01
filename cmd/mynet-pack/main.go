@@ -212,7 +212,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 		spec.Install.Restart = []string{"mynetd"}
 		spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0"}
 		spec.Provides["nodeface"] = upgrade.ProvidedInterfaceV2{Version: "1.0.0"}
-		require("gnb", "gnb_proto", ">=1.6.0,<2.0.0", "p2_proxy")
+		require("gnb", "gnb_proto", ">=1.7.0,<2.0.0", "p2_proxy", "friend_lan")
 		require("utc-client", "utc_proto", ">=2.0.0,<3.0.0")
 		spec.Requires["utc-client"]["optional"] = true
 		if rescueOnly && spec.Target.OS != "linux" {
@@ -233,8 +233,10 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 				spec.Provides["localapi"] = upgrade.ProvidedInterfaceV2{Version: "1.5.0", Features: []string{"xfer"}}
 			}
 		}
+		api := spec.Provides["localapi"]
+		api.Features = append(api.Features, "friend_lan")
+		spec.Provides["localapi"] = api
 		if spec.Target.OS == "darwin" || spec.Target.OS == "windows" {
-			api := spec.Provides["localapi"]
 			api.Features = append(api.Features, "shell_update")
 			spec.Provides["localapi"] = api
 		}
@@ -257,6 +259,9 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 			}
 			spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.7.0", Features: []string{"p2_proxy"}}
 		}
+		if sourceVersion == "1.7.0-beta-rc.4" {
+			spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.7.0", Features: []string{"p2_proxy", "friend_lan"}}
+		}
 		if err := verifyGNBBuild(payload, sums, ext, programs, sourceVersion); err != nil {
 			return err
 		}
@@ -272,7 +277,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 		spec.Provides["utc_proto"] = upgrade.ProvidedInterfaceV2{Version: "2.0.0"}
 	case "mynet-gui":
 		spec.Target = upgrade.PackageTargetV2{OS: "any", Arch: "all", PlatformIndependent: true}
-		require("mynet-agent", "localapi", ">=1.5.0,<2.0.0")
+		require("mynet-agent", "localapi", ">=1.5.0,<2.0.0", "friend_lan")
 		return requireRegular(filepath.Join(payload, "gui", "index.html"))
 	case "mynet-desktop", "mynet-tray", "luci-app-mynet":
 		require("mynet-agent", "localapi", ">=1.0.0,<2.0.0")
@@ -376,7 +381,7 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 // Only the managed Beta is active until the upstream Release is integrated.
 func approvedGNBReleaseCandidate(version string) bool {
 	switch version {
-	case "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3":
+	case "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3", "1.7.0-beta-rc.4":
 		return true
 	}
 	return false

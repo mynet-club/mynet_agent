@@ -109,7 +109,9 @@ func (e ExecutorV2) ApplyNativeBundle(files []string, key string, opts NativeApp
 					preservedNewer = append(preservedNewer, name)
 					continue
 				}
-			} else if cmp == 0 && r == prev {
+			} else if cmp == 0 && (r == prev || !opts.AllowDowngrade) {
+				// A different build with equal precedence cannot prove it is newer.
+				// Keep the active package and validate its dependencies below.
 				continue
 			}
 		}
