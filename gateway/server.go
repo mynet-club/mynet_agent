@@ -301,14 +301,15 @@ const (
 
 // Server HTTP 入口
 type Server struct {
-	AutoProbe   bool
-	scheduler   probecoord.Scheduler
-	feed        probeFeed
-	Probes      probecoord.Table
-	SampleUDP   bool
-	ProbeHost   string
-	EntrySecret string
-	reg         *Registry
+	socketChanges socketWatcher
+	AutoProbe     bool
+	scheduler     probecoord.Scheduler
+	feed          probeFeed
+	Probes        probecoord.Table
+	SampleUDP     bool
+	ProbeHost     string
+	EntrySecret   string
+	reg           *Registry
 	// Upstream 后端的内网地址（部署配置，不下发）
 	Upstream string
 	// InternalToken 后端 ↔ gateway 的运维鉴权（**不是**节点鉴权）

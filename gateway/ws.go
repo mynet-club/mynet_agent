@@ -42,9 +42,14 @@ func (s *Server) handleNodeConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.EntrySecret != "" && !s.checkSocket(r.Context(), nodeID) {
-		http.Error(w, "node entry denied", 403)
-		return
+	var lease socketLease
+	if s.EntrySecret != "" {
+		var ok bool
+		lease, ok = s.checkSocket(r.Context(), nodeID)
+		if !ok {
+			http.Error(w, "node entry denied", 403)
+			return
+		}
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols: []string{NodeSubprotocol},
@@ -69,7 +74,7 @@ func (s *Server) handleNodeConnect(w http.ResponseWriter, r *http.Request) {
 	// 没有它，send 缓冲（16）填满后 Notify 一律 errSendFull，推送等于不存在。
 	go s.writeLoop(ctx, conn, c)
 	if s.EntrySecret != "" {
-		go s.watchEntry(ctx, c)
+		defer s.trackSocket(c, lease)()
 	}
 
 	defer func() {

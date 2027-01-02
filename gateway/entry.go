@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-	"time"
 )
 
 // The TLS terminator overwrites these inputs. Never rebuild them from a
@@ -64,43 +63,4 @@ func (s *Server) forwardEntry(req *http.Request) {
 	req.Header.Set("X-MyNet-Hop-Cert", e.cert)
 	req.Header.Set("X-MyNet-Hop-External", e.external)
 	req.Header.Set("X-MyNet-Hop-Version", e.version)
-}
-
-// Laravel owns node membership and binding policy. Recheck before registering
-// presence and on a timer even for idle sockets. Never follow redirects.
-func (s *Server) checkSocket(ctx context.Context, node string) bool {
-	u, err := s.resolveUpstream("/_internal/gateway/entry-verify")
-	if err != nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
-	if err != nil {
-		return false
-	}
-	req.Header.Set(NodeIDHeader, node)
-	s.forwardEntry(req)
-	resp, err := nodeUpstreamClient.Do(req)
-	if err != nil {
-		return false
-	}
-	resp.Body.Close()
-	return resp.StatusCode == http.StatusNoContent
-}
-
-func (s *Server) watchEntry(ctx context.Context, c *Conn) {
-	tick := time.NewTicker(15 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			if !s.checkSocket(ctx, c.NodeID) {
-				c.Close()
-				return
-			}
-		}
-	}
 }
