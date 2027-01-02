@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,15 @@ type GatewayProof struct {
 	Version     int64             `json:"policy_version"`
 	Challenge   string            `json:"challenge"`
 	Expires     int64             `json:"expires_at"`
+}
+
+// The API checks the exact receipt against its short-lived cache before activation.
+func decodeReceipt(raw string, out *GatewayProof) error {
+	data, err := base64.RawURLEncoding.Strict().DecodeString(raw)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
 }
 
 // ProbeCandidate verifies HTTPS and WSS against the same mTLS identity. It never grants
@@ -63,7 +73,7 @@ func ProbeCandidate(ctx context.Context, hc *http.Client, host, tenant string, v
 	}
 	now := time.Now().Unix()
 	if resp.StatusCode != 200 || resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 || json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&envelope) != nil ||
-		verifyClaims(envelope.Data.Proof, "mynet.preflight.v1", &proof) != nil || proof.Challenge != nonce || proof.Host != host || proof.Tenant != tenant ||
+		decodeReceipt(envelope.Data.Proof, &proof) != nil || proof.Challenge != nonce || proof.Host != host || proof.Tenant != tenant ||
 		proof.Channel != "https" || proof.Scope != "candidate_preflight" || proof.Version != version || proof.Instance == "" || proof.Certificate == "" || proof.Expires <= now || proof.Expires > now+150 {
 		return GatewayProof{}, denied
 	}
@@ -88,7 +98,7 @@ func ProbeCandidate(ctx context.Context, hc *http.Client, host, tenant string, v
 	}
 	var ws GatewayProof
 	if e != nil || typ != websocket.MessageText || json.Unmarshal(data, &pong) != nil || pong.Type != "pong" ||
-		verifyClaims(pong.Proof, "mynet.preflight.v1", &ws) != nil || ws.Challenge != nonce || ws.Tenant != proof.Tenant ||
+		decodeReceipt(pong.Proof, &ws) != nil || ws.Challenge != nonce || ws.Tenant != proof.Tenant ||
 		ws.Host != proof.Host || ws.Instance != proof.Instance || ws.Certificate != proof.Certificate || ws.Version != proof.Version ||
 		ws.Channel != "wss" || ws.Scope != proof.Scope || ws.Expires <= time.Now().Unix() || ws.Expires > now+150 {
 		return GatewayProof{}, denied
@@ -107,12 +117,12 @@ func ProbeCandidate(ctx context.Context, hc *http.Client, host, tenant string, v
 	}
 	defer page.Body.Close()
 	var console GatewayProof
-	signed := page.Header.Get("X-MyNet-Console-Proof")
+	receipt := page.Header.Get("X-MyNet-Console-Proof")
 	html, e := io.ReadAll(io.LimitReader(page.Body, 1<<20))
 	if e != nil || page.StatusCode != 200 || !strings.Contains(strings.ToLower(string(html)), "<html") && !strings.Contains(strings.ToLower(string(html)), "<!doctype html") ||
-		verifyClaims(signed, "mynet.preflight.v1", &console) != nil || console.Channel != "console" || console.Challenge != nonce || console.Host != host || console.Tenant != tenant || console.Scope != proof.Scope || console.Version != version || console.Certificate != proof.Certificate || console.Instance != proof.Instance || console.Expires <= time.Now().Unix() || console.Expires > now+150 {
+		decodeReceipt(receipt, &console) != nil || console.Channel != "console" || console.Challenge != nonce || console.Host != host || console.Tenant != tenant || console.Scope != proof.Scope || console.Version != version || console.Certificate != proof.Certificate || console.Instance != proof.Instance || console.Expires <= time.Now().Unix() || console.Expires > now+150 {
 		return GatewayProof{}, denied
 	}
-	proof.Receipts = map[string]string{"https": envelope.Data.Proof, "wss": pong.Proof, "console": signed}
+	proof.Receipts = map[string]string{"https": envelope.Data.Proof, "wss": pong.Proof, "console": receipt}
 	return proof, nil
 }

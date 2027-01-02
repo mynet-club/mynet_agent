@@ -10,8 +10,6 @@ package localapi
 // 执行器契约：`mynet config … --json` 在 stdout 吐**一个** JSON 对象。
 
 import (
-	"github.com/mynet-club/mynet_agent/shared/utils"
-
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -481,9 +479,8 @@ func (s *Server) handleConfigGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Gateway  string `json:"gateway"`
-		Manifest string `json:"endpoint_manifest"`
-		Host     string `json:"host"`
+		Gateway string `json:"gateway"`
+		Host    string `json:"host"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, 400, map[string]any{"success": false, "message": "bad json"})
@@ -495,14 +492,6 @@ func (s *Server) handleConfigGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	if raw == "" {
 		writeJSON(w, 400, map[string]any{"success": false, "message": "网关域名不能为空"})
-		return
-	}
-	if body.Manifest != "" {
-		if err := utils.ImportGatewayPolicy(body.Manifest, raw); err != nil {
-			writeJSON(w, 400, map[string]any{"success": false, "message": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"success": true, "data": utils.GatewayConfigSnapshot()})
 		return
 	}
 	data, err := s.opsJSON([]string{"config", "gateway", "--set", raw, "--json"})
