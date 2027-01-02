@@ -262,7 +262,7 @@ func setContract(spec *upgrade.PackageBuildSpecV2, payload, sums, guiCommit, she
 			}
 			spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.7.0", Features: []string{"p2_proxy"}}
 		}
-		if sourceVersion == "1.7.0-beta-rc.4" {
+		if sourceVersion == "1.7.0-beta-rc.4" || sourceVersion == "1.7.0-beta-rc.5" {
 			spec.Provides["gnb_proto"] = upgrade.ProvidedInterfaceV2{Version: "1.7.0", Features: []string{"p2_proxy", "friend_lan"}}
 		}
 		if err := verifyGNBBuild(payload, sums, ext, programs, sourceVersion); err != nil {
@@ -384,7 +384,7 @@ func verifyELFTarget(path string, target upgrade.PackageTargetV2) error {
 // Only the managed Beta is active until the upstream Release is integrated.
 func approvedGNBReleaseCandidate(version string) bool {
 	switch version {
-	case "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3", "1.7.0-beta-rc.4":
+	case "1.7.0-beta-rc.1", "1.7.0-beta-rc.2", "1.7.0-beta-rc.3", "1.7.0-beta-rc.4", "1.7.0-beta-rc.5":
 		return true
 	}
 	return false

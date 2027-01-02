@@ -293,7 +293,7 @@ case "$kind" in
             *) echo "不支持的 GNB 构建目标 $os/$arch" >&2; exit 1 ;;
         esac
         case "$version" in
-            1.7.0-beta|1.7.0-beta-rc.1|1.7.0-beta-rc.2|1.7.0-beta-rc.3|1.7.0-beta-rc.4)
+            1.7.0-beta|1.7.0-beta-rc.1|1.7.0-beta-rc.2|1.7.0-beta-rc.3|1.7.0-beta-rc.4|1.7.0-beta-rc.5)
                 [ "${PACKAGE_CHANNEL:-beta}" = beta ] || { echo "GNB beta requires beta channel" >&2; exit 1; }
                 source_channel=beta
                 check_source
