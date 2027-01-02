@@ -114,7 +114,10 @@ case "$kind" in
                     gui_commit=$(git -C "$gui_repo" rev-parse HEAD)
                     gui_dist=${GUI_DIST:-$gui_repo/dist/spa}
                     sh scripts/prepare-gui.sh "$gui_dist" "$embed_dir"
-                    go run -tags embed scripts/check-embedded-ui.go
+                    # Exercise the embedded assets even when this host has an active generation.
+                    mkdir "$stage/ui-check-root"
+                    MYNET_INSTALL_ROOT="$(cd "$stage/ui-check-root" && pwd -P)" \
+                        go run -tags embed scripts/check-embedded-ui.go
                     set -- -gui-commit "$gui_commit"
                 else
                     set -- -rescue-only
