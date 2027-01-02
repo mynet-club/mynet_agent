@@ -155,7 +155,11 @@ func SaveGateways(list []string) error {
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	if err := os.Rename(tmp, target); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(confDir(), installerHint))
+	return nil
 }
 
 // ParseGatewayInput 将用户输入的域名或完整地址规整为节点网关地址与主机名。
@@ -204,7 +208,7 @@ func GatewayConfigSnapshot() map[string]any {
 			host = u.Host
 		}
 	}
-	return map[string]any{
+	snapshot := map[string]any{
 		"gateway":      current,
 		"host":         host,
 		"gateways":     list,
@@ -212,6 +216,14 @@ func GatewayConfigSnapshot() map[string]any {
 		"env_override": src == "env",
 		"default_host": defaultHost,
 	}
+	if src == "gateways.json" && len(list) == 1 && current == DefaultGateway {
+		if b, err := os.ReadFile(filepath.Join(confDir(), installerHint)); err == nil {
+			if hint := suggestionDomain(string(b)); hint != "" {
+				snapshot["suggested_host"] = hint
+			}
+		}
+	}
+	return snapshot
 }
 
 // UpdateGatewayFromInput 校验并落盘单网关配置，返回更新后的快照。

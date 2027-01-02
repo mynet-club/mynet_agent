@@ -295,6 +295,9 @@ func writeGatewaysFile(home, gateways string) error {
 	if err != nil {
 		return err
 	}
+	if name := os.Getenv("MYNET_INSTALLER_NAME"); name != "" {
+		return utils.SeedDesktopGateways(confDir, name, append(body, '\n'), gateways)
+	}
 	return os.WriteFile(filepath.Join(confDir, "gateways.json"), append(body, '\n'), 0o644)
 }
 
